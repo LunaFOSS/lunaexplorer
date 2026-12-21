@@ -9189,7 +9189,7 @@ be appreciated.
 ==============================================================================
 LunaCrypt 0.5.1 — GPL-3.0-only
 Copyright (c) 2026 LunaCrypt contributors.
-Source: https://github.com/Andell4301/lunacrypt/tree/5ca851dbd51ebbcd62631d2aea7baaa22994333d
+Source: https://github.com/LunaFOSS/lunacrypt/tree/5ca851dbd51ebbcd62631d2aea7baaa22994333d
 ==============================================================================
 
 The GNU General Public License version 3 appears above. This build excludes
