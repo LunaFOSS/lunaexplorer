@@ -262,7 +262,7 @@ Run the automated checks:
 
 This runs core tests, Android JVM tests, source checks, Android lint and an optimized build with checks for reflective entry points after shrinking. Device tests run separately with `./gradlew :app:connectedDebugAndroidTest`.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development conventions, testing and release signing. Report reproducible bugs and feature requests through [GitHub Issues](https://github.com/Andell4301/lunaexplorer/issues).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development conventions, testing and release signing. Report reproducible bugs and feature requests through [GitHub Issues](https://github.com/LunaFOSS/lunaexplorer/issues).
 
 ## App information and settings
 

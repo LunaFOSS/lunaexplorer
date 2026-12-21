@@ -49,7 +49,7 @@ internal fun LunaAbout(onLicenses: () -> Unit) {
                 Text("Build ${PackageInfoCompat.getLongVersionCode(info)}", style = MaterialTheme.typography.bodyMedium)
                 Spacer(Modifier.height(4.dp))
                 Text("GPL-3.0-only", style = MaterialTheme.typography.bodyMedium)
-                val source = "https://github.com/Andell4301/lunaexplorer"
+                val source = "https://github.com/LunaFOSS/lunaexplorer"
                 Text(buildAnnotatedString { withLink(LinkAnnotation.Url(source)) { append(source) } },
                     style = MaterialTheme.typography.bodyMedium, color = colors.primary)
             }

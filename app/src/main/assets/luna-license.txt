@@ -11,7 +11,7 @@ but WITHOUT ANY WARRANTY; without even the implied warranty of
 MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 GNU General Public License below for more details.
 
-Project source: https://github.com/Andell4301/lunaexplorer
+Project source: https://github.com/LunaFOSS/lunaexplorer
 Third-party licenses and notices: assets/third-party-notices.txt
 
 GNU GENERAL PUBLIC LICENSE
