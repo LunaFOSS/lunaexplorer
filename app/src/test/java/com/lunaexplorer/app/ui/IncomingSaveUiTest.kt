@@ -12,7 +12,10 @@ import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.storage.FakeShareProvider
 import java.io.ByteArrayInputStream
 import java.io.File
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -40,6 +43,7 @@ class IncomingSaveUiTest : RobolectricBrowserUiTest() {
         val destination = chooseDestination()
         val inDialog = hasAnyAncestor(isDialog())
         awaitText("Save as")
+        compose.onNode(hasText("Verify (SHA-256)") and inDialog).performScrollTo().assertIsOff().performClick()
         val name = "${fixture.token} saved.pdf"
         compose.onNode(hasSetTextAction() and inDialog).assertTextContains("attachment.pdf").performTextReplacement(name)
         compose.onNode(hasText("Save") and inDialog).performClick()
@@ -49,6 +53,11 @@ class IncomingSaveUiTest : RobolectricBrowserUiTest() {
             file.exists() && fixture.graph.database.queue.value.any { it.title == "Save $name" && it.status == "SUCCEEDED" }
         }
         assertArrayEquals(bytes, file.readBytes())
+        val operation = fixture.graph.database.queue.value.first { it.title == "Save $name" }
+        val request = runBlocking { requireNotNull(fixture.graph.database.request(operation.id)) }
+        assertEquals(true, request.verify)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+        assertEquals(digest, request.expectedSources.single().sha256)
     }
 
     @Test fun shareSheetFavoriteOpensFilenameReviewAndCopiesTheBatch() {
@@ -62,6 +71,7 @@ class IncomingSaveUiTest : RobolectricBrowserUiTest() {
             val saved = model.state.value.homeBookmarks.single { it.title == receipts.title }
             bookmarks.favoriteForSaving(saved, BookmarkList.HOME, true)
             bookmarks.copyTo(Bookmark("Other folder", Destination.Place(path = fixture.directory.absolutePath)), BookmarkList.HOME)
+            model.setPreferences(model.state.value.preferences.copy(verifyTransfers = true))
         }
         FakeShareProvider.reset()
         Robolectric.buildContentProvider(FakeShareProvider::class.java).create(FakeShareProvider.AUTHORITY)
@@ -84,12 +94,17 @@ class IncomingSaveUiTest : RobolectricBrowserUiTest() {
         compose.onNode(favorite).performClick()
         awaitText("Save 2 files")
         compose.onNode(hasText(destination.absolutePath) and inDialog).assertExists()
+        compose.onNode(hasText("Verify (SHA-256)") and inDialog).performScrollTo().assertIsOn().performClick()
         compose.onNode(hasText("Save") and hasAnyAncestor(isDialog())).performClick()
         awaitCondition("Published both shared files in one operation", 30_000) {
             files.keys.all { File(destination, it).isFile } &&
                 fixture.graph.database.queue.value.count { it.status == "SUCCEEDED" } == 1
         }
         for ((name, contents) in files) assertArrayEquals(contents.toByteArray(), File(destination, name).readBytes())
+        val operation = fixture.graph.database.queue.value.single { it.status == "SUCCEEDED" }
+        val request = runBlocking { requireNotNull(fixture.graph.database.request(operation.id)) }
+        assertEquals(false, request.verify)
+        assertTrue(request.expectedSources.all { it.sha256 == null })
     }
 
     private fun deliver(intent: Intent) = compose.runOnUiThread {

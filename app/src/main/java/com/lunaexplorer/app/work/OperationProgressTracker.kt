@@ -18,11 +18,13 @@ internal class OperationProgressTracker(
     private var sampleBytes = 0L
     private var samplePhase: ProgressPhase? = null
     private var sampleName = ""
+    private var removalStarted: Long? = null
 
     fun step(number: Int) {
         state.value = OperationProgress("Preparing", transferred = state.value.transferred,
             step = number, steps = state.value.steps)
         samplePhase = null
+        removalStarted = null
     }
 
     fun record(event: OperationEvent) {
@@ -32,10 +34,22 @@ internal class OperationProgressTracker(
                 copied.clear()
                 source = null
                 samplePhase = null
+                removalStarted = null
                 state.value = OperationProgress("Preparing", transferred = current.transferred,
                     totalItems = event.totalItems, step = current.step, steps = current.steps)
             }
             is OperationEvent.Progress -> update(event, current)
+            is OperationEvent.SourceChanged -> {
+                val counts = event.counts ?: return
+                // Only confirmed removals advance the bar, including the final folder itself.
+                val elapsed = removalStarted?.let { now() - it } ?: 0L
+                val rate = if (elapsed >= 1_000 && counts.completed >= 3 && counts.completed < (counts.total ?: 0))
+                    counts.completed * 1000.0 / elapsed else null
+                if (counts.completed == counts.total) removalStarted = null
+                state.value = current.copy(phase = "Deleting", counts = counts, itemsPerSecond = rate,
+                    bytes = null, totalBytes = null, bytesPerSecond = null)
+            }
+            is OperationEvent.ItemFinished -> if (event.outcome.source == source) removalStarted = null
             is OperationEvent.Journal -> {
                 val phase = when (event.phase) {
                     JournalPhase.COMMITTING -> {
@@ -48,7 +62,10 @@ internal class OperationProgressTracker(
                     else -> return
                 }
                 samplePhase = null
-                state.value = current.copy(phase = phase, bytes = null, totalBytes = null, bytesPerSecond = null)
+                val removing = event.phase == JournalPhase.DELETING_SOURCE && removalStarted != null
+                state.value = current.copy(phase = phase, bytes = null, totalBytes = null, bytesPerSecond = null,
+                    counts = if (removing) current.counts else null,
+                    itemsPerSecond = if (removing) current.itemsPerSecond else null)
             }
             else -> Unit
         }
@@ -63,6 +80,9 @@ internal class OperationProgressTracker(
         val added = (event.bytesCopied - previousBytes).coerceAtLeast(0)
         if (added > 0) copied[event.source] = event.bytesCopied
         val time = now()
+        val removing = event.phase == ProgressPhase.DELETING || event.phase == ProgressPhase.OVERWRITING
+        if (event.phase == ProgressPhase.SCANNING || changedSource) removalStarted = null
+        if (removing && event.counts?.completed == 0 && removalStarted == null) removalStarted = time
         val bytes = event.phaseBytes
         var rate = current.bytesPerSecond
         if (changedSource || samplePhase != event.phase || bytes < sampleBytes || !archive && sampleName != event.currentName) {
@@ -80,6 +100,9 @@ internal class OperationProgressTracker(
         val label = when (event.phase) {
             ProgressPhase.COPYING -> "Copying"
             ProgressPhase.VERIFYING -> "Verifying"
+            ProgressPhase.CHECKING_ORIGINAL -> "Checking original"
+            ProgressPhase.CHECKING_DESTINATION -> "Checking destination"
+            ProgressPhase.SCANNING -> "Scanning"
             ProgressPhase.DELETING -> "Deleting"
             ProgressPhase.OVERWRITING -> "Overwriting"
             ProgressPhase.MOVING -> "Moving"
@@ -94,6 +117,7 @@ internal class OperationProgressTracker(
             bytes = bytes, totalBytes = event.phaseTotal, bytesPerSecond = rate,
             transferred = current.transferred + added.coerceAtMost(Long.MAX_VALUE - current.transferred),
             completedItems = event.completedItems, totalItems = event.totalItems, archive = archive,
+            counts = event.counts, itemsPerSecond = current.itemsPerSecond.takeIf { removing && !changedSource },
             step = current.step, steps = current.steps,
         )
     }

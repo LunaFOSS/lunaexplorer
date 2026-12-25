@@ -3,6 +3,7 @@ package com.lunaexplorer.app.storage.gocryptfs
 import com.lunaexplorer.app.storage.LocalRoot
 import com.lunaexplorer.app.storage.LocalStorageProvider
 import com.lunaexplorer.app.storage.PathProbe
+import com.lunaexplorer.app.storage.checkVaultDeletion
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.JournalPhase
 import com.lunaexplorer.core.OperationEngine
@@ -53,6 +54,10 @@ class GocryptfsProviderTest : StorageProviderContract() {
     @After fun finish() = runBlocking { provider.lockAll() }
 
     override suspend fun freshRoot(): NodeRef = provider.create(root, "work", true).ref
+
+    @Test fun `checked deletion preserves active writes, replacements and nonempty folders`() = runBlocking {
+        checkVaultDeletion(provider, root)
+    }
 
     @Test fun `a direct move publishes in another encrypted vault before removing the source`() = runBlocking {
         val target = GocryptfsStorageProvider()

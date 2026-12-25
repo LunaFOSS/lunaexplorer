@@ -9,6 +9,7 @@ import com.lunaexplorer.app.storage.RemoteReading
 import com.lunaexplorer.app.storage.openRemoteHandle
 import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Capability
+import com.lunaexplorer.core.CheckedDeletion
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
@@ -17,8 +18,8 @@ import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.RootKind
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
-import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
+import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -31,6 +32,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.URLConnection
 import java.nio.channels.SeekableByteChannel
+import kotlin.coroutines.CoroutineContext
 
 internal fun smbDocumentRoot(accounts: List<SmbAccount>, ref: NodeRef): NetworkDocumentRoot? {
     val parts = ref.key.split(':', limit = 3)
@@ -52,7 +54,7 @@ class SmbStorageProvider(
     /** Null while the credential vault is locked. */
     private val withPassword: (SmbAccount) -> SmbAccount?,
     private val connector: SmbConnector = SmbjConnector(),
-) : StorageProvider, BudgetedReads, DocumentStat {
+) : CheckedDeletion, BudgetedReads, DocumentStat {
     override val id = "smb"
     override val features = setOf(Feature.STABLE_KEYS, Feature.SET_TIMES, Feature.RANGE_READ, Feature.NETWORK)
 
@@ -94,21 +96,57 @@ class SmbStorageProvider(
         }
     }
 
-    override suspend fun documentStat(ref: NodeRef): Entry {
-        val place = place(ref)
+    private fun checkParents(share: SmbShare, place: Place, caller: CoroutineContext) {
+        var end = place.path.indexOf('/')
+        while (end >= 0) {
+            caller.ensureActive()
+            val parent = share.statNoFollow(place.path.substring(0, end))
+            if (parent == null || !parent.directory || parent.link) fail(StorageError.NOT_FOUND, "Unavailable folder")
+            end = place.path.indexOf('/', end + 1)
+        }
+        caller.ensureActive()
+    }
+
+    override suspend fun documentStat(ref: NodeRef) = noFollow(place(ref))
+
+    private suspend fun noFollow(place: Place): Entry {
         val caller = currentCoroutineContext()
         return io(place, "stat") { share ->
-            var end = place.path.indexOf('/')
-            while (end >= 0) {
-                caller.ensureActive()
-                val parent = share.statNoFollow(place.path.substring(0, end))
-                if (parent == null || !parent.directory || parent.link) fail(StorageError.NOT_FOUND, "Unavailable folder")
-                end = place.path.indexOf('/', end + 1)
-            }
-            caller.ensureActive()
+            checkParents(share, place, caller)
             val item = share.statNoFollow(place.path) ?: fail(StorageError.NOT_FOUND, "Not found on ${place.account.name}")
             entry(place, item)
         }
+    }
+
+    private fun deletionPlace(ref: NodeRef): Place {
+        val place = place(ref)
+        if ((!place.atServer && !NetworkDocumentRoot.validPart(id, place.share)) ||
+            (place.path.isNotEmpty() && place.path.split('/').any { !NetworkDocumentRoot.validPart(id, it) }) ||
+            ref != refOf(place.account.id, place.share, place.path))
+            fail(StorageError.INVALID_NAME, "Invalid SMB location")
+        return place
+    }
+
+    override suspend fun statForDeletion(ref: NodeRef): Entry {
+        val place = deletionPlace(ref)
+        return if (place.atServer) serverEntry(place.account) else noFollow(place)
+    }
+
+    override fun listForDeletion(parent: Entry): Flow<List<Entry>> = flow {
+        val place = deletionPlace(parent.ref)
+        val caller = currentCoroutineContext()
+        val listed = io(place, "list") { share ->
+            checkParents(share, place, caller)
+            val item = share.statNoFollow(place.path) ?: fail(StorageError.NOT_FOUND, "Unavailable folder")
+            parent.requireSameForDeletion(entry(place, item))
+            if (!item.directory || item.link) fail(StorageError.UNSUPPORTED, "Cannot enter a link during deletion")
+            caller.ensureActive()
+            share.list(place.path).map {
+                if (!NetworkDocumentRoot.validPart(id, it.name)) fail(StorageError.INVALID_NAME, "Invalid SMB item name")
+                entry(place.child(it.name), it)
+            }
+        }
+        listed.chunked(256).forEach { emit(it) }
     }
 
     override fun list(parent: NodeRef, complete: Boolean): Flow<List<Entry>> = flow {
@@ -166,15 +204,21 @@ class SmbStorageProvider(
         }
     }
 
-    override suspend fun delete(ref: NodeRef) {
-        val place = place(ref)
+    override suspend fun delete(ref: NodeRef) = remove(ref, null)
+    override suspend fun deleteChecked(entry: Entry) = remove(entry.ref, entry)
+
+    private suspend fun remove(ref: NodeRef, expected: Entry?) {
+        val place = deletionPlace(ref)
         if (place.path.isEmpty()) fail(StorageError.UNSUPPORTED, if (place.atServer) "A server cannot be deleted" else "A share cannot be deleted")
+        val caller = currentCoroutineContext()
         io(place, "delete") { share ->
-            val item = share.stat(place.path) ?: fail(StorageError.NOT_FOUND, "Already gone")
-            if (item.directory) {
-                if (share.list(place.path).isNotEmpty()) fail(StorageError.CONFLICT, "The folder is not empty")
-                share.deleteFolder(place.path)
-            } else share.deleteFile(place.path)
+            checkParents(share, place, caller)
+            share.deleteChecked(place.path) { item ->
+                val current = entry(place, item)
+                expected?.requireSameForDeletion(current)
+                if (Capability.DELETE !in current.capabilities) fail(StorageError.UNSUPPORTED, "Cannot delete links or read-only items")
+                caller.ensureActive()
+            }
         }
     }
 
@@ -302,7 +346,10 @@ class SmbStorageProvider(
         val capabilities = buildSet {
             if (item.directory) { add(Capability.LIST); add(Capability.CREATE); add(Capability.ATOMIC_REPLACE) }
             else { add(Capability.READ); if (!item.readOnly) add(Capability.WRITE) }
-            if (!root && !item.readOnly) { add(Capability.RENAME); add(Capability.DELETE) }
+            if (!root && !item.readOnly) {
+                add(Capability.RENAME)
+                if (!item.link) add(Capability.DELETE)
+            }
             if (item.hidden) add(Capability.HIDDEN)
         }
         return Entry(

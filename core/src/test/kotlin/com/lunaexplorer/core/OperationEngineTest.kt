@@ -18,7 +18,7 @@ class OperationEngineTest {
     private val destination = storage.folder(storage.root, "destination")
 
     private fun request(source: NodeRef, type: OperationType = OperationType.COPY, policy: ConflictPolicy = ConflictPolicy.ASK) =
-        OperationRequest(type = type, sources = listOf(source), destination = destination, conflictPolicy = policy)
+        OperationRequest(type = type, sources = listOf(source), destination = destination, conflictPolicy = policy, verify = true)
 
     @Test fun `folder progress separates the file being copied from its verification pass`() = runBlocking {
         val folder = storage.folder(sourceFolder, "photos")
@@ -1128,8 +1128,8 @@ class OperationEngineTest {
 
         engine.run(OperationRequest(type = OperationType.DELETE, sources = listOf(folder))) {}
 
-        // One capability walk, one deletion listing and one emptiness check.
+        // Reuse the capability walk for the first pass, then check for any remaining children.
         assertTrue("Listed $storage.listings times, which is more than emptying one folder needs",
-            storage.listings <= 4)
+            storage.listings <= 2)
     }
 }

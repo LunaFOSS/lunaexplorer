@@ -4,6 +4,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.model.BrowserState
+import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.storage.smb.FakeSmbConnector
 import com.lunaexplorer.app.storage.smb.SmbAccount
 import com.lunaexplorer.app.storage.smb.SmbStorageProvider
@@ -75,12 +77,14 @@ class RemoteDocumentWritesTest {
         }
     }
 
-    private fun publish(): Boolean {
+    private fun publish(verified: Boolean = false): Boolean {
         awaitSave()
         return runBlocking {
             val request: OperationRequest = requireNotNull(graph.database.claimNext())
             assertEquals("selected-share", request.documentRootId)
             assertEquals(file.ref, request.expectedReplacement?.ref)
+            assertEquals(verified, request.verify)
+            assertEquals(verified, request.expectedSources.single().sha256 != null)
             val result = graph.engine.run(request)
             graph.database.finish(request.id, if (result.successful) "SUCCEEDED" else "FAILED", "done")
             graph.queue.discardFinishedInputs()
@@ -89,6 +93,7 @@ class RemoteDocumentWritesTest {
     }
 
     @Test fun `a seekable edit of an SMB file remains private until close and verified publication`() {
+        runBlocking { graph.database.saveSession(BrowserState(preferences = Preferences(verifyTransfers = true))) }
         ParcelFileDescriptor.AutoCloseOutputStream(open("rw")).use { out ->
             out.channel.position(3)
             out.write("XYZ".encodeToByteArray())
@@ -96,7 +101,7 @@ class RemoteDocumentWritesTest {
             assertTrue(graph.database.queue.value.isEmpty())
             assertFalse(app.cacheDir.listFiles().orEmpty().any { it.name.startsWith("document-") })
         }
-        assertTrue(publish())
+        assertTrue(publish(verified = true))
         assertEquals("oriXYZal", contents())
     }
 

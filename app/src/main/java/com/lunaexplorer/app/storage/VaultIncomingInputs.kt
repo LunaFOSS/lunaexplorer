@@ -2,6 +2,7 @@ package com.lunaexplorer.app.storage
 
 import com.lunaexplorer.app.storage.lunacrypt.LunaCryptWriteBuffer
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.ExpectedOperationSource
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.VAULT_PROVIDER_PREFIX
 import kotlinx.coroutines.Dispatchers
@@ -18,21 +19,22 @@ internal class VaultIncomingInputs(
     private val unlocked: (String) -> Boolean,
 ) : SessionOperationInputs<VaultIncomingInputs.Input>("${VAULT_PROVIDER_PREFIX}incoming-inputs", "Shared file", unlocked) {
     suspend fun withQueuedCopies(entries: List<Entry>, vault: String, pending: suspend () -> Set<NodeRef>,
-        enqueue: suspend (List<NodeRef>) -> Unit) = withContext(Dispatchers.IO) {
+        verify: Boolean = false, enqueue: suspend (List<ExpectedOperationSource>) -> Unit) = withContext(Dispatchers.IO) {
         require(entries.isNotEmpty() && entries.all { !it.directory && it.ref.provider == incoming.id })
         val inputs = entries.map { Input(it.name, it.mimeType, vault) }
         // Register before reading the sender so locking the vault also revokes unfinished copies.
         withQueuedInputs(inputs, pending) { refs ->
-            entries.forEachIndexed { index, entry ->
+            val sources = entries.mapIndexed { index, entry ->
                 ensureActive()
                 check(unlocked(vault)) { "Vault locked" }
                 val input = inputs[index]
-                incoming.prepareVerifiedInput(entry.size, { incoming.openRead(entry.ref) },
-                    { input.start(directory) }, { input.size }, { openRead(refs[index]) })
+                val hash = incoming.prepareInput(entry.size, verify, { incoming.openRead(entry.ref) },
+                    { input.start(directory) }, { input.size })
+                ExpectedOperationSource(stat(refs[index])).copy(sha256 = hash)
             }
             ensureActive()
             check(unlocked(vault)) { "Vault locked" }
-            enqueue(refs)
+            enqueue(sources)
         }
     }
 
@@ -52,6 +54,7 @@ internal class VaultIncomingInputs(
                 override fun write(bytes: ByteArray, offset: Int, length: Int) = synchronized(this@Input) {
                     active().write(bytes, offset, length)
                 }
+                override fun close() = synchronized(this@Input) { active().finishWriting() }
             }
         }
 

@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import com.lunaexplorer.app.work.TransferVerification
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.JsonTreeNode
 import com.lunaexplorer.core.JsonValueEdit
@@ -39,6 +40,7 @@ internal fun JsonEditValueDialog(viewModel: BrowserViewModel, target: JsonEditTa
     var failure by remember(node) { mutableStateOf<String?>(null) }
     var job by remember(node) { mutableStateOf<Job?>(null) }
     var operation by remember(node) { mutableStateOf<String?>(null) }
+    var verify by remember(node) { mutableStateOf(viewModel.state.value.preferences.verifyTransfers) }
     val scope = rememberCoroutineScope()
     val tooLarge = "This JSON value is too large to edit"
     LaunchedEffect(node) {
@@ -68,7 +70,7 @@ internal fun JsonEditValueDialog(viewModel: BrowserViewModel, target: JsonEditTa
     fun save() {
         val old = original ?: return
         val replacement = draft
-        val saving = scope.launch(start = CoroutineStart.LAZY) {
+        val saving = scope.launch(TransferVerification(verify), start = CoroutineStart.LAZY) {
             val saved = try {
                 failure = null
                 val id = viewModel.files.queueJsonValueEdit(target, node, old, replacement)
@@ -105,6 +107,7 @@ internal fun JsonEditValueDialog(viewModel: BrowserViewModel, target: JsonEditTa
                         label = { Text("Value") }, readOnly = busy,
                         textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                         visualTransformation = rememberCodeHighlighting(draft, CodeLanguage.JSON))
+                    VerifyCheckbox(verify, enabled = !busy) { verify = it }
                 }
                 if (busy || original == null && failure == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                 failure?.let { Text(it, color = MaterialTheme.colorScheme.error) }

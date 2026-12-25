@@ -35,6 +35,12 @@ class B2ListingCacheTest {
     private suspend fun names(provider: B2StorageProvider = this.provider, complete: Boolean = false) =
         provider.list(docs, complete).toList().flatten().map { it.name }
 
+    @Test fun `deletion scans skip caching listings that would immediately be discarded`() = runBlocking {
+        val folder = provider.statForDeletion(docs)
+        assertEquals(2, provider.listForDeletion(folder).toList().flatten().size)
+        assertEquals(0L, provider.cachedBytes())
+    }
+
     @Test fun `opening a folder again asks B2 nothing`() = runBlocking {
         assertEquals(listOf("deep", "a.txt"), names())
         val asked = backend.listCalls

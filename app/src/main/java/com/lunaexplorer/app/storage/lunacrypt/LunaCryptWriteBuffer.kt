@@ -64,6 +64,12 @@ internal class LunaCryptWriteBuffer(directory: File) : AutoCloseable {
         }
     }
 
+    // Queued inputs can sit idle for a long time before the first read.
+    fun finishWriting() {
+        if (used > 0) saveRecord()
+        releaseBuffers()
+    }
+
     fun input(checkActive: () -> Unit): InputStream {
         if (used > 0) saveRecord()
         channel.position(0)
@@ -110,7 +116,6 @@ internal class LunaCryptWriteBuffer(directory: File) : AutoCloseable {
             override fun close() {
                 if (closed) return
                 closed = true
-                // A queued import may sit idle between verification and the next read.
                 releaseBuffers()
             }
         }

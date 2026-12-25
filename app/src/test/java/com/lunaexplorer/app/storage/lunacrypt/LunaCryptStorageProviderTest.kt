@@ -3,6 +3,7 @@ package com.lunaexplorer.app.storage.lunacrypt
 import com.lunaexplorer.app.storage.LocalRoot
 import com.lunaexplorer.app.storage.LocalStorageProvider
 import com.lunaexplorer.app.storage.PathProbe
+import com.lunaexplorer.app.storage.checkVaultDeletion
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.OperationEngine
@@ -51,6 +52,10 @@ class LunaCryptStorageProviderTest : StorageProviderContract() {
     }
 
     override suspend fun freshRoot(): NodeRef = provider.create(root, "work", directory = true).ref
+
+    @Test fun `checked deletion preserves active writes, replacements and nonempty folders`() = runBlocking {
+        checkVaultDeletion(mounted, root)
+    }
 
     @Test fun `a verified copy into the vault can be renamed with only its case changed`() = runBlocking {
         val folder = temp.newFolder("source")

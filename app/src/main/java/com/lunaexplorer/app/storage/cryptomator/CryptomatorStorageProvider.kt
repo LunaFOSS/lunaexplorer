@@ -14,7 +14,10 @@ import java.nio.channels.ClosedChannelException
 import java.nio.channels.NonWritableChannelException
 import java.nio.channels.SeekableByteChannel
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.buffer
@@ -28,7 +31,7 @@ internal class CryptomatorStorageProvider private constructor(
     override val defaultVaultTitle: String,
     override val backingDirectory: File?,
     override val remoteBookmark: Destination.RemoteVault?,
-) : MountedFileVault, BudgetedReads {
+) : MountedFileVault, BudgetedReads, CheckedDeletion {
     companion object {
         fun open(store: CryptomatorStore, password: ByteArray, create: Boolean, title: String, backing: File?,
             bookmark: Destination.RemoteVault? = null) =
@@ -58,6 +61,42 @@ internal class CryptomatorStorageProvider private constructor(
     private val createdFiles = mutableMapOf<NodeRef, CreatedVaultNode>()
     private val readers = mutableSetOf<Closeable>()
     private val writers = mutableMapOf<NodeRef, VaultOutputStream>()
+
+    // The browser's node cache can be refreshed while a journal entry is being written.
+    // Keep the operation's directory identities and a bounded set of versioned leaves separate.
+    private class Deletion(val owner: CryptomatorStorageProvider) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<Deletion>
+        val locks = (owner.store as? WebDavVaultStore)?.DeletionLocks()
+        val originals = mutableMapOf<NodeRef, CryptomatorNode>()
+
+        fun remember(ref: NodeRef, node: CryptomatorNode) {
+            val previous = originals[ref]
+            if (previous != null) {
+                if (previous.path != node.path || previous.dirId != node.dirId || previous.payload != node.payload)
+                    deleteConflict(StorageFailureDetail.Delete.REPLACED)
+                if (previous.version != null && previous.version != node.version)
+                    deleteConflict(StorageFailureDetail.Delete.CHANGED)
+            } else if (node.directory || (node.version != null && node.path == node.payload && originals.size < 16_384)) {
+                originals[ref] = node
+            }
+        }
+    }
+
+    private fun CoroutineContext.deletion() = this[Deletion]?.takeIf { it.owner === this@CryptomatorStorageProvider }
+
+    override suspend fun withDeletionScope(action: suspend () -> Unit) {
+        val deletion = Deletion(this)
+        try {
+            withContext(deletion) { action() }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                synchronized(guard) {
+                    deletion.originals.clear()
+                    deletion.locks?.close()
+                }
+            }
+        }
+    }
 
     private fun checkAccess() {
         if (!acceptsOperations) throw StorageException(StorageError.DISCONNECTED, "Vault locked")
@@ -165,13 +204,24 @@ internal class CryptomatorStorageProvider private constructor(
     override suspend fun stat(ref: NodeRef) = io { entry(ref, fresh(ref)) }
     override suspend fun parentOf(ref: NodeRef) = io { if (ref == root) null else (locations[ref] ?: missing()).parent }
 
-    override fun list(parent: NodeRef, complete: Boolean) = flow {
+    override fun list(parent: NodeRef, complete: Boolean) = listing(parent, complete, deleting = false)
+    override fun listForDeletion(parent: Entry) = listing(parent.ref, complete = true, deleting = true)
+
+    private fun listing(parent: NodeRef, complete: Boolean, deleting: Boolean) = flow {
         val caller = currentCoroutineContext()
+        val deletion = if (deleting) caller.deletion() else null
         val browseRemote = backingDirectory == null && !complete
         val batches = access {
-            val rows = volume.listBatches(fresh(parent, folder = true), browsing = !complete, browseRemote = browseRemote) { caller.ensureActive() }
-                .map { batch -> batch.map { record(parent, it) } }
-            if (browseRemote) rows.iterator() else rows.toList().iterator()
+            deletion?.locks?.close()
+            val directory = fresh(parent, folder = true)
+            deletion?.remember(parent, directory)
+            val rows = volume.listBatches(directory, browsing = !complete, browseRemote = browseRemote,
+                deleting = deleting) { caller.ensureActive() }
+                .map { batch -> batch.map { node ->
+                    record(parent, node).also { deletion?.remember(it.ref, node) }
+                } }
+            // Deletion checks the entire listing before mutating, so it can report batches as they decode.
+            if (browseRemote || deleting) rows.iterator() else rows.toList().iterator()
         }
         while (true) {
             val batch = access { if (batches.hasNext()) batches.next() else null } ?: break
@@ -202,9 +252,14 @@ internal class CryptomatorStorageProvider private constructor(
         under(candidate, ancestor)
     }
 
-    private fun mutable(ref: NodeRef): CryptomatorNode {
+    private fun requireMutable(ref: NodeRef) {
         if (ref == root) throw StorageException(StorageError.UNSUPPORTED, "Cannot change a vault root")
-        if (writers.keys.any { under(it, ref) }) throw StorageException(StorageError.CONFLICT, "Vault file is being written")
+        if (writers.keys.any { under(it, ref) }) throw StorageException(StorageError.CONFLICT, "Vault file is being written",
+            detail = StorageFailureDetail.Delete.BUSY)
+    }
+
+    private fun mutable(ref: NodeRef): CryptomatorNode {
+        requireMutable(ref)
         return fresh(ref)
     }
 
@@ -271,6 +326,55 @@ internal class CryptomatorStorageProvider private constructor(
         volume.delete(mutable(ref))
         createdFiles.remove(ref)
         Unit
+    }
+
+    override suspend fun statForDeletion(ref: NodeRef): Entry {
+        val deletion = currentCoroutineContext().deletion()
+        return io {
+            deletion?.locks?.close()
+            val node = mutable(ref)
+            volume.checkDeletion(node)
+            deletion?.remember(ref, node)
+            val parent = locations.getValue(ref).parent
+            deletion?.remember(parent, nodes.getValue(parent))
+            entry(ref, node)
+        }
+    }
+
+    override suspend fun deleteChecked(entry: Entry) {
+        val caller = currentCoroutineContext()
+        val deletion = caller.deletion()
+        val ref = entry.ref
+        io {
+            requireMutable(ref)
+            val original = deletion?.originals?.get(ref)
+            val parent = locations.getValue(ref).parent
+            val node = if (original != null && original.version != null && original.path == original.payload) {
+                // All stores check the expected file version as part of delete. Re-resolve the
+                // parent mapping, but don't fetch the same leaf metadata a second time.
+                fresh(parent, folder = true)
+                original
+            } else fresh(ref)
+            // Even without a strong file version, the containing directory ID must still match.
+            deletion?.remember(parent, nodes.getValue(parent))
+            volume.checkDeletion(node)
+            deletion?.remember(ref, node)
+            entry.requireSameForDeletion(entry(ref, node))
+            caller.ensureActive()
+            val locks = deletion?.locks
+            if (locks != null && node.path == node.payload) {
+                locks.withFileLock(node.path) {
+                    caller.ensureActive()
+                    volume.delete(node)
+                }
+            } else {
+                locks?.close()
+                caller.ensureActive()
+                volume.delete(node)
+            }
+            deletion?.originals?.remove(ref)
+            createdFiles.remove(ref)
+        }
     }
 
     override suspend fun openWrite(ref: NodeRef): OutputStream = io {

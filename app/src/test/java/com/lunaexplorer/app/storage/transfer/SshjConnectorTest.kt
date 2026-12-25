@@ -198,6 +198,20 @@ class SshjConnectorTest {
         }
     }
 
+    @Test fun `checked SFTP deletion uses one no-follow lookup and refuses redirected roots`() {
+        server.files["/vault/data"] = byteArrayOf(1)
+        connect().use { client ->
+            server.stats.clear()
+            client.deleteChecked("data") { assertEquals(1L, it.size) }
+            assertEquals(listOf("/vault", "/vault/data"), server.stats)
+            assertTrue(server.files.isEmpty())
+            server.files["/vault/data"] = byteArrayOf(2)
+            server.redirectRoot = true
+            assertEquals(StorageError.UNSUPPORTED, failure { client.deleteChecked("data") { } }.reason)
+            assertTrue("/vault/data" in server.files)
+        }
+    }
+
     @Test fun `small sequential reads share fetched blocks`() {
         val bytes = ByteArray(128 * 1_024) { it.toByte() }
         server.files["/vault/data"] = bytes
@@ -367,6 +381,7 @@ class SshjConnectorTest {
         var closed = false
 
         override fun canonicalize(path: String): String = if (redirectRoot && path == "/vault") "/outside" else path
+        override fun rm(path: String) { files.remove(path) }
         override fun lstat(path: String): FileAttributes {
             stats += path
             return when {

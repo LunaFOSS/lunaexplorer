@@ -117,7 +117,7 @@ internal fun parseClipTime(text: String): Long? {
     return hours * 3_600_000 + parts[1].toLong() * 60_000 + seconds * 1000 + fraction
 }
 
-private data class ClipSaveRequest(val name: String, val start: Long, val end: Long, val burn: Boolean)
+private data class ClipSaveRequest(val name: String, val start: Long, val end: Long, val burn: Boolean, val verify: Boolean)
 private data class QueuedVideoClip(val id: String, val name: String, val destination: String)
 private data class ClipOverwrite(val folder: Entry, val destination: String, val clip: ClipSaveRequest)
 
@@ -132,6 +132,7 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
     val scope = rememberCoroutineScope()
     val browserState by viewModel.state.collectAsStateWithLifecycle()
     val selection = remember(player) { player.clipSelection() }
+    var verify by rememberSaveable(entry.ref) { mutableStateOf(browserState.preferences.verifyTransfers) }
     var pending by remember { mutableStateOf<ClipSaveRequest?>(null) }
     var overwrite by remember { mutableStateOf<ClipOverwrite?>(null) }
     var vaultSave by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -180,7 +181,7 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
                 exportVideoClip(context, player.source,
                     VideoClipRequest(clip.start, clip.end, clip.burn, selection), output) { exportProgress = it }
                 exportProgress = null
-                val operationId = viewModel.files.saveClip(output, folder.ref, clip.name, vaultConfirmed, replacement)
+                val operationId = viewModel.files.saveClip(output, folder.ref, clip.name, vaultConfirmed, replacement, clip.verify)
                 owned = null
                 queued = QueuedVideoClip(operationId, clip.name, destination)
             } catch (cancelled: CancellationException) {
@@ -239,11 +240,12 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
                 buffering = player.buffering,
                 readPosition = { player.refreshPosition(); player.framePosition },
                 savingTo = savingTo,
+                verify = verify, onVerify = { verify = it },
                 onSave = { name, start, end, burn ->
                     player.pause()
                     focus.clearFocus()
                     keyboard?.hide()
-                    pending = ClipSaveRequest(name, start, end, burn)
+                    pending = ClipSaveRequest(name, start, end, burn, verify)
                 },
                 preview = { burn ->
                     SideEffect { player.setSubtitlesVisible(burn) }
@@ -324,6 +326,8 @@ internal fun VideoClipEditor(
     exportProgress: VideoClipProgress? = null,
     onCancel: () -> Unit = {},
     savingTo: String? = null,
+    verify: Boolean = false,
+    onVerify: (Boolean) -> Unit = {},
     preview: @Composable (Boolean) -> Unit = {},
 ) {
     var name by rememberSaveable { mutableStateOf(fileName) }
@@ -470,7 +474,8 @@ internal fun VideoClipEditor(
                 if (!compactEditing) {
                     HorizontalDivider()
                     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.End) {
+                        verticalAlignment = Alignment.CenterVertically) {
+                        VerifyCheckbox(verify, Modifier.weight(1f), enabled = editable, onChange = onVerify)
                         Button(onClick = {
                             stopEditing()
                             if (valid) onSave(name, requireNotNull(start), requireNotNull(end), burn)

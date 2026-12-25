@@ -34,7 +34,8 @@ internal const val EXTRACT_HERE = "Extract here"
 internal const val EXTRACT_DESTINATION_HINT = "Open the destination folder, then tap $EXTRACT_HERE"
 
 @Composable
-fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, onCreate: (String, ArchiveOptions, Boolean) -> Unit) {
+fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, verifyByDefault: Boolean = false,
+    onCreate: (name: String, options: ArchiveOptions, deleteAfter: Boolean, verify: Boolean) -> Unit) {
     val suggested = remember(entries) {
         entries.singleOrNull()?.name?.substringBeforeLast('.')?.ifBlank { null } ?: "archive"
     }
@@ -47,6 +48,7 @@ fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, onCreate: (String
     var confirm by remember { mutableStateOf("") }
     var reveal by rememberSaveable { mutableStateOf(false) }
     var deleteAfter by rememberSaveable { mutableStateOf(false) }
+    var verify by rememberSaveable { mutableStateOf(verifyByDefault) }
     val canDelete = entries.all { Capability.DELETE in it.capabilities }
     val fileName = "${name.trim()}.${format.extension}"
     val singleFileOnly = (format == ArchiveFormat.GZIP || format == ArchiveFormat.XZ) &&
@@ -127,6 +129,7 @@ fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, onCreate: (String
                     }
                 }
 
+                ArchiveOption("Verify (SHA-256)", verify, enabled = true) { verify = it }
                 ArchiveOption("Delete files after archiving", deleteAfter, canDelete) { deleteAfter = it }
                 Text("${entries.size} item${if (entries.size == 1) "" else "s"} will be added.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -137,7 +140,7 @@ fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, onCreate: (String
                 onClick = {
                     onCreate(fileName, ArchiveOptions(format, level, comment.trim(),
                         if (encrypting) encryption else ZipEncryption.NONE, if (encrypting) password else ""),
-                        deleteAfter && canDelete)
+                        deleteAfter && canDelete, verify)
                 },
                 enabled = valid,
             ) { Text("Create") }
@@ -148,7 +151,8 @@ fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, onCreate: (String
 
 @Composable
 fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, canExtractHere: Boolean = true,
-    canOverwrite: Boolean? = false, overwriteByDefault: Boolean = false, onExtract: (ExtractPlan, Boolean) -> Unit) {
+    canOverwrite: Boolean? = false, overwriteByDefault: Boolean = false, verifyByDefault: Boolean = false,
+    onExtract: (ExtractPlan, Boolean) -> Unit) {
     val suggested = remember(archive) {
         archive.name.removeSuffix(".gz").removeSuffix(".xz").removeSuffix(".bz2").removeSuffix(".tar")
             .substringBeforeLast('.').ifBlank { "extracted" }
@@ -159,6 +163,7 @@ fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, canExtractHere: Boolean
     var password by remember { mutableStateOf("") }
     var reveal by rememberSaveable { mutableStateOf(false) }
     var deleteAfter by rememberSaveable { mutableStateOf(false) }
+    var verify by rememberSaveable(archive.ref) { mutableStateOf(verifyByDefault) }
     val canDelete = !archive.ref.isVaultEntry && Capability.DELETE in archive.capabilities
     var overwrite by rememberSaveable(archive.ref) { mutableStateOf(overwriteByDefault) }
     val showOverwrite = canDelete && deleteAfter && canOverwrite == true
@@ -196,6 +201,7 @@ fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, canExtractHere: Boolean
                         })
                 }
                 ArchiveOption("Rename conflicting files and folders", keepBoth, enabled = true) { keepBoth = it }
+                ArchiveOption("Verify (SHA-256)", verify, enabled = true) { verify = it }
                 if (!archive.ref.isVaultEntry) ArchiveOption("Delete archive after extraction", deleteAfter, canDelete) { deleteAfter = it }
                 if (showOverwrite) {
                     ArchiveOption("Overwrite then delete", overwrite, enabled = true) { overwrite = it }
@@ -207,7 +213,7 @@ fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, canExtractHere: Boolean
             fun extract(here: Boolean) {
                 val plan = ExtractPlan(intoFolder = if (intoFolder) folder else null,
                     password = if (encryptable) password else "", deleteAfter = deleteAfter && canDelete,
-                    keepBoth = keepBoth, overwriteSource = showOverwrite && overwrite)
+                    keepBoth = keepBoth, overwriteSource = showOverwrite && overwrite, verify = verify)
                 onExtract(plan, here)
             }
             val ready = (!intoFolder || folder.isNotEmpty()) && (!deleteAfter || !canDelete || canOverwrite != null)

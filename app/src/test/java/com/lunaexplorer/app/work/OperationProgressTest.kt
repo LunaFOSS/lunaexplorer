@@ -9,6 +9,52 @@ class OperationProgressTest {
     private val second = NodeRef("local", "file2")
     private val request = OperationRequest(type = OperationType.COPY, sources = listOf(first, second))
 
+    @Test fun `deletion tracks confirmed items separately from selection progress and scan time`() {
+        var time = 0L
+        val tracker = OperationProgressTracker(request.copy(type = OperationType.DELETE)) { time }
+        val scan = OperationEvent.Progress(request.id, first, "folder", 0, null, 0, 2,
+            ProgressPhase.SCANNING, counts = OperationCounts(8))
+        tracker.record(scan)
+        assertNull(tracker.updates.value.percent)
+        assertTrue(tracker.updates.value.heading.contains("8"))
+        time += 30_000
+        tracker.record(scan.copy(phase = ProgressPhase.DELETING, counts = OperationCounts(0, 8)))
+        repeat(4) { index ->
+            val child = NodeRef("local", "child$index")
+            time += 500
+            tracker.record(OperationEvent.SourceChanged(request.id, child, counts = OperationCounts(index + 1, 8)))
+            tracker.record(OperationEvent.Journal(request.id, JournalPhase.DELETING_SOURCE, child))
+        }
+        with(tracker.updates.value) {
+            assertEquals(50, percent)
+            assertEquals(0f, batchFraction)
+            assertEquals(2.0, itemsPerSecond)
+            assertEquals(2L, secondsLeft)
+            assertEquals(0L, transferred)
+            assertTrue(heading.contains("4/8") && heading.contains("1/2"))
+        }
+        tracker.record(scan.copy(source = second, completedItems = 1))
+        assertEquals(.5f, tracker.updates.value.batchFraction)
+        assertNull(tracker.updates.value.itemsPerSecond)
+        assertNull(tracker.updates.value.percent)
+    }
+
+    @Test fun `checking and removing items use separate counters and do not carry over to the next selection`() {
+        val tracker = OperationProgressTracker(request.copy(type = OperationType.MOVE))
+        val check = OperationEvent.Progress(request.id, first, "folder", 8192, null, 0, 2,
+            ProgressPhase.CHECKING_DESTINATION, phaseBytes = 0, counts = OperationCounts(5, 8))
+        tracker.record(check)
+        assertEquals(62, tracker.updates.value.percent)
+        tracker.record(OperationEvent.Journal(request.id, JournalPhase.DELETING_SOURCE, first))
+        assertNull(tracker.updates.value.counts)
+        tracker.record(check.copy(phase = ProgressPhase.DELETING, counts = OperationCounts(0, 8)))
+        tracker.record(OperationEvent.SourceChanged(request.id, first, counts = OperationCounts(8, 8)))
+        assertEquals(100, tracker.updates.value.percent)
+        tracker.record(OperationEvent.Journal(request.id, JournalPhase.DELETING_SOURCE, second))
+        assertNull(tracker.updates.value.counts)
+        assertEquals(8192L, tracker.updates.value.transferred)
+    }
+
     @Test fun `a new file and its verification have separate rates without counting verification as a second copy`() {
         var millis = 0L
         val tracker = OperationProgressTracker(request) { millis }
@@ -28,6 +74,9 @@ class OperationProgressTest {
             assertEquals(4096L, transferred)
             assertNull(bytesPerSecond)
         }
+        tracker.record(chunk.copy(bytesCopied = 4096, phase = ProgressPhase.CHECKING_ORIGINAL, phaseBytes = 100))
+        assertEquals("Checking original", tracker.updates.value.phase)
+        assertEquals(4096L, tracker.updates.value.transferred)
         tracker.record(OperationEvent.Progress(request.id, second, "two", 20, null, 1, 2))
         with(tracker.updates.value) {
             assertEquals(4116L, transferred)

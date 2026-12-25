@@ -33,8 +33,8 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 32
-        versionName = "1.20.0"
+        versionCode = 33
+        versionName = "1.21.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake {
             arguments += "-DLUNA_ASS_SOURCE_CACHE=${layout.buildDirectory.dir("ass-sources").get().asFile.absolutePath}"

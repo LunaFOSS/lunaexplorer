@@ -53,12 +53,12 @@ class ArchiveOperationTest {
     }
 
     @Test fun `archive verification is distinct from transferring the members`() = runBlocking {
-        val create = createRequest(sources(3)).copy(deleteAfterArchive = true)
+        val create = createRequest(sources(3)).copy(deleteAfterArchive = true, verify = true)
         val events = mutableListOf<OperationEvent.Progress>()
         assertTrue(engine.run(create) { if (it is OperationEvent.Progress) events += it }.successful)
         val archive = requireNotNull(storage.childRef(destination, "bundle.zip"))
         val extract = OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
-            destination = sourceFolder, deleteAfterArchive = true)
+            destination = sourceFolder, deleteAfterArchive = true, verify = true)
         assertTrue(engine.run(extract) { if (it is OperationEvent.Progress) events += it }.successful)
         for (phase in listOf(ProgressPhase.COMPRESSING, ProgressPhase.EXTRACTING)) {
             val last = events.indexOfLast { it.phase == phase }
@@ -253,7 +253,7 @@ class ArchiveOperationTest {
 
     @Test fun `archiving removes sources only after the archive is verified and published`() = runBlocking {
         val refs = sources(2)
-        val request = createRequest(listOf(sourceFolder)).copy(deleteAfterArchive = true)
+        val request = createRequest(listOf(sourceFolder)).copy(deleteAfterArchive = true, verify = true)
         var published = false
         val result = engine.run(request) { event ->
             if (event is OperationEvent.Journal && event.phase == JournalPhase.PUBLISHED) {
@@ -279,7 +279,7 @@ class ArchiveOperationTest {
     @Test fun `a corrupt archive write retains every source`() = runBlocking {
         val refs = sources(2)
         storage.corruptStageReads = true
-        val result = engine.run(createRequest(refs).copy(deleteAfterArchive = true))
+        val result = engine.run(createRequest(refs).copy(deleteAfterArchive = true, verify = true))
 
         assertFalse(result.successful)
         assertTrue(refs.all(storage::exists))
@@ -349,7 +349,7 @@ class ArchiveOperationTest {
         assertTrue(engine.run(createRequest(sources(2))).successful)
         val archive = requireNotNull(storage.childRef(destination, "bundle.zip"))
         val result = engine.run(OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
-            destination = destination, name = "unpacked", deleteAfterArchive = true))
+            destination = destination, name = "unpacked", deleteAfterArchive = true, verify = true))
 
         assertTrue(result.successful)
         assertFalse(storage.exists(archive))
@@ -378,7 +378,7 @@ class ArchiveOperationTest {
         }
         val checked = OperationEngine(ProviderRegistry(listOf(corrupt)))
         val result = checked.run(OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
-            destination = destination, name = "unpacked", deleteAfterArchive = true))
+            destination = destination, name = "unpacked", deleteAfterArchive = true, verify = true))
 
         assertFalse(result.successful)
         assertTrue(storage.exists(archive))
@@ -410,10 +410,14 @@ class ArchiveOperationTest {
                 if (source == ref && ++reads == 2) ByteArrayInputStream("truncated".toByteArray())
                 else storage.openRead(source)
         }
-        val result = OperationEngine(ProviderRegistry(listOf(changing)))
-            .run(createRequest(listOf(ref)).copy(deleteAfterArchive = true))
-
-        assertFalse(result.successful)
+        // The second read is the final source check, after publication and flush.
+        val failure = runCatching {
+            OperationEngine(ProviderRegistry(listOf(changing)))
+                .run(createRequest(listOf(ref)).copy(deleteAfterArchive = true))
+        }.exceptionOrNull()
+        assertTrue(failure is StorageException)
+        assertEquals(2, reads)
+        assertNotNull(storage.childRef(destination, "bundle.zip"))
         assertEquals("contents 1", storage.text(ref))
     }
 
@@ -628,10 +632,14 @@ class ArchiveOperationTest {
             val providers = ProviderRegistry(listOf(changing))
             val staging = temporary.newFolder(format.name)
             val checked = OperationEngine(providers, archives = ArchiveEngine(providers, stagingDirectory = staging))
-            val result = checked.run(OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
-                destination = destination, name = "unpacked-${format.name}", deleteAfterArchive = true))
-
-            assertFalse(result.successful)
+            val failure = runCatching {
+                checked.run(OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+                    destination = destination, name = "unpacked-${format.name}", deleteAfterArchive = true))
+            }.exceptionOrNull()
+            assertTrue(failure is StorageException)
+            assertEquals(2, reads)
+            val output = requireNotNull(storage.childRef(destination, "unpacked-${format.name}"))
+            assertEquals("original", storage.text(requireNotNull(storage.childRef(output, "readme.txt"))))
             assertTrue(storage.exists(archive))
             assertArrayEquals(original, storage.openRead(archive).use { it.readBytes() })
             assertTrue(staging.listFiles().orEmpty().isEmpty())

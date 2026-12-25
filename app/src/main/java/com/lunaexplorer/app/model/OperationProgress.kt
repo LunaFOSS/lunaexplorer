@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.model
 
+import com.lunaexplorer.core.OperationCounts
 import java.util.Locale
 import kotlin.math.ceil
 
@@ -15,18 +16,25 @@ data class OperationProgress(
     val archive: Boolean = false,
     val step: Int = 0,
     val steps: Int = 0,
+    val counts: OperationCounts? = null,
+    val itemsPerSecond: Double? = null,
 ) {
     private val knownSize = totalBytes?.takeIf { it > 0 && bytes != null && bytes in 0..it }
+    private val knownCount = counts?.total?.takeIf { it > 0 }
     private val percentage = when {
         knownSize != null && bytes != null -> bytes * 100.0 / knownSize
+        knownCount != null && counts != null -> counts.completed.coerceIn(0, knownCount) * 100.0 / knownCount
+        counts != null -> null
         totalItems > 1 -> completedItems.coerceIn(0, totalItems) * 100.0 / totalItems
         else -> null
     }
     val fraction: Float? get() = percentage?.let { (it / 100).toFloat() }
     val percent: Int? get() = percentage?.toInt()
-    val batchFraction: Float? get() = if (!archive && totalItems > 1 && knownSize != null)
+    val batchFraction: Float? get() = if (!archive && totalItems > 1 && (knownSize != null || counts != null))
         completedItems.coerceIn(0, totalItems).toFloat() / totalItems else null
     val secondsLeft: Long? get() {
+        if (knownCount != null && counts != null && counts.completed < knownCount && itemsPerSecond != null && itemsPerSecond > 0)
+            return ceil((knownCount - counts.completed) / itemsPerSecond).toLong()
         if (knownSize == null || bytes == null || bytesPerSecond == null || bytesPerSecond <= 0 || bytes >= knownSize) return null
         return ceil((knownSize - bytes).toDouble() / bytesPerSecond).toLong()
     }
@@ -36,7 +44,7 @@ data class OperationProgress(
         when {
             archive && totalItems > 0 -> "$completedItems/$totalItems entries"
             archive && completedItems > 0 -> if (completedItems == 1) "1 entry" else "$completedItems entries"
-            totalItems > 1 && knownSize == null -> "$completedItems/$totalItems done"
+            totalItems > 1 && knownSize == null && counts == null -> "$completedItems/$totalItems done"
             totalItems > 1 -> "Item ${(completedItems + 1).coerceAtMost(totalItems)}/$totalItems"
             else -> null
         },
@@ -48,7 +56,9 @@ data class OperationProgress(
         transferred > 0 -> "${formatByteCount(transferred)} processed"
         else -> null
     }
-    val speed: String? get() = bytesPerSecond?.let { "${formatByteCount(it)}/s" }
+    val speed: String? get() = itemsPerSecond?.let {
+        if (it < 1) "${ceil(1 / it).toLong()} s/item" else String.format(Locale.getDefault(), "%.1f items/s", it)
+    } ?: bytesPerSecond?.let { "${formatByteCount(it)}/s" }
     val remaining: String? get() = secondsLeft?.let {
         when {
             it < 60 -> "~${it}s left"
@@ -57,7 +67,13 @@ data class OperationProgress(
         }
     }
     val metrics: String get() = listOfNotNull(volume, speed, remaining).joinToString(" · ")
-    val heading: String get() = listOf(phase, position).filter(String::isNotEmpty).joinToString(" · ")
+    val activity: String get() = when {
+        counts == null -> phase
+        knownCount != null -> "$phase · ${counts.completed}/$knownCount ${if (knownCount == 1) "item" else "items"}"
+        counts.files -> "$phase · ${counts.completed} ${if (counts.completed == 1) "file" else "files"} done"
+        else -> "$phase · ${counts.completed} found"
+    }
+    val heading: String get() = listOf(activity, position).filter(String::isNotEmpty).joinToString(" · ")
 }
 
 internal fun formatByteCount(bytes: Long): String {

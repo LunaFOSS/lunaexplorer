@@ -186,12 +186,13 @@ private fun ExportTree(
         }
     }
     if (choosingFolder) {
+        var verify by rememberSaveable { mutableStateOf(state.preferences.verifyTransfers) }
         FolderDestinationChooser(viewModel, state.preferences.showHidden, onDismiss = { choosingFolder = false },
-            deviceOnly = true) { folder, _ ->
+            deviceOnly = true, footer = { VerifyCheckbox(verify) { verify = it } }) { folder, _ ->
             choosingFolder = false
             confirmExport { selection, withPasswords ->
                 writingToFolder = true
-                viewModel.transfer.exportToFolder(folder.ref, suggestedName(), selection, withPasswords) {
+                viewModel.transfer.exportToFolder(folder.ref, suggestedName(), selection, withPasswords, verify) {
                     writingToFolder = false
                 }
             }

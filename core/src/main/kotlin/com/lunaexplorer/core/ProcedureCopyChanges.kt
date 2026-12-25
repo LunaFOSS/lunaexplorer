@@ -90,7 +90,9 @@ internal class CopyChangesPlanner(private val registry: ProviderRegistry, privat
             } else {
                 val lastCopy = previous[row.path]
                 val originalMatches = !backup.verifyContents && lastCopy?.source?.unchanged(original) == true
-                val destinationMatches = !backup.verifyContents && lastCopy?.destination?.unchanged(destination) == true
+                // An earlier fast copy recorded the source digest but never read the destination back.
+                val destinationMatches = !backup.verifyContents && lastCopy?.destination?.unchanged(destination) == true &&
+                    (step.verify != true || lastCopy.verified)
                 val differentSizes = original.size != null && destination.size != null && original.size != destination.size
                 val conflictReason = if (lastCopy == null) "Existing destination differs" else "Destination changed since the backup"
                 when {
@@ -102,11 +104,19 @@ internal class CopyChangesPlanner(private val registry: ProviderRegistry, privat
                     }
                     else -> {
                         val destinationHash = if (destinationMatches) checkNotNull(lastCopy).sha256 else comparison.hash(destination)
-                        val originalHash = if (originalMatches) checkNotNull(lastCopy).sha256 else comparison.hash(original)
+                        val originalHash = when {
+                            originalMatches -> checkNotNull(lastCopy).sha256
+                            // A size difference already proves a change. Check the version at copy time and
+                            // compute the new digest in the transfer stream instead of reading the file twice.
+                            differentSizes && !backup.verifyContents &&
+                                (original.version != null || original.modified != null) -> null
+                            else -> comparison.hash(original)
+                        }
                         when {
-                            originalHash == destinationHash -> {
+                            originalHash != null && originalHash == destinationHash -> {
                                 matches += ComparedCopy(row.path, ExpectedOperationSource(original),
-                                    ExpectedOperationSource(destination), originalHash)
+                                    ExpectedOperationSource(destination), originalHash,
+                                    verified = !destinationMatches || lastCopy?.verified == true)
                                 unchanged++
                             }
                             lastCopy?.sha256 == destinationHash -> {
@@ -121,7 +131,8 @@ internal class CopyChangesPlanner(private val registry: ProviderRegistry, privat
             }
         }
         val request = if (!previewOnly && selected.isNotEmpty()) {
-            compared.copy(rows = selected).copyRequest(FolderCopyDirection.LEFT_TO_RIGHT, selected.mapTo(mutableSetOf()) { it.path })
+            compared.copy(rows = selected).copyRequest(FolderCopyDirection.LEFT_TO_RIGHT,
+                selected.mapTo(mutableSetOf()) { it.path }, verify = step.verify)
         } else null
         return CopyChangesPlan(request, conflicts, matches, CopyChangesPreview(preview, unchanged, destinationOnly), compared.right.name)
     }

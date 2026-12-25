@@ -144,6 +144,7 @@ data class Preferences(
     val recycleBin: Boolean = true,
     val overwriteDeleteDefault: OverwriteDeleteDefault = OverwriteDeleteDefault.VAULT_IMPORTS,
     val operationHistoryLimit: Int? = null,
+    val verifyTransfers: Boolean = false,
     /** Applies even when [confirmDelete] is off. */
     val warnLargeDelete: Boolean = false,
     val largeDeleteGb: Int = 10,
@@ -217,6 +218,7 @@ data class SessionChoices(
     val confirmDelete: Boolean? = null,
     val recycleBin: Boolean? = null,
     val dropAction: DropAction? = null,
+    val verifyDrop: Boolean? = null,
     val versionedDelete: VersionedDelete? = null,
     val skipVaultTransferWarning: Boolean = false,
     val skipVaultDeleteWarning: Boolean = false,

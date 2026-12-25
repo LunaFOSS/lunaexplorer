@@ -15,6 +15,78 @@ class ProcedureCopyChangesTest {
     private val destination = storage.folder(storage.root, "destination")
     private val history = History()
 
+    @Test fun `backup readback is optional and enabling it checks earlier unverified destinations once`() = runBlocking {
+        storage.file(source, "data", "source")
+        var destinationReads = 0
+        val counted = object : StorageProvider by storage {
+            override suspend fun openRead(ref: NodeRef) = storage.openRead(ref).also {
+                if (storage.under(ref, destination)) destinationReads++
+            }
+        }
+        val providers = ProviderRegistry(listOf(counted))
+        val step = step()
+        assertTrue(run(step, providers).successful)
+        assertTrue(run(step, providers).outcomes.isEmpty())
+        assertEquals(0, destinationReads)
+
+        val verified = step.copy(verify = true)
+        assertEquals(CopyChangesAction.CHECK, preview(verified).rows.single().action)
+        assertTrue(run(verified, providers).outcomes.isEmpty())
+        assertEquals(1, destinationReads)
+        assertTrue(run(verified, providers).outcomes.isEmpty())
+        assertEquals(1, destinationReads)
+    }
+
+    @Test fun `a size change needs only one source read and still checks the backup before replacing it`() = runBlocking {
+        val file = storage.file(source, "data", "first")
+        val step = step()
+        assertTrue(run(step).successful)
+        val previous = requireNotNull(storage.childRef(destination, "data"))
+        storage.setText(file, "now larger")
+        val reads = mutableListOf<NodeRef>()
+        val counted = object : StorageProvider by storage {
+            override suspend fun openRead(ref: NodeRef) = storage.openRead(ref).also { reads += ref }
+        }
+
+        assertTrue(run(step, ProviderRegistry(listOf(counted))).successful)
+        assertEquals(1, reads.count { it == file })
+        assertEquals(1, reads.count { it == previous })
+        assertEquals("now larger", storage.text(requireNotNull(storage.childRef(destination, "data"))))
+        assertTrue(run(step).outcomes.isEmpty())
+    }
+
+    @Test fun `a queued size change protects destination edits even with identical metadata and readback off`() = runBlocking {
+        val file = storage.file(source, "data", "first")
+        val step = step()
+        assertTrue(run(step).successful)
+        val previous = requireNotNull(storage.childRef(destination, "data"))
+        storage.setText(file, "now larger")
+        val execution = ProcedureExecution(ProcedurePlanner(registry, copyHistory = history), OperationEngine(registry))
+        val request = OperationRequest(type = OperationType.PROCEDURE, procedureId = "backup",
+            steps = listOf(step), verify = false)
+        val result = execution.run(request, onStep = { _, _ -> }, onEvent = {}, onOperation = {
+            storage.openWrite(previous).use { it.write("other".toByteArray()) }
+        })
+
+        assertFalse(result.successful)
+        assertEquals("other", storage.text(previous))
+        assertFalse(storage.hasStages())
+    }
+
+    @Test fun `an inherited verification failure leaves no backup baseline`() = runBlocking {
+        storage.file(source, "data", "source")
+        storage.corruptStageReads = true
+        val step = step()
+        val execution = ProcedureExecution(ProcedurePlanner(registry, copyHistory = history), OperationEngine(registry))
+        val request = OperationRequest(type = OperationType.PROCEDURE, procedureId = "backup",
+            steps = listOf(step), verify = true)
+        val result = execution.run(request, onStep = { _, _ -> }, onEvent = {})
+
+        assertFalse(result.successful)
+        assertNull(storage.childRef(destination, "data"))
+        assertTrue(history.readCopies(CopyChangesScope("backup", step.id, source, destination)).isEmpty())
+    }
+
     @Test fun `later backups copy changed files only and preserve destination-only files`() = runBlocking {
         val nested = storage.folder(source, "photos")
         val changed = storage.file(nested, "picture.jpg", "first")

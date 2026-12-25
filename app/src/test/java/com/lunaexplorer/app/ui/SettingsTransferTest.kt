@@ -84,12 +84,13 @@ class SettingsTransferTest {
             written = null
             harness.vaultKeys.personPresent = true
             assertTrue(transfer.unlockForExport(credentials))
-            transfer.exportToFolder(folder, "settings.json", credentials, withPasswords = true) { written = it }
+            transfer.exportToFolder(folder, "settings.json", credentials, withPasswords = true, verify = true) { written = it }
             assertTrue(harness.awaitUntil { graph.database.queue.value.isNotEmpty() })
             val id = graph.database.queue.value.single().id
             val request = requireNotNull(runBlocking { graph.database.request(id) })
             assertEquals(OperationType.COPY, request.type)
             assertEquals(folder, request.destination)
+            assertEquals(true, request.verify)
             val input = request.sources.single()
             val provider = graph.providers.provider(input)
             assertTrue(runBlocking { provider.roots().isEmpty() })

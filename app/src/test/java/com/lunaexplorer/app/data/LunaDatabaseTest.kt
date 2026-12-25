@@ -326,6 +326,20 @@ class LunaDatabaseTest {
         database = LunaDatabase(context, databaseName)
     }
 
+    @Test fun `legacy vault references do not appear in exported history`() = runBlocking {
+        val root = NodeRef("vault-test", "secret-ref")
+        val request = OperationRequest(type = OperationType.DELETE, sources = listOf(root), vaultConfirmed = true)
+        database.enqueue(request, "Private selection")
+        database.journal(request.id, "deleting source", listOf(root), source = root)
+        database.finish(request.id, "FAILED", "1 failed")
+        reopen()
+        val output = java.io.StringWriter()
+        database.exportReport(request.id, output)
+        assertTrue("deleting source" in output.toString())
+        assertFalse(root.provider in output.toString())
+        assertFalse(root.key in output.toString())
+    }
+
     @Test fun boundedPreviewRetainsCompleteExportableJournalAfterReopen() = runBlocking {
         val request = operation()
         database.enqueue(request, "Large copy")

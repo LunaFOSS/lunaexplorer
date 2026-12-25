@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -123,7 +124,7 @@ internal fun OperationsStrip(operation: QueueItem, active: Int, onQueue: () -> U
                                 "$active active".takeIf { active > 1 }, operation.bytes.takeIf { it > 0 }?.let { formatBytes(it) })
                                 .joinToString("  ·  "),
                             style = MaterialTheme.typography.bodySmall, color = muted,
-                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            maxLines = if (progress?.counts != null) 2 else 1, overflow = TextOverflow.Ellipsis,
                         )
                     }
                     Spacer(Modifier.width(8.dp))
@@ -260,12 +261,13 @@ internal fun SelectionBar(
     val entries = selection.entries
     val sourceVault = selection.sourceVault
     if (dialogs.movingToVault && sourceVault != null) {
+        var verify by remember(sourceVault) { mutableStateOf(state.preferences.verifyTransfers) }
         FolderDestinationChooser(viewModel, state.preferences.showHidden, onDismiss = { dialogs.movingToVault = false },
-            sourceVault = sourceVault) { folder, _ ->
+            sourceVault = sourceVault, footer = { VerifyCheckbox(verify) { verify = it } }) { folder, _ ->
             dialogs.movingToVault = false
             val unlocked = viewModel.unlockedFileVaults.value
             if (selection.canMove && sourceVault in unlocked && folder.ref.provider in unlocked && folder.ref.provider != sourceVault) {
-                viewModel.dropInto(entries, folder.ref, move = true)
+                viewModel.dropInto(entries, folder.ref, move = true, verify = verify)
             }
         }
     }
@@ -376,40 +378,54 @@ private fun BarAction(icon: ImageVector, label: String, modifier: Modifier, enab
 
 @Composable
 internal fun ClipboardBar(clipboard: Clipboard, state: BrowserState, viewModel: BrowserViewModel) {
-    Surface(color = MaterialTheme.colorScheme.primaryContainer, tonalElevation = 3.dp) {
-        Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            val unpacking = viewModel.operations.isExtraction(clipboard)
-            Icon(when {
-                unpacking -> Icons.Outlined.Unarchive
-                clipboard.move -> Icons.AutoMirrored.Outlined.DriveFileMove
-                else -> Icons.Outlined.ContentCopy
-            }, null, Modifier.size(18.dp))
-            Spacer(Modifier.width(10.dp))
-            var listing by remember { mutableStateOf(false) }
-            Column(Modifier.weight(1f).combinedClickable(onClick = { listing = !listing }, role = Role.Button)
-                .padding(vertical = 6.dp)) {
-                Text(when {
-                    clipboard.extract != null -> "Extracting"
-                    unpacking -> "Extracting ${clipboard.entries.size}"
-                    clipboard.move -> "Moving ${clipboard.entries.size}"
-                    else -> "Copying ${clipboard.entries.size}"
-                }, style = MaterialTheme.typography.labelLarge)
-                Text(clipboard.entries.joinToString(", ") { it.name },
-                    style = MaterialTheme.typography.bodySmall, maxLines = if (listing) 6 else 1,
-                    overflow = TextOverflow.Ellipsis)
-            }
-            val canPaste = state.canPasteHere
-            // The archive password is asked at paste, not at copy: the clipboard outlives navigation.
-            if (!clipboard.move && clipboard.extract == null) {
-                TextButton(onClick = {
-                    viewModel.requireArchivePassword(clipboard.entries) { viewModel.operations.paste(keep = true) }
-                }, enabled = canPaste) { Text(if (unpacking) "Extract, keep" else "Paste, keep") }
-            }
+    val unpacking = viewModel.operations.isExtraction(clipboard)
+    val canPaste = state.canPasteHere
+    val verify = clipboard.verify ?: state.preferences.verifyTransfers
+    var listing by remember { mutableStateOf(false) }
+    val summary: @Composable RowScope.() -> Unit = {
+        Icon(when {
+            unpacking -> Icons.Outlined.Unarchive
+            clipboard.move -> Icons.AutoMirrored.Outlined.DriveFileMove
+            else -> Icons.Outlined.ContentCopy
+        }, null, Modifier.size(18.dp))
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f).combinedClickable(onClick = { listing = !listing }, role = Role.Button)
+            .padding(vertical = 6.dp)) {
+            Text(when {
+                clipboard.extract != null -> "Extracting"
+                unpacking -> "Extracting ${clipboard.entries.size}"
+                clipboard.move -> "Moving ${clipboard.entries.size}"
+                else -> "Copying ${clipboard.entries.size}"
+            }, style = MaterialTheme.typography.labelLarge)
+            Text(clipboard.entries.joinToString(", ") { it.name },
+                style = MaterialTheme.typography.bodySmall, maxLines = if (listing) 6 else 1,
+                overflow = TextOverflow.Ellipsis)
+        }
+    }
+    val cancel: @Composable () -> Unit = {
+        ToolIcon(Icons.Outlined.Close, "Cancel", onClick = viewModel.operations::clearClipboard)
+    }
+    val actions: @Composable () -> Unit = {
+        VerifyCheckbox(verify, onChange = viewModel.operations::verifyClipboard)
+        // The archive password is asked at paste, not at copy: the clipboard outlives navigation.
+        if (!clipboard.move && clipboard.extract == null) {
             TextButton(onClick = {
-                viewModel.requireArchivePassword(clipboard.entries) { viewModel.operations.paste() }
-            }, enabled = canPaste) { Text(if (unpacking) EXTRACT_HERE else "Paste here") }
-            ToolIcon(Icons.Outlined.Close, "Cancel", onClick = viewModel.operations::clearClipboard)
+                viewModel.requireArchivePassword(clipboard.entries) { viewModel.operations.paste(keep = true) }
+            }, enabled = canPaste) { Text(if (unpacking) "Extract, keep" else "Paste, keep") }
+        }
+        TextButton(onClick = {
+            viewModel.requireArchivePassword(clipboard.entries) { viewModel.operations.paste() }
+        }, enabled = canPaste) { Text(if (unpacking) EXTRACT_HERE else "Paste here") }
+    }
+    Surface(color = MaterialTheme.colorScheme.primaryContainer, tonalElevation = 3.dp) {
+        BoxWithConstraints(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp)) {
+            if (maxWidth >= 540.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) { summary(); actions(); cancel() }
+            } else Column {
+                Row(verticalAlignment = Alignment.CenterVertically) { summary(); cancel() }
+                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                    itemVerticalAlignment = Alignment.CenterVertically) { actions() }
+            }
         }
     }
 }

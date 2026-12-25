@@ -37,6 +37,86 @@ class CryptomatorProviderTest : StorageProviderContract() {
 
     private fun password() = "test passphrase".encodeToByteArray()
 
+    @Test fun `folder deletion reports scan batches before any removal`() = runBlocking {
+        val folder = mounted.create(freshRoot(), "folder", true)
+        repeat(40) { mounted.create(folder.ref, "item$it", false) }
+        val scanned = mutableListOf<Int>()
+        val deleted = mutableListOf<OperationCounts>()
+        val result = OperationEngine(ProviderRegistry(listOf(mounted))).run(
+            OperationRequest(type = OperationType.DELETE, sources = listOf(folder.ref), vaultConfirmed = true)
+        ) { event ->
+            if (event is OperationEvent.Progress && event.phase == ProgressPhase.SCANNING) {
+                assertTrue(deleted.isEmpty())
+                scanned += requireNotNull(event.counts).completed
+            }
+            if (event is OperationEvent.SourceChanged) deleted += requireNotNull(event.counts)
+        }
+        assertTrue(result.outcomes.toString(), result.successful)
+        assertTrue(scanned.toString(), scanned.any { it in 2..40 })
+        assertEquals((1..41).map { OperationCounts(it, 41) }, deleted)
+    }
+
+    @Test fun `a replaced directory marker cannot redirect an approved delete to another tree`() = runBlocking {
+        val folder = mounted.create(freshRoot(), "selected", true)
+        val marker = backing.walk().single { it.name == "dir.c9r" }
+        val original = marker.readBytes()
+        val other = mounted.create(freshRoot(), "other", true)
+        val replacement = backing.walk().single { it.name == "dir.c9r" && it != marker }.readBytes()
+        mounted.create(other.ref, "untouched", false)
+        val result = OperationEngine(ProviderRegistry(listOf(mounted))).run(
+            OperationRequest(type = OperationType.DELETE, sources = listOf(folder.ref), vaultConfirmed = true)
+        ) { event ->
+            if (event is OperationEvent.Journal && event.source == folder.ref) {
+                marker.writeBytes(replacement)
+                // A concurrent browser refresh must not replace the operation's original identity.
+                mounted.stat(folder.ref)
+            }
+        }
+        assertEquals(StorageError.CONFLICT, result.outcomes.last().error)
+        assertNotNull(mounted.child(other.ref, "untouched"))
+        marker.writeBytes(original)
+        assertTrue(mounted.stat(folder.ref).directory)
+    }
+
+    @Test fun `a weakly versioned file is kept if its containing folder changes during deletion`() = runBlocking {
+        mounted.lockAll()
+        val disk = LocalCryptomatorStore(backing)
+        val store = object : CryptomatorStore by disk {
+            override fun stat(path: String) = disk.stat(path)?.copy(version = null, modified = null)
+        }
+        mounted = CryptomatorStorageProvider.open(store, password(), false, "Vault", backing)
+        val folder = mounted.create(freshRoot(), "selected", true)
+        val marker = backing.walk().single { it.name == "dir.c9r" }
+        val file = mounted.create(folder.ref, "photo", false)
+        val other = mounted.create(freshRoot(), "other", true)
+        val replacement = backing.walk().single { it.name == "dir.c9r" && it != marker }.readBytes()
+        mounted.create(other.ref, "photo", false)
+        val result = OperationEngine(ProviderRegistry(listOf(mounted))).run(
+            OperationRequest(type = OperationType.DELETE, sources = listOf(file.ref), vaultConfirmed = true)
+        ) { event ->
+            if (event is OperationEvent.Journal && event.source == file.ref) marker.writeBytes(replacement)
+        }
+        assertEquals(StorageError.CONFLICT, result.outcomes.last().error)
+        assertNotNull(mounted.child(other.ref, "photo"))
+    }
+
+    @Test fun `a nested unexpected backing entry blocks the entire selected tree before deletion`() = runBlocking {
+        val folder = mounted.create(freshRoot(), "folder", true)
+        val sibling = mounted.create(folder.ref, "sibling", false)
+        val child = mounted.create(folder.ref, "child", true)
+        val nested = mounted.create(child.ref, "nested", false)
+        val extras = backing.walk().filter { it.name == "dir.c9r" }.map { File(it.parentFile, "unknown") }.toList()
+        val wrapper = extras.single { it.parentFile!!.parentFile!!.listFiles()!!.any { f -> f.isFile && f.name != "dirid.c9r" } }
+        wrapper.writeText("unknown")
+        val result = OperationEngine(ProviderRegistry(listOf(mounted))).run(
+            OperationRequest(type = OperationType.DELETE, sources = listOf(folder.ref), vaultConfirmed = true)
+        ) { assertFalse(it is OperationEvent.Journal) }
+        assertEquals(StorageFailureDetail.Delete.UNEXPECTED_WRAPPER, result.outcomes.last().detail)
+        assertEquals(sibling.ref, mounted.stat(sibling.ref).ref)
+        assertEquals(nested.ref, mounted.stat(nested.ref).ref)
+        assertTrue(wrapper.exists())
+    }
+
     @Test fun `opening a newly created file retains its original ciphertext when its weak version becomes strong`() = runBlocking {
         mounted.lockAll()
         val disk = LocalCryptomatorStore(backing)

@@ -102,11 +102,11 @@ class Packages(
         }
     }
 
-    fun extract(app: InstalledApp, destination: NodeRef, onDone: (String?) -> Unit) {
+    fun extract(app: InstalledApp, destination: NodeRef, verify: Boolean, onDone: (String?) -> Unit) {
         scope.launch {
             var failure: String? = null
             try {
-                val id = queueExtraction(app, destination)
+                val id = queueExtraction(app, destination, verify)
                 val rows = graph.database.queue.first { queue ->
                     queue.none { it.id == id && (it.status == "QUEUED" || it.status == "RUNNING") }
                 }
@@ -127,7 +127,7 @@ class Packages(
         }
     }
 
-    private suspend fun queueExtraction(app: InstalledApp, destination: NodeRef): String = withContext(Dispatchers.IO) {
+    private suspend fun queueExtraction(app: InstalledApp, destination: NodeRef, verify: Boolean): String = withContext(Dispatchers.IO) {
         val provider = graph.providers.provider(destination)
         val folder = provider.stat(destination)
         require(folder.directory && Capability.CREATE in folder.capabilities) { "This folder is read-only" }
@@ -142,7 +142,7 @@ class Packages(
         val bundle = components.size > 1
         val name = "$safeLabel-$version.${if (bundle) "xapk" else "apk"}"
         val mime = if (bundle) "application/octet-stream" else "application/vnd.android.package-archive"
-        val request = OperationRequest(type = OperationType.COPY, destination = destination, name = name)
+        val request = OperationRequest(type = OperationType.COPY, destination = destination, name = name, verify = verify)
         graph.incoming.withGeneratedPackage(mime, graph.database::pendingSources, enqueue = { source ->
             graph.queue.enqueue(request.copy(sources = listOf(source)), "Extract ${app.label}")
         }) { output ->

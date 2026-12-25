@@ -149,8 +149,12 @@ data class ProcedureStep(
     val copyChanges: ProcedureCopyChanges? = null,
     val deleteEmptyFolders: Boolean = false,
     val folderDepth: ProcedureDepth = ProcedureDepth.ALL_LEVELS,
+    val verify: Boolean? = null,
 ) {
     val isCopyAction get() = type == OperationType.COPY && control == null && tagAction == null
+
+    internal fun withVerificationDefault(enabled: Boolean?) =
+        if (verify == null && enabled != null) copy(verify = enabled) else this
 
     fun validate() {
         require(id.isNotEmpty()) { "A step ID is required" }
@@ -332,6 +336,7 @@ class ProcedurePlanner(
             conflictPolicy = step.conflictPolicy,
             archive = step.archive,
             keepVersions = step.keepVersions,
+            verify = step.verify,
         ))
     }
 

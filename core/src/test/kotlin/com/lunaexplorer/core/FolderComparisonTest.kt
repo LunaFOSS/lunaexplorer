@@ -13,6 +13,20 @@ class FolderComparisonTest {
     private val registry = ProviderRegistry(listOf(left, right))
     private val comparison = FolderComparison(registry)
 
+    @Test fun `comparison checks and copy readback can be selected independently`() = runBlocking {
+        left.file(left.root, "new", "new data")
+        right.corruptStageReads = true
+        val checked = comparison.compare(left.root, right.root)
+            .copyRequest(FolderCopyDirection.LEFT_TO_RIGHT, setOf(listOf("new")), verify = true)
+        assertFalse(OperationEngine(registry).run(checked).successful)
+        assertNull(right.childRef(right.root, "new"))
+
+        val fast = comparison.compare(left.root, right.root, verifyContents = true)
+            .copyRequest(FolderCopyDirection.LEFT_TO_RIGHT, setOf(listOf("new")), verify = false)
+        assertTrue(OperationEngine(registry).run(fast).successful)
+        assertEquals("new data", right.text(checkNotNull(right.childRef(right.root, "new"))))
+    }
+
     @Test fun `names are matched by their full relative path and checksums detect same sized edits`() = runBlocking {
         val leftNested = left.folder(left.root, "{date}")
         val rightNested = right.folder(right.root, "{date}")

@@ -79,6 +79,35 @@ class DeleteCheckTest {
         assertNull("However big it is, no dialog opens while the warning is off", state.overlay)
     }
 
+    @Test fun `a disabled size warning keeps folder traversal out of the confirmation path`() {
+        listed()
+        viewModel.setPreferences(state.preferences.copy(confirmDelete = true, warnLargeDelete = false))
+        select("small")
+        val folder = state.selectedEntries.single()
+        val provider = harness.graph.providers.provider(folder.ref)
+        val listed = CompletableDeferred<Unit>()
+        harness.graph.providers.register(object : StorageProvider by provider, PathAddressable by (provider as PathAddressable) {
+            override fun list(parent: NodeRef, complete: Boolean): Flow<List<Entry>> = flow {
+                if (parent == folder.ref) listed.complete(Unit)
+                emitAll(provider.list(parent, complete))
+            }
+        })
+        try {
+            viewModel.requestDelete()
+            assertTrue(harness.awaitUntil { state.deleteCheck?.let { it.guardKnown && !it.measuring } == true })
+            assertFalse(listed.isCompleted)
+            assertNull(state.deleteCheck?.totals)
+            viewModel.measureDeleteSelection()
+            assertTrue(harness.awaitUntil { state.deleteCheck?.totals?.complete == true })
+            assertTrue(listed.isCompleted)
+            assertEquals(1L, state.deleteCheck?.files)
+            assertTrue(state.operations.isEmpty())
+        } finally {
+            viewModel.cancelDeleteCheck()
+            harness.graph.providers.register(provider)
+        }
+    }
+
     @Test fun `a small folder goes without any dialog when asking is off`() {
         listed()
         viewModel.setPreferences(state.preferences.copy(confirmDelete = false, recycleBin = false,

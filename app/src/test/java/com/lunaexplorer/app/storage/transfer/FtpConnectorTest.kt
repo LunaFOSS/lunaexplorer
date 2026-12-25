@@ -132,6 +132,15 @@ class FtpConnectorTest {
         assertEquals(1, ftp.uploadAttempts)
     }
 
+    @Test fun `checked FTP deletion validates the current parent listing once`() {
+        val ftp = FakeFtp()
+        FtpConnector { ftp }.connect(account, TransferCredentials()).use { client ->
+            client.deleteChecked(" file[*] ") { assertEquals(3L, it.size) }
+            assertTrue(ftp.entries.isEmpty())
+            assertEquals(1, ftp.machineAttempts)
+        }
+    }
+
     @Test fun `folders are created and removed without recursive server deletion`() {
         val ftp = FakeFtp()
         FtpConnector { ftp }.connect(account, TransferCredentials()).use { client ->

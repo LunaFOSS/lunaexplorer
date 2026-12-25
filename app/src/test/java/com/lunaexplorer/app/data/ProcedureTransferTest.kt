@@ -53,6 +53,12 @@ class ProcedureTransferTest {
         for (saved in cases) assertSafeTransfer(saved, "copyChanges", "tagAware")
     }
 
+    @Test fun `verification overrides round trip without silently losing them in older readers`() {
+        val explicit = listOf(step.copy(verify = true), step.copy(id = "other", verify = false))
+        assertSafeTransfer(StoredProcedure(name = "Verify important files", steps = explicit),
+            "scopedProcedures", "folderProcedures", "copyChanges", "tagAware")
+    }
+
     @Test fun `older readers cannot broaden a restricted cleanup backup or file selection`() {
         val fixed = ProcedureSource(ProcedureLocation(NodeRef("local", "fixed")))
         val cases = listOf(

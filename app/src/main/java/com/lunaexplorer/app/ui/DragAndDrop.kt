@@ -15,14 +15,13 @@ import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -34,7 +33,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draganddrop.DragAndDropEvent
 import androidx.compose.ui.geometry.CornerRadius
@@ -58,7 +56,6 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.draganddrop.DragAndDropTarget
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalViewConfiguration
@@ -324,27 +321,26 @@ internal fun DropDialog(
     count: Int,
     destination: String,
     onDismiss: () -> Unit,
-    onChoose: (move: Boolean, keep: Boolean) -> Unit,
+    verifyByDefault: Boolean,
+    onChoose: (move: Boolean, keep: Boolean, verify: Boolean) -> Unit,
 ) {
     var keep by rememberSaveable { mutableStateOf(false) }
+    var verify by rememberSaveable { mutableStateOf(verifyByDefault) }
     AlertDialog(
         properties = vaultDialogProperties(),
         onDismissRequest = onDismiss,
         title = { Text(if (count == 1) "Drop into $destination" else "Drop $count items into $destination") },
         text = {
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                .clickable(role = Role.Checkbox) { keep = !keep },
-                verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = keep, onCheckedChange = { keep = it })
-                Spacer(Modifier.width(4.dp))
-                Text("Remember for this session", style = MaterialTheme.typography.bodyMedium)
+            Column(Modifier.fastVerticalScroll(rememberScrollState())) {
+                VerifyCheckbox(verify, Modifier.fillMaxWidth()) { verify = it }
+                CompactCheckbox("Remember for this session", keep, Modifier.fillMaxWidth()) { keep = it }
             }
         },
         confirmButton = {
             Row {
-                TextButton(onClick = { onChoose(true, keep) }) { Text("Move") }
+                TextButton(onClick = { onChoose(true, keep, verify) }) { Text("Move") }
                 Spacer(Modifier.width(4.dp))
-                TextButton(onClick = { onChoose(false, keep) }) { Text("Copy") }
+                TextButton(onClick = { onChoose(false, keep, verify) }) { Text("Copy") }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },

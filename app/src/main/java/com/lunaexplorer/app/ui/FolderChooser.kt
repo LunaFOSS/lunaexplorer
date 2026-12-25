@@ -2,8 +2,10 @@ package com.lunaexplorer.app.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -137,9 +139,10 @@ internal fun FolderDestinationChooser(viewModel: BrowserViewModel, showHidden: B
     sourceVault: String? = null, deviceOnly: Boolean = false,
     saveFavorites: List<Bookmark> = emptyList(),
     sameFolder: Location? = null, onOverwrite: (() -> Unit)? = null,
+    footer: (@Composable () -> Unit)? = null,
     onChoose: (Entry, String) -> Unit) {
     FolderChooserContent(viewModel, showHidden, onDismiss, pathsOnly = false, sourceVault = sourceVault,
-        deviceOnly = deviceOnly, saveFavorites = saveFavorites, sameFolder = sameFolder, onOverwrite = onOverwrite,
+        deviceOnly = deviceOnly, saveFavorites = saveFavorites, sameFolder = sameFolder, onOverwrite = onOverwrite, footer = footer,
         onChoose = { entry, path ->
             if (entry != null && path != null) onChoose(entry, path)
         })
@@ -219,6 +222,7 @@ private fun FolderChooserContent(
     saveFavorites: List<Bookmark> = emptyList(),
     sameFolder: Location? = null,
     onOverwrite: (() -> Unit)? = null,
+    footer: (@Composable () -> Unit)? = null,
 ) {
     // The way down from a storage; empty at the list of storages.
     var trail by remember { mutableStateOf(emptyList<Pair<NodeRef, String>>()) }
@@ -566,10 +570,11 @@ private fun FolderChooserContent(
                     Text(vaultFolder?.description(vaultKind, existingOnly) ?: "Checking folder", Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp),
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if (!filesOnly) Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+                if (!filesOnly) FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+                    if (here != null) footer?.invoke()
                     if (importing) {
                         TextButton(onClick = onDismiss) { Text("Cancel") }
-                        Spacer(Modifier.weight(1f))
                         FilledTonalButton(enabled = selected.isNotEmpty(), onClick = { onImport(selected.values.map { it.entry }) }) {
                             Text(if (selected.isEmpty()) "Import" else "Import (${selected.size})")
                         }

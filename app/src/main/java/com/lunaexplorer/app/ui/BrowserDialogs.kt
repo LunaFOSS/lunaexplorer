@@ -64,8 +64,14 @@ internal fun RenameDialog(
     includeExtension: Boolean,
     onRemember: (Boolean) -> Unit,
     onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
-) = RenameDialog(entry.name, entry.directory, entry.ref.key, includeExtension, onRemember, onDismiss, onConfirm)
+    verifyByDefault: Boolean? = null,
+    onConfirm: (String, Boolean?) -> Unit,
+) {
+    var verify by rememberSaveable(entry.ref) { mutableStateOf(verifyByDefault) }
+    RenameDialog(entry.name, entry.directory, entry.ref.key, includeExtension, onRemember, onDismiss,
+        options = { verify?.let { checked -> VerifyCheckbox(checked) { verify = it } } },
+        onConfirm = { onConfirm(it, verify) })
+}
 
 /**
  * [stateKey] identifies the item being renamed; the field and checkbox reset when it changes.
@@ -79,6 +85,7 @@ internal fun RenameDialog(
     includeExtension: Boolean,
     onRemember: (Boolean) -> Unit,
     onDismiss: () -> Unit,
+    options: (@Composable () -> Unit)? = null,
     onConfirm: (String) -> Unit,
 ) {
     val (initialBase, initialExtension) = remember(stateKey) { splitExtension(original, directory) }
@@ -106,7 +113,7 @@ internal fun RenameDialog(
     AlertDialog(properties = vaultDialogProperties(), onDismissRequest = onDismiss,
         title = { Text("Rename") },
         text = vaultDialogContent {
-            Column {
+            Column(Modifier.fastVerticalScroll(rememberScrollState())) {
                 OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text("Name") }, singleLine = true,
                     suffix = if (suffix.isEmpty()) null else ({ Text(".$suffix") }),
                     isError = text.isNotEmpty() && error != null, modifier = Modifier.fillMaxWidth(),
@@ -124,6 +131,7 @@ internal fun RenameDialog(
                             contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Remember") }
                     }
                 }
+                options?.invoke()
             }
         },
         confirmButton = {
@@ -150,6 +158,8 @@ internal fun VaultOperationDialog(prompt: BrowserOperations.VaultPrompt, state: 
     val incoming = request.destination?.isVaultEntry == true
     val transferWarning = request.crossesVault && !state.session.skipVaultTransferWarning
     val deleteWarning = request.deletesVaultItems && !state.session.skipVaultDeleteWarning
+    val offerVerification = request.crossesVault && request.verify == null
+    var verify by remember(prompt) { mutableStateOf(state.preferences.verifyTransfers) }
     var move by remember(prompt) {
         mutableStateOf(if (prompt.chooseImportMode) prompt.importOptions && state.preferences.moveOnVaultImport
             else request.type == OperationType.MOVE)
@@ -183,13 +193,15 @@ internal fun VaultOperationDialog(prompt: BrowserOperations.VaultPrompt, state: 
                     SwitchRow("Overwrite then delete", overwrite) { overwrite = it }
                     OverwriteLimit()
                 }
+                if (offerVerification) SwitchRow("Verify (SHA-256)", verify) { verify = it }
                 if (transferWarning) SwitchRow("Skip transfer warnings this session", skipTransfer) { skipTransfer = it }
                 if (deleteWarning) SwitchRow("Skip vault deletion warnings this session", skipDelete) { skipDelete = it }
             }
         },
         confirmButton = {
             TextButton(enabled = !move || !prompt.importOptions || eligible != null, onClick = {
-                operations.confirmVaultPrompt(prompt, move, overwrite && eligible == true, skipTransfer, skipDelete)
+                operations.confirmVaultPrompt(prompt, move, overwrite && eligible == true, skipTransfer, skipDelete,
+                    verify = if (offerVerification) verify else request.verify)
             }) {
                 Text(when {
                     prompt.chooseImportMode && prompt.importOptions -> "Import"
@@ -239,7 +251,7 @@ internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDi
     // The toBin choice made here while the guard dialog is showing; null otherwise.
     var confirming by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var confirmingHide by rememberSaveable { mutableStateOf(false) }
-    val ready = known && (!measuring || guarded || skipped)
+    val ready = known && (!measuring || check?.threshold == null || guarded || skipped)
     val cancel = { viewModel.cancelDeleteCheck(); onDismiss() }
     fun run(toBin: Boolean, hide: Boolean = false) {
         // Read from the ViewModel, not the composed state: a guard can arrive between the last frame and the tap.
@@ -296,7 +308,10 @@ internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDi
                     SwitchRow("Overwrite contents", overwrite) { overwrite = it }
                     if (overwrite) OverwriteLimit()
                 }
-                if (check != null) {
+                if (check != null && check.threshold == null && !measuring && check.totals == null && entries.any { it.directory }) {
+                    TextButton(onClick = viewModel::measureDeleteSelection, enabled = known,
+                        contentPadding = PaddingValues(0.dp)) { Text("Check size") }
+                } else if (check != null) {
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
@@ -309,7 +324,7 @@ internal fun DeleteDialog(state: BrowserState, viewModel: BrowserViewModel, onDi
                             CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                         }
                     }
-                    if (measuring && known && !guarded && !skipped) {
+                    if (measuring && check.threshold != null && known && !guarded && !skipped) {
                         TextButton(onClick = { skipped = true }, contentPadding = PaddingValues(0.dp)) { Text("Skip check") }
                     }
                 }

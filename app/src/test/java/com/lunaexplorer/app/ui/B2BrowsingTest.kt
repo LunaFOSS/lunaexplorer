@@ -89,7 +89,8 @@ class B2BrowsingTest {
         openBucket()
         val notes = state.entries.single { it.name == "notes.txt" }
 
-        viewModel.operations.renameEntry(notes, "kept.txt")
+        assertEquals(false, viewModel.operations.renameVerification(listOf(notes)))
+        viewModel.operations.renameEntry(notes, "kept.txt", verify = true)
         assertTrue(harness.awaitUntil { state.operations.any { it.title == "Rename notes.txt to kept.txt" } })
         viewModel.setPreferences(state.preferences.copy(versionedDelete = VersionedDelete.PURGE))
         viewModel.operations.renameEntry(notes, "purged.txt")
@@ -97,6 +98,7 @@ class B2BrowsingTest {
 
         fun queued(title: String) = runBlocking { harness.graph.database.request(state.operations.first { it.title == title }.id) }
         assertEquals(true, queued("Rename notes.txt to kept.txt")?.keepVersions)
+        assertEquals(true, queued("Rename notes.txt to kept.txt")?.verify)
         assertEquals(false, queued("Rename notes.txt to purged.txt")?.keepVersions)
     }
 

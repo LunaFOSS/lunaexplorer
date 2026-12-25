@@ -27,6 +27,7 @@ class ProcedurePreview(private val registry: ProviderRegistry, tags: ProcedureTa
         steps: List<ProcedureStep>,
         names: ProcedureNames = ProcedureNames(),
         procedureId: String = "",
+        verifyTransfers: Boolean = false,
     ): List<ProcedureStepPreview> {
         validateProcedureRun(steps)
         val changes = linkedMapOf<Int, List<ProcedureLocation>>()
@@ -44,7 +45,8 @@ class ProcedurePreview(private val registry: ProviderRegistry, tags: ProcedureTa
                     if (step.conditions.isEmpty()) stoppedBy = number else conditionalStops += number
                     ProcedureStepPreview(conditionalStops = stops)
                 }
-                step.copyChanges != null -> inspectCopyChanges(step, names, procedureId, changes, number).copy(conditionalStops = stops)
+                step.copyChanges != null -> inspectCopyChanges(step.withVerificationDefault(verifyTransfers),
+                    names, procedureId, changes, number).copy(conditionalStops = stops)
                 else -> inspectStep(step, names, changes, tagChanges, number,
                     step.tagAction?.copyStepId?.let(stepNumbers::getValue)).copy(conditionalStops = stops)
             }

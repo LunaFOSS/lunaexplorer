@@ -443,9 +443,10 @@ private fun LunaScaffold(
             }
             dismiss()
         }
-        is Overlay.Drop -> DropDialog(overlay.entries.size, overlay.title, onDismiss = dismiss) { move, keep ->
-            if (keep) viewModel.rememberForSession(dropAction = if (move) DropAction.MOVE else DropAction.COPY)
-            viewModel.dropInto(overlay.entries, overlay.destination, move)
+        is Overlay.Drop -> DropDialog(overlay.entries.size, overlay.title, onDismiss = dismiss,
+            verifyByDefault = state.preferences.verifyTransfers) { move, keep, verify ->
+            if (keep) viewModel.rememberForSession(dropAction = if (move) DropAction.MOVE else DropAction.COPY, verifyDrop = verify)
+            viewModel.dropInto(overlay.entries, overlay.destination, move, verify)
             dismiss()
         }
         Overlay.Create -> NameDialog("New folder", "Folder name", "Create", onDismiss = dismiss) {
@@ -455,14 +456,20 @@ private fun LunaScaffold(
             entries = state.selectedEntries,
             existing = viewModel.namesInFolder(),
             includeExtension = state.preferences.renameIncludesExtension,
+            verifyByDefault = viewModel.operations.renameVerification(state.selectedEntries),
             onRemember = { viewModel.setPreferences(viewModel.state.value.preferences.copy(renameIncludesExtension = it)) },
             onDismiss = dismiss,
-        ) { steps, includeExtension -> viewModel.batchRename(state.selectedEntries, steps, includeExtension); dismiss() }
+        ) { steps, includeExtension, verify ->
+            viewModel.batchRename(state.selectedEntries, steps, includeExtension, verify)
+            dismiss()
+        }
         Overlay.Rename -> state.selectedEntries.singleOrNull()?.let { entry ->
             RenameDialog(entry, includeExtension = state.preferences.renameIncludesExtension,
+                verifyByDefault = viewModel.operations.renameVerification(listOf(entry)),
                 onRemember = { viewModel.setPreferences(viewModel.state.value.preferences.copy(renameIncludesExtension = it)) },
-                onDismiss = dismiss) {
-                viewModel.operations.renameSelection(it); dismiss()
+                onDismiss = dismiss) { name, verify ->
+                viewModel.operations.renameSelection(name, verify)
+                dismiss()
             }
         }
         Overlay.Delete -> DeleteDialog(state, viewModel, dismiss)
@@ -474,8 +481,10 @@ private fun LunaScaffold(
         Overlay.Archive -> if (state.view is View.VirtualFolder) {
             VirtualFolderArchiveDialog(state, viewModel, dismiss)
         } else {
-            ArchiveDialog(state.selectedEntries, onDismiss = dismiss) { name, options, deleteAfter ->
-                viewModel.operations.createArchive(state.selectedEntries, name, options, deleteAfter); dismiss()
+            ArchiveDialog(state.selectedEntries, onDismiss = dismiss,
+                verifyByDefault = state.preferences.verifyTransfers) { name, options, deleteAfter, verify ->
+                viewModel.operations.createArchive(state.selectedEntries, name, options, deleteAfter, verify = verify)
+                dismiss()
             }
         }
         Overlay.Extract -> if (viewModel.insideArchive()) {
@@ -490,7 +499,7 @@ private fun LunaScaffold(
                 eligible = viewModel.operations.canOverwriteFiles(listOf(archive.ref))
             }
             ExtractDialog(archive, onDismiss = dismiss, canExtractHere = state.view !is View.VirtualFolder,
-                canOverwrite = eligible,
+                canOverwrite = eligible, verifyByDefault = state.preferences.verifyTransfers,
                 overwriteByDefault = state.preferences.overwriteBeforeDelete) { plan, here ->
                 if (here) viewModel.operations.extractArchive(archive, plan)
                 else {

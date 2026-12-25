@@ -4,6 +4,7 @@ Instructions for AI coding agents working on Luna Explorer, an Android file mana
 
 ## Ground rules
 
+- **Protect encrypted vault contents first.** Confidentiality and integrity take priority over speed and convenience. Apply the file vault rules below to every feature that can touch vault data, including shared code, background work and error handling.
 - **Network access requires a user-requested purpose.** Every request must serve an action the user requested or a feature they explicitly enabled. This includes startup and background requests and requests made through dependencies or Android services. Limit the destinations and data sent to what that purpose requires. Keep optional network behavior off by default.
 - **Diagnostics stay local.** Disable telemetry, analytics, usage reporting, automatic crash reporting, and diagnostic uploads in Luna and in every dependency or Android service it uses. Disable platform media diagnostics. Luna's optional local debug log is the sole diagnostic log Luna enables. Recording is off by default. Sharing requires a deliberate user action. Consent to a network feature authorizes only the requests that feature needs.
 - **Disable unwanted network behavior at its source.** Use a feasible replacement when a dependency or Android component cannot be configured to comply. The sole exception is system behavior that Luna cannot disable or feasibly avoid. Document what happens, what data is sent if known, and why Luna cannot prevent it.
@@ -53,6 +54,14 @@ Needs JDK 21 or 25, Android SDK Platform 37, Build Tools 36.0.0, NDK 30.0.162483
 `core` must not depend on `app` or on Android. Its tests run with `--limit-modules`, so `java.awt`, `javax.imageio` and other desktop-only APIs fail there on purpose.
 
 ## Invariants
+
+**Encrypted file vaults**
+- Treat decrypted contents, names, paths, thumbnails and other metadata as sensitive, even while the vault is unlocked. If a selection includes any vault item, apply vault protections to the whole selection.
+- Stream decrypted data or keep it in memory. Never fall back to plaintext temporary files, disk caches, search indexes or the system clipboard. If internal staging needs disk space, keep it encrypted with the key held only in memory.
+- Keep private details out of logs, notifications, operation history and reports, including raw provider errors. Use aggregate progress and generic failure reasons. Redact before storing or publishing anything.
+- Unlocking permits access inside Luna. Require explicit user approval before exposing data outside the vault. For sharing and cross-app drags, obtain approval before preparing URIs or invoking a chooser that can read previews. Keep grants read-only and short-lived.
+- Preserve screen capture and Recents protections. On vault lock, stop vault work and playback, revoke access, and clear decrypted previews and clipboard data. Discard late results so they cannot restore sensitive state.
+- Preserve vault integrity checks and protections for the encrypted backing files even when optional transfer verification is off. If a required protection cannot be enforced, stop the affected operation safely.
 
 **Storage providers**
 - A `NodeRef` is opaque. Never derive a parent or a filesystem path from one; ask the provider (`parentOf`) or `PathAddressable`.

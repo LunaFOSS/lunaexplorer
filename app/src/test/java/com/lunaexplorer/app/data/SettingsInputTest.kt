@@ -33,6 +33,16 @@ class SettingsInputTest {
         assertTrue(reopened.preferences.newSystemFilesWindow)
     }
 
+    @Test fun `transfer verification survives export import and restart`() {
+        val selected = setOf("advanced.verifyTransfers")
+        val source = TransferSource(preferences = Preferences(verifyTransfers = true))
+        val current = TransferSource()
+        val document = TransferCodec.export(source, selected, "test", 0)
+        val imported = SettingsPreviewer.apply(SettingsPreviewer.of(document, current), current, selected).source
+        val reopened = SessionCodec.decode(SessionCodec.encode(BrowserState(preferences = imported.preferences)))
+        assertTrue(reopened.preferences.verifyTransfers)
+    }
+
     @Test fun `overwrite preselection survives export import and restart`() {
         val selected = setOf("advanced.overwriteDeleteDefault")
         val source = TransferSource(preferences = Preferences(overwriteDeleteDefault = OverwriteDeleteDefault.EVERYWHERE))

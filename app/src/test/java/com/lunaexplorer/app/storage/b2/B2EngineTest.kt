@@ -37,6 +37,44 @@ class B2EngineTest {
 
     private fun stored(): Map<String, Int> = backend.buckets.getValue("media").mapValues { it.value.size }.filterValues { it > 0 }
 
+    @Test fun `deleting nested B2 prefixes handles disappearing folders and both empty markers`() = runBlocking {
+        backend.put("media", "tree/empty/", "")
+        backend.put("media", "tree/empty/.bzEmpty", "")
+        backend.put("media", "tree/nested/deep/file", "bytes")
+        backend.put("media", "treehouse", "different")
+
+        val result = engine().run(OperationRequest(type = OperationType.DELETE,
+            sources = listOf(NodeRef("b2", "cloud:media:tree"))))
+
+        assertTrue(result.outcomes.toString(), result.successful)
+        assertEquals(mapOf("treehouse" to 1), stored())
+        assertEquals(0L, backend.bytesDownloaded)
+    }
+
+    @Test fun `same bucket moves and renames stream both versions only on request`() = runBlocking {
+        val target = NodeRef("b2", "cloud:media:target")
+        backend.put("media", "target/.bzEmpty", "")
+        for (verify in listOf(null, false, true)) {
+            val name = "file-$verify"
+            val data = "x".repeat(300_000)
+            backend.put("media", name, data)
+            val before = backend.bytesDownloaded
+            val move = engine().run(OperationRequest(type = OperationType.MOVE, verify = verify,
+                sources = listOf(NodeRef("b2", "cloud:media:$name")), destination = target))
+            assertTrue(move.outcomes.toString(), move.successful)
+            val expected = if (verify == true) data.length * 2L else 0L
+            assertEquals(before + expected, backend.bytesDownloaded)
+
+            val rename = engine().run(OperationRequest(type = OperationType.RENAME, verify = verify,
+                sources = listOf(requireNotNull(move.outcomes.single().destination)), destination = target,
+                name = "$name-new", keepVersions = true))
+            assertTrue(rename.outcomes.toString(), rename.successful)
+            assertEquals(before + expected * 2, backend.bytesDownloaded)
+            assertEquals(data, backend.text("media", "target/$name-new"))
+            assertEquals(listOf(true, false), backend.versionsOf("media", "target/$name").map { it.hidden })
+        }
+    }
+
     @Test fun `an older version downloads by id and restores as the newest version`() = runBlocking {
         backend.put("media", "report.txt", "first")
         backend.put("media", "report.txt", "second")

@@ -53,6 +53,20 @@ class SafStorageProviderContractTest : StorageProviderContract() {
     private fun idOf(ref: NodeRef) = DocumentsContract.getDocumentId(Uri.parse(ref.key))
     private suspend fun names(ref: NodeRef, complete: Boolean = false) = provider.list(ref, complete).toList().flatten().map { it.name }
 
+    @Test fun `checked delete protects changed documents and nonempty folders after a provider restart`() = runBlocking {
+        val root = freshRoot()
+        val file = provider.create(root, "child", false)
+        provider.openWrite(file.ref).use { it.write("changed".toByteArray()) }
+        val folder = provider.stat(root)
+        val reopened = SafStorageProvider(context)
+        expect(StorageError.CONFLICT) { reopened.deleteChecked(file) }
+        expect(StorageError.CONFLICT) { reopened.deleteChecked(folder) }
+        assertEquals(listOf("child"), names(root))
+        reopened.deleteChecked(reopened.stat(file.ref))
+        reopened.deleteChecked(folder)
+        assertTrue(names(reopened.rootForTree(tree).ref).isEmpty())
+    }
+
     @Test fun `a rename that changes the document id yields the reference a listing gives, and retires the old one`() = runBlocking {
         val root = freshRoot()
         val before = provider.create(root, "a.txt", directory = false)

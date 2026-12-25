@@ -344,6 +344,11 @@ internal fun AdvancedSettings(
         onChange(preferences.copy(newSystemFilesWindow = it))
     }
     SettingsSectionHeading("Operations")
+    SwitchRow("Verify transfers by default", preferences.verifyTransfers,
+        "Read saved files back and compare SHA-256. This can increase network usage.") {
+        onChange(preferences.copy(verifyTransfers = it))
+    }
+    Spacer(Modifier.height(8.dp))
     OperationHistoryLimit(preferences.operationHistoryLimit) { limit ->
         onChange(preferences.copy(operationHistoryLimit = limit))
     }

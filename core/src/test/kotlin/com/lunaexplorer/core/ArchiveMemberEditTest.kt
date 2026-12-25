@@ -253,6 +253,19 @@ class ArchiveMemberEditTest {
         assertEquals(8L, progress.last { it.source == loose.ref }.bytesCopied)
     }
 
+    @Test fun `a checked copy reads the member from the finished archive`() {
+        val root = open("bundle.zip", zip("one.txt" to "first"))
+        val loose = loose("added.txt", "new body")
+        val phases = mutableListOf<ProgressPhase>()
+        val request = OperationRequest(type = OperationType.COPY, sources = listOf(loose.ref), destination = root, verify = true)
+        val result = runBlocking {
+            OperationEngine(registry).run(request) { if (it is OperationEvent.Progress) phases += it.phase }
+        }
+        assertTrue(result.successful)
+        assertTrue(phases.indexOf(ProgressPhase.UPDATING_ARCHIVE) in 0 until phases.indexOf(ProgressPhase.VERIFYING))
+        assertEquals("new body", bodiesOnDisk()["added.txt"])
+    }
+
     @Test fun `a name already in the archive is refused rather than duplicated`() {
         val root = open("bundle.zip", zip("one.txt" to "first"))
         val clash = loose("one.txt", "different")

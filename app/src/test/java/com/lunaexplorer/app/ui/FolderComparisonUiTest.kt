@@ -3,11 +3,13 @@ package com.lunaexplorer.app.ui
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import com.lunaexplorer.app.LunaApplication
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
@@ -35,9 +37,11 @@ class FolderComparisonUiTest : RobolectricBrowserUiTest() {
         choose("Test fixture")
         choose(fixture.token)
         choose("mirror")
+        awaitText(destination.absolutePath)
         choose("Choose this folder")
         awaitText("Only on left")
         choose("alpha-note.txt")
+        choose("Verify (SHA-256)")
         compose.onNodeWithText("Copy (1)").performClick()
 
         val file = File(destination, "alpha-note.txt")
@@ -46,10 +50,12 @@ class FolderComparisonUiTest : RobolectricBrowserUiTest() {
         }
         assertEquals(File(source, file.name).readText(), file.readText())
         assertFalse(File(destination, "unticked.txt").exists())
+        val id = fixture.graph.database.queue.value.first { it.title == "Copy compared files" }.id
+        assertEquals(true, runBlocking { fixture.graph.database.request(id)?.verify })
     }
 
     private fun choose(text: String) {
-        val choice = hasText(text) and hasAnyAncestor(isDialog())
+        val choice = hasText(text) and hasAnyAncestor(isDialog()) and isEnabled()
         awaitCondition("Available: $text", 10_000) { compose.onAllNodes(choice).fetchSemanticsNodes().isNotEmpty() }
         compose.onNode(choice).performClick()
     }

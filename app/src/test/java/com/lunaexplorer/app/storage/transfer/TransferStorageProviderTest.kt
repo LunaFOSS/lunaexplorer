@@ -38,6 +38,24 @@ class TransferStorageProviderTest {
         try { action(); fail("Expected $reason") } catch (error: StorageException) { assertEquals(reason, error.reason) }
     }
 
+    @Test fun `checked deletion inspects a leaf once and preserves replacements on both transfer protocols`() = runBlocking {
+        for (protocol in TransferProtocol.entries) {
+            val remote = makeProvider(protocol)
+            connector.put("original", "before")
+            val selected = remote.list(remote.roots().single().ref, complete = true).toList().flatten().single()
+            var stats = 0
+            connector.beforeStat = { stats++ }
+            connector.put("original", "different length")
+            refused(StorageError.CONFLICT) { remote.deleteChecked(selected) }
+            assertEquals("different length", connector.text("original"))
+            connector.link("original")
+            refused(StorageError.CONFLICT) { remote.deleteChecked(selected) }
+            remote.delete(selected.ref)
+            assertEquals(3, stats)
+            assertNull(connector.text("original"))
+        }
+    }
+
     @Test fun `FTP can create rename and delete while reads stay sequential`() = runBlocking {
         val ftp = makeProvider(TransferProtocol.FTP)
         connector.put("file.txt", "contents")

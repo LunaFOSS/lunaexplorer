@@ -187,6 +187,7 @@ private val settingsIndex by lazy {
                 "advanced.inheritTabHistory" -> "navigation folder back forward copy keep browsing"
                 "advanced.newSystemFilesWindow" -> "navigation folder Android/data files app DocumentsUI separate task recents history"
                 "advanced.overwriteDeleteDefault" -> "overwrite then delete contents recycle bin vault imports extract everywhere"
+                "advanced.verifyTransfers" -> "verification verify copy move paste save export import archive checksum SHA-256 read back"
                 "advanced.operationHistoryLimit" -> "operations queue retention keep completed entries reports custom"
                 "advanced.appScreenLockTimeoutSeconds" -> "app screen lock background authentication reenter delay hours minutes seconds"
                 "openWith.offerSoundPicker" -> "alarm ringtone notification"

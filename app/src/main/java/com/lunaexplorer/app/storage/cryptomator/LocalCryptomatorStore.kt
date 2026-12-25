@@ -2,6 +2,7 @@ package com.lunaexplorer.app.storage.cryptomator
 
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.StorageFailureDetail.Delete
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
@@ -108,6 +109,8 @@ internal class LocalCryptomatorStore(backing: File) : CryptomatorStore {
         finally { LocalVaultFd.close(fd) }
     }
 
+    override fun listDeletionContents(path: String) = list(path)
+
     override fun read(path: String, offset: Long, length: Long?, expectedVersion: String?): InputStream = at(path) { fd, name ->
         val file = checked(LocalVaultFd.regularFile(fd, name.bytes()))
         try {
@@ -131,8 +134,8 @@ internal class LocalCryptomatorStore(backing: File) : CryptomatorStore {
             val target = fdPath(fd).resolve(name)
             val seen = attrs(target)
             if (seen.directory != directory || expectedVersion != null && seen.version != expectedVersion)
-                throw StorageException(StorageError.CONFLICT, "Vault item changed")
-            Files.delete(target)
+                deleteConflict(Delete.CHANGED)
+            try { Files.delete(target) } catch (_: DirectoryNotEmptyException) { deleteConflict(Delete.NOT_EMPTY) }
             syncDirectory(fd)
         }
     }

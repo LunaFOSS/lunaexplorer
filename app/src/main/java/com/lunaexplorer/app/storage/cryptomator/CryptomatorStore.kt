@@ -2,12 +2,16 @@ package com.lunaexplorer.app.storage.cryptomator
 
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.StorageFailureDetail.Delete
 import java.io.InputStream
 import java.io.OutputStream
 
 internal data class CipherEntry(
     val name: String, val directory: Boolean, val size: Long?, val modified: Long?, val version: String? = null,
 )
+
+internal fun deleteConflict(reason: Delete): Nothing =
+    throw StorageException(StorageError.CONFLICT, "Vault deletion stopped", detail = reason)
 
 internal abstract class VaultOutputStream : OutputStream() {
     abstract fun abort()
@@ -24,6 +28,7 @@ internal interface CryptomatorStore : AutoCloseable {
         if (stat(path)?.directory != true) throw StorageException(StorageError.NOT_FOUND, "Vault folder unavailable")
         return list(path)
     }
+    fun listDeletionContents(path: String): List<CipherEntry> = listFolder(path)
     fun stat(path: String): CipherEntry?
     fun read(path: String, offset: Long = 0, length: Long? = null, expectedVersion: String? = null): InputStream
     fun readWhole(path: String, size: Long, expectedVersion: String?): InputStream = read(path, 0L, size, expectedVersion)
@@ -33,6 +38,8 @@ internal interface CryptomatorStore : AutoCloseable {
         if (expectedVersion == null) throw StorageException(StorageError.CONFLICT, "Vault file version unavailable")
         return write(path, true, expectedVersion)
     }
+    /** The wrapper and its separately stored contents must both pass inspection before any marker is removed. */
+    fun withDeletionLocks(wrapper: String, content: String?, action: () -> Unit) = action()
     fun delete(path: String, directory: Boolean, expectedVersion: String? = null)
     fun move(from: String, to: String, directory: Boolean = false)
 }

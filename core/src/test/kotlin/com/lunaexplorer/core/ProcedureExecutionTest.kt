@@ -15,6 +15,29 @@ class ProcedureExecutionTest {
 
     private fun exact(ref: NodeRef) = ProcedureSource(ProcedureLocation(ref))
 
+    @Test fun `each transfer can inherit or override the queued verification setting`() = runBlocking {
+        storage.corruptStageReads = true
+        fun copy(name: String, verify: Boolean?) = ProcedureStep(OperationType.COPY,
+            listOf(exact(storage.file(source, name, "payload"))), ProcedureLocation(destination),
+            verify = verify, onFailure = ProcedureFailurePolicy.CONTINUE)
+        for (default in listOf(true, false)) {
+            val inherited = "default-$default"
+            val checked = "checked-$default"
+            val unchecked = "unchecked-$default"
+            val request = OperationRequest(type = OperationType.PROCEDURE, verify = default,
+                steps = listOf(copy(inherited, null), copy(checked, true), copy(unchecked, false)))
+
+            val result = execution.run(request, onStep = { _, _ -> }, onEvent = {})
+
+            assertEquals(listOf(if (default) ItemStatus.FAILED else ItemStatus.SUCCESS, ItemStatus.FAILED, ItemStatus.SUCCESS),
+                result.outcomes.map { it.status })
+            assertEquals(!default, storage.childRef(destination, inherited) != null)
+            assertNull(storage.childRef(destination, checked))
+            assertNotNull(storage.childRef(destination, unchecked))
+            assertFalse(storage.hasStages())
+        }
+    }
+
     @Test fun `optional absent sources leave present folders movable and later steps runnable`() = runBlocking {
         val first = storage.folder(source, "first")
         val third = storage.folder(source, "third")

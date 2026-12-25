@@ -115,7 +115,10 @@ class IncomingStorageProviderTest {
         FakeShareProvider.size = -1
         val entry = provider.metadata(provider.referenceTo(uri, "application/pdf"), checkReadable = false)
         val pending = mutableSetOf<NodeRef>()
-        provider.withQueuedCopies(listOf(entry), { pending }) { pending += it }
+        provider.withQueuedCopies(listOf(entry), { pending }) { inputs ->
+            assertNull(inputs.single().sha256)
+            pending += inputs.map { it.ref }
+        }
         val queued = pending.single()
         val restarted = IncomingStorageProvider(context)
 

@@ -33,6 +33,12 @@ interface SmbShare : Closeable {
     fun deleteFile(path: String)
     /** Never recurses. */
     fun deleteFolder(path: String)
+    /** Validate the leaf without resolving reparse points, then remove only that item. */
+    fun deleteChecked(path: String, validate: (SmbItem) -> Unit) {
+        val item = statNoFollow(path) ?: throw SmbFailure(StorageError.NOT_FOUND, "Already gone")
+        validate(item)
+        if (item.directory) deleteFolder(path) else deleteFile(path)
+    }
     fun openReader(path: String): SmbReader
     /** Overwrites an existing file (see [createFile]) from offset zero. */
     fun write(path: String): OutputStream

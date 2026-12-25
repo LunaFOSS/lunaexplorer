@@ -198,6 +198,30 @@ enum class StorageHttpMethod { GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, LO
 sealed interface StorageFailureDetail {
     data class Http(val method: StorageHttpMethod, val status: Int) : StorageFailureDetail
     data object MissingStrongETag : StorageFailureDetail
+    /** May be included in a vault report. Never attach item or server data. */
+    enum class Delete : StorageFailureDetail {
+        CHANGED, NOT_EMPTY, UNEXPECTED_CONTENT, UNEXPECTED_WRAPPER, BUSY, LOCK_CHANGED, REPLACED, LINK, INCOMPLETE
+    }
+}
+
+/** Validate the listed item in the same provider session as its removal. */
+interface CheckedDeletion : StorageProvider {
+    suspend fun statForDeletion(ref: NodeRef): Entry = stat(ref)
+    fun listForDeletion(parent: Entry): Flow<List<Entry>> = list(parent.ref, complete = true)
+    suspend fun deleteChecked(entry: Entry)
+    suspend fun withDeletionScope(action: suspend () -> Unit) = action()
+}
+
+fun Entry.requireSameForDeletion(current: Entry) {
+    // Removing our own children can change a directory's timestamp and version.
+    val reason = when {
+        link != current.link -> StorageFailureDetail.Delete.LINK
+        ref != current.ref || name != current.name || directory != current.directory -> StorageFailureDetail.Delete.REPLACED
+        (!directory || link) && !ExpectedOperationSource(this).matches(current) -> StorageFailureDetail.Delete.CHANGED
+        else -> null
+    }
+    if (reason != null) throw StorageException(StorageError.CONFLICT, "The item changed before deletion", detail = reason)
+    if (Capability.DELETE !in current.capabilities) throw StorageException(StorageError.UNSUPPORTED, "Cannot delete this item")
 }
 
 class StorageException(
@@ -264,7 +288,8 @@ interface StorageProvider {
     /**
      * Moves an item into [parent] under [name] in one provider operation, without copying bytes.
      * Must not replace an existing target. Returns null if unsupported; the caller then falls back
-     * to a verified copy followed by source deletion.
+     * to a staged copy followed by source deletion. Providers that relocate by copying
+     * objects must honor [StorageRun.verify] before removing any originals.
      */
     suspend fun relocate(ref: NodeRef, parent: NodeRef, name: String): Entry? = null
 
@@ -302,7 +327,8 @@ interface DeferredWrites {
  * Coroutine context element identifying one run. A [DeferredWrites] provider reads it to keep each
  * run's pending writes separate. A write made outside any run is applied immediately.
  */
-class StorageRun(val sourcesContainVaultData: Boolean = false, internal val onArchiveUpdate: suspend (String) -> Unit = {}) :
+class StorageRun(val sourcesContainVaultData: Boolean = false, val verify: Boolean = false,
+    internal val onArchiveUpdate: suspend (String) -> Unit = {}) :
     AbstractCoroutineContextElement(StorageRun) {
     companion object Key : CoroutineContext.Key<StorageRun>
 }

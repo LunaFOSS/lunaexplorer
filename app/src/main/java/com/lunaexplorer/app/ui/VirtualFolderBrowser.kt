@@ -87,8 +87,8 @@ internal fun VirtualFolderArchiveDialog(state: BrowserState, viewModel: BrowserV
             destination = folder.ref
         }
     } else {
-        ArchiveDialog(sources, onDismiss = dismiss) { name, options, deleteAfter ->
-            viewModel.operations.createArchive(sources, name, options, deleteAfter, destination = target)
+        ArchiveDialog(sources, onDismiss = dismiss, verifyByDefault = state.preferences.verifyTransfers) { name, options, deleteAfter, verify ->
+            viewModel.operations.createArchive(sources, name, options, deleteAfter, destination = target, verify = verify)
             dismiss()
         }
     }

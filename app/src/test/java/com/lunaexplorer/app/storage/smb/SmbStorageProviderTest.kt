@@ -2,6 +2,10 @@ package com.lunaexplorer.app.storage.smb
 
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationEngine
+import com.lunaexplorer.core.OperationRequest
+import com.lunaexplorer.core.OperationType
+import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.RootKind
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
@@ -46,6 +50,50 @@ class SmbStorageProviderTest {
 
     private suspend fun failsToRead(action: suspend () -> Unit) {
         try { action(); fail("Expected the read to fail") } catch (_: IOException) {}
+    }
+
+    @Test fun `deletion refuses a reparse point and never enters it even if ordinary stat follows it`() = runBlocking {
+        val store = connector.share
+        store.mkdir("link")
+        store.put("link/note", "preserve".toByteArray())
+        var entered = false
+        val tree = object : SmbShare by store {
+            override fun statNoFollow(path: String) = store.stat(path)?.copy(link = path == "link")
+            override fun deleteChecked(path: String, validate: (SmbItem) -> Unit) =
+                super<SmbShare>.deleteChecked(path, validate)
+            override fun list(path: String): List<SmbItem> {
+                if (path == "link") entered = true
+                return store.list(path)
+            }
+        }
+        val guarded = SmbStorageProvider({ listOf(account) }, { it.copy(password = "secret") },
+            SmbConnector { object : SmbServer by connector.connect(it) { override fun open(share: String) = tree } })
+        val link = NodeRef("smb", "nas:media:link")
+        val note = NodeRef("smb", "nas:media:link/note")
+        val result = OperationEngine(ProviderRegistry(listOf(guarded))).run(
+            OperationRequest(type = OperationType.DELETE, sources = listOf(link)))
+        assertFalse(result.successful)
+        refused(StorageError.UNSUPPORTED) { guarded.delete(link) }
+        refused(StorageError.NOT_FOUND) { guarded.delete(note) }
+        assertFalse(entered)
+        assertTrue(store.stat("link/note") != null)
+    }
+
+    @Test fun `checked deletion preserves modified SMB files`() = runBlocking {
+        connector.share.put("sample", byteArrayOf(1))
+        val selected = provider.list(media, complete = true).toList().flatten().single()
+        connector.share.put("sample", byteArrayOf(2))
+        refused(StorageError.CONFLICT) { provider.deleteChecked(selected) }
+        assertTrue(connector.share.stat("sample") != null)
+    }
+
+    @Test fun `SMB deletion rejects an item name that would resolve through another folder`() = runBlocking {
+        connector.share.mkdir("folder")
+        connector.share.put("folder/link\\child", byteArrayOf(1))
+        val selected = provider.statForDeletion(NodeRef("smb", "nas:media:folder"))
+        refused(StorageError.INVALID_NAME) { provider.listForDeletion(selected).toList() }
+        refused(StorageError.INVALID_NAME) { provider.delete(NodeRef("smb", "nas:media:folder/link\\child")) }
+        assertTrue(connector.share.stat("folder/link\\child") != null)
     }
 
     @Test fun `listing the roots connects to nothing`() = runBlocking {

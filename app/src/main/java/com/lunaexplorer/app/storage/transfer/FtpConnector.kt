@@ -207,16 +207,21 @@ private class ConnectedFtp(private val ftp: FTPClient, private val root: String)
         ftp.requireReply(ftp.rename(wire(from), target))
     }
 
-    override fun deleteFile(path: String): Unit = ftpFailure {
-        val item = existing(path)
+    override fun deleteFile(path: String) = deleteChecked(path) { item ->
         if (item.directory && !item.link) throw StorageException(StorageError.UNSUPPORTED, "The item is a folder")
-        ftp.requireReply(ftp.deleteFile(wire(path)))
     }
 
-    override fun deleteFolder(path: String): Unit = ftpFailure {
-        val item = existing(path)
+    override fun deleteFolder(path: String) = deleteChecked(path) { item ->
         if (!item.directory || item.link) throw StorageException(StorageError.UNSUPPORTED, "The item is not a folder")
-        folder(path)
+    }
+
+    override fun deleteChecked(path: String, validate: (TransferItem) -> Unit): Unit = ftpFailure {
+        val item = existing(path)
+        validate(item)
+        if (!item.directory || item.link) return@ftpFailure ftp.requireReply(ftp.deleteFile(wire(path)))
+        // existing() already walked every ancestor, verified PWD and left us in the parent.
+        ftp.requireReply(ftp.changeWorkingDirectory("./${item.name}"))
+        requireWorkingDirectory(wire(path))
         if (listing().isNotEmpty()) throw StorageException(StorageError.CONFLICT, "The folder is not empty")
         ftp.requireReply(ftp.changeWorkingDirectory(root))
         ftp.requireReply(ftp.removeDirectory(wire(path)))

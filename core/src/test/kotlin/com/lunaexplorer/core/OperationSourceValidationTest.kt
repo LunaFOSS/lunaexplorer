@@ -84,15 +84,15 @@ class OperationSourceValidationTest {
         assertFalse(destination.hasStages())
     }
 
-    @Test fun `a timestamp only change during a cross provider move keeps every content check`() = runBlocking {
+    @Test fun `a verified move checks timestamp drift once and rechecks content at deletion`() = runBlocking {
         val file = source.file(source.root, "notes.txt", "original")
         watched.times[file] = 10L
         watched.afterOpen = { ref, count -> if (ref == file && count == 1) watched.times[file] = 20L }
 
-        val result = engine.run(request(file, OperationType.MOVE))
+        val result = engine.run(request(file, OperationType.MOVE).copy(verify = true))
 
         assertTrue(result.outcomes.joinToString { it.message.orEmpty() }, result.successful)
-        assertEquals(4, watched.reads[file])
+        assertEquals(3, watched.reads[file])
         assertFalse(source.exists(file))
         assertEquals("original", destination.text(requireNotNull(destination.childRef(destination.root, "notes.txt"))))
         assertFalse(destination.hasStages())

@@ -25,6 +25,14 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+internal data class JournalRecord(
+    val detail: String,
+    val artifacts: List<NodeRef> = emptyList(),
+    val result: String? = null,
+    val source: NodeRef? = null,
+    val destination: NodeRef? = null,
+)
+
 class LunaDatabase(private val context: Context, databaseName: String = "luna.db") : SQLiteOpenHelper(context, databaseName, null, 5) {
     private val json = SessionCodec.json
     private fun ref(value: NodeRef): String = json.encodeToString(value)
@@ -209,6 +217,18 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
             throw StorageException(StorageError.IO, "Could not make a safe copy of Luna's live database", error)
         }
     }
+    @Volatile private var verificationDefault: Boolean? = null
+
+    internal suspend fun verifyTransfers(): Boolean = verificationDefault ?: io {
+        verificationDefault ?: readableDatabase.rawQuery("SELECT payload FROM session WHERE id=1", null).use {
+            val enabled = it.moveToFirst() && runCatching {
+                SessionCodec.decode(it.getString(0)).preferences.verifyTransfers
+            }.getOrDefault(true)
+            verificationDefault = enabled
+            enabled
+        }
+    }
+
     suspend fun loadSession(): BrowserState? = io {
         readableDatabase.rawQuery("SELECT payload FROM session WHERE id=1", null).use {
             if (it.moveToFirst()) SessionCodec.decode(it.getString(0)) else null
@@ -222,6 +242,7 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
             put("id", 1); put("payload", SessionCodec.encode(state))
         }, SQLiteDatabase.CONFLICT_REPLACE)
         check(row != -1L) { "Session write failed" }
+        verificationDefault = state.preferences.verifyTransfers
         historyLimit = limit
         if (limit != previousLimit && pruneOperationHistory()) publish()
     }
@@ -535,14 +556,23 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         }
         updated > 0
     }
-    suspend fun journal(id: String, detail: String, artifacts: List<NodeRef>, result: String? = null, source: NodeRef? = null, destination: NodeRef? = null) = io {
+    suspend fun journal(id: String, detail: String, artifacts: List<NodeRef>, result: String? = null,
+        source: NodeRef? = null, destination: NodeRef? = null) =
+        journal(id, listOf(JournalRecord(detail, artifacts, result, source, destination)))
+
+    internal suspend fun journal(id: String, records: List<JournalRecord>) = io {
+        if (records.isEmpty()) return@io
         val db = writableDatabase
         db.beginTransaction()
         try {
-            db.execSQL("INSERT INTO operation_events(operation_id,message,artifacts,source,destination) " +
-                "SELECT id,?,?,?,? FROM operations WHERE id=?",
-                arrayOf(result ?: detail, json.encodeToString(artifacts.distinct()), source?.let(::ref), destination?.let(::ref), id))
-            db.update("operations", ContentValues().apply { put("detail", detail) }, "id=? AND status!='INTERRUPTED'", arrayOf(id))
+            for (record in records) {
+                val artifacts = if (record.artifacts.isEmpty()) "[]" else json.encodeToString(record.artifacts.distinct())
+                db.execSQL("INSERT INTO operation_events(operation_id,message,artifacts,source,destination) " +
+                    "SELECT id,?,?,?,? FROM operations WHERE id=?",
+                    arrayOf(record.result ?: record.detail, artifacts, record.source?.let(::ref), record.destination?.let(::ref), id))
+            }
+            db.update("operations", ContentValues().apply { put("detail", records.last().detail) },
+                "id=? AND status!='INTERRUPTED'", arrayOf(id))
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
         changedJournals.add(id)
@@ -562,15 +592,18 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
     internal suspend fun exportReport(id: String, writer: Writer) {
         val context = currentCoroutineContext()
         io {
-            readableDatabase.rawQuery("SELECT title,status,detail FROM operations WHERE id=?", arrayOf(id)).use { c ->
+            val vault = readableDatabase.rawQuery("SELECT title,status,detail,payload LIKE ? FROM operations WHERE id=?",
+                arrayOf("$VAULT_JOB%", id)).use { c ->
                 check(c.moveToFirst()) { "Operation no longer exists" }
                 writer.appendLine("Luna Explorer — operation report").appendLine(c.getString(0))
                     .appendLine("Status: ${c.getString(1)}").appendLine(c.getString(2)).appendLine()
+                c.getInt(3) != 0
             }
             readableDatabase.rawQuery("SELECT message,artifacts,source,destination FROM operation_events WHERE operation_id=? ORDER BY sequence", arrayOf(id)).use { c ->
                 while (c.moveToNext()) {
                     context.ensureActive()
                     writer.appendLine(c.getString(0))
+                    if (vault) continue
                     refs(c.getString(1)).forEach { writer.appendLine("  ${it.provider}: ${it.key}") }
                     if (!c.isNull(2)) writer.appendLine("  Source: ${c.getString(2)}")
                     if (!c.isNull(3)) writer.appendLine("  Destination: ${c.getString(3)}")

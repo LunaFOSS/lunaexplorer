@@ -39,6 +39,7 @@ import com.lunaexplorer.app.storage.soundDirectory
 import com.lunaexplorer.app.ui.ChoiceRow
 import com.lunaexplorer.app.ui.LunaTheme
 import com.lunaexplorer.app.ui.VaultOverview
+import com.lunaexplorer.app.ui.VerifyCheckbox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -152,6 +153,7 @@ class RingtonePickerActivity : FragmentActivity() {
             var selected by rememberSaveable { mutableStateOf<String?>(null) }
             var customUri by rememberSaveable { mutableStateOf<Uri?>(null) }
             var customLabel by rememberSaveable { mutableStateOf<String?>(null) }
+            var verify by rememberSaveable(preferences.verifyTransfers) { mutableStateOf(preferences.verifyTransfers) }
             var error by remember { mutableStateOf<String?>(null) }
             var pending by remember { mutableStateOf<Job?>(null) }
             var permissionResult by rememberSaveable { mutableStateOf<Boolean?>(null) }
@@ -175,7 +177,7 @@ class RingtonePickerActivity : FragmentActivity() {
                 val source = customUri ?: return
                 preview?.cancel()
                 runAction("Could not save this sound") {
-                    finishWithSound(customSounds.install(source, request.type), grantRead = true)
+                    finishWithSound(customSounds.install(source, request.type, verify), grantRead = true)
                 }
             }
             val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -250,8 +252,10 @@ class RingtonePickerActivity : FragmentActivity() {
                         }
                         val chosen = options?.firstOrNull { it.key == selected }
                         val custom = selected == CUSTOM_SOUND && customUri != null
-                        if (custom) Text("A copy will be saved in ${soundDirectory(request.type)}.",
-                            style = MaterialTheme.typography.bodySmall)
+                        if (custom) {
+                            Text("A copy will be saved in ${soundDirectory(request.type)}.", style = MaterialTheme.typography.bodySmall)
+                            VerifyCheckbox(verify, enabled = !busy) { verify = it }
+                        }
                         error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {

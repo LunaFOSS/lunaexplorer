@@ -15,11 +15,12 @@ data class ExtractPlan(
     val deleteAfter: Boolean = false,
     val keepBoth: Boolean = false,
     val overwriteSource: Boolean = false,
+    val verify: Boolean? = null,
 )
 
 /** With [extract] set, the entry is an archive to unpack at the paste target, not a file to copy. */
 data class Clipboard(val entries: List<Entry>, val move: Boolean, val extract: ExtractPlan? = null,
-    val expectedSources: List<ExpectedOperationSource> = emptyList())
+    val expectedSources: List<ExpectedOperationSource> = emptyList(), val verify: Boolean? = extract?.verify)
 
 @Serializable
 data class ConflictRow(val ref: NodeRef? = null, val directory: Boolean = false, val name: String = "",

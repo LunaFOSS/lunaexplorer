@@ -163,10 +163,12 @@ private fun FileVersionsDialog(
                     }
                 }
                 if (selected != null && currentHistory != null) {
+                    var verify by remember(selected) { mutableStateOf(state.preferences.verifyTransfers) }
                     HorizontalDivider()
                     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                         Text("Restore as latest?", style = MaterialTheme.typography.titleMedium)
                         Text(versionTimestamp(selected.storedAt), style = MaterialTheme.typography.bodySmall)
+                        VerifyCheckbox(verify, enabled = !submitting) { verify = it }
                         restoreError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         if (submitting) LinearProgressIndicator(Modifier.fillMaxWidth())
                         Row(Modifier.align(Alignment.End)) {
@@ -176,7 +178,7 @@ private fun FileVersionsDialog(
                                 restoreError = null
                                 scope.launch {
                                     try {
-                                        viewModel.restoreVersion(currentHistory, selected)
+                                        viewModel.restoreVersion(currentHistory, selected, verify)
                                         viewModel.showOverlay(Overlay.Queue)
                                     } catch (error: Exception) {
                                         ensureActive()

@@ -281,6 +281,8 @@ object SettingsRegistry {
             { it.inheritTabHistory }, { p, v -> p.copy(inheritTabHistory = v) }))
         add(flag("advanced.newSystemFilesWindow", "Advanced", "Open system Files in a new window",
             { it.newSystemFilesWindow }, { p, v -> p.copy(newSystemFilesWindow = v) }))
+        add(flag("advanced.verifyTransfers", "Advanced", "Verify transfers by default",
+            { it.verifyTransfers }, { p, v -> p.copy(verifyTransfers = v) }))
         add(choice("advanced.overwriteDeleteDefault", "Advanced", "Overwrite before deleting by default", OverwriteDeleteDefault.entries,
             { it.overwriteDeleteDefault }, { p, v -> p.copy(overwriteDeleteDefault = v) }))
         add(unit("advanced.operationHistoryLimit", "Advanced", "Operation history limit",

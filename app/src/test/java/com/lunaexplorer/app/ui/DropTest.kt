@@ -2,6 +2,7 @@ package com.lunaexplorer.app.ui
 
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.core.Entry
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -35,12 +36,14 @@ class DropTest {
 
     @Test fun `an answer kept for the session stops the question`() {
         val (folder, file) = listed()
-        viewModel.rememberForSession(dropAction = DropAction.MOVE)
+        viewModel.rememberForSession(dropAction = DropAction.MOVE, verifyDrop = true)
 
         viewModel.dropOnto(listOf(file), folder.ref, folder.name)
         assertNull("Answered already, so nothing to ask", state.overlay)
         assertTrue("The move must reach the ordinary queue",
             harness.awaitUntil { state.operations.any { it.title.startsWith("Move") } })
+        val id = state.operations.first { it.title.startsWith("Move") }.id
+        assertEquals(true, runBlocking { harness.graph.database.request(id)?.verify })
     }
 
     @Test fun `a standing preference answers it too`() {

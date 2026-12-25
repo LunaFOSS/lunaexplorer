@@ -101,14 +101,15 @@ class ProcedureExecution(
                             else -> Unit
                         }
                     }
+                    val planned = step.withVerificationDefault(request.verify)
                     val backupScope = if (step.copyChanges != null) {
                         planner.copyChangesScope(step, names, request.procedureId ?: request.id)
                     } else null
-                    val backup = backupScope?.let { planner.planCopyChanges(step, it) }
+                    val backup = backupScope?.let { planner.planCopyChanges(planned, it) }
                     val actions = if (backup != null) {
                         listOfNotNull(backup.request)
                     } else {
-                        planner.plan(step, names) { preparation ->
+                        planner.plan(planned, names) { preparation ->
                             onOperation(preparation)
                             val result = engine.run(preparation.copy(id = request.id), onEvent = emit)
                             outcomes += result.outcomes
@@ -116,7 +117,7 @@ class ProcedureExecution(
                             result
                         }
                     }
-                    val verifiedCopies = backup?.matches?.toMutableList()
+                    val backupRecords = backup?.matches?.toMutableList()
                     for (action in actions) {
                         currentCoroutineContext().ensureActive()
                         onOperation(action)
@@ -124,7 +125,7 @@ class ProcedureExecution(
                         outcomes += result.outcomes
                         val completed = result.outcomes.filter { it.status == ItemStatus.SUCCESS }
                         outputCount += completed.size
-                        verifiedCopies?.addAll(completed.mapNotNull { it.comparedCopy })
+                        backupRecords?.addAll(completed.mapNotNull { it.comparedCopy })
                         for (target in referencedCopies[step.id].orEmpty()) {
                             copies[step.id to target] = planner.copyReferences(completed, target, number)
                         }
@@ -134,7 +135,7 @@ class ProcedureExecution(
                         }
                     }
                     if (backupScope != null && backup != null) {
-                        planner.rememberCopies(backupScope, checkNotNull(verifiedCopies))
+                        planner.rememberCopies(backupScope, checkNotNull(backupRecords))
                         outcomes += backup.conflicts
                         for (conflict in backup.conflicts) onEvent(OperationEvent.ItemFinished(request.id, conflict))
                         if (backup.conflicts.isNotEmpty()) failed = true

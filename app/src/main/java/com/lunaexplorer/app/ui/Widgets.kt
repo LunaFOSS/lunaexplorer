@@ -7,6 +7,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Article
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
@@ -233,6 +234,22 @@ internal fun rememberCopyText(): (String) -> Unit {
     val scope = rememberCoroutineScope()
     return remember(clipboard, scope) {
         fun(text: String) { scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("", text))) } }
+    }
+}
+
+@Composable
+internal fun VerifyCheckbox(checked: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    CompactCheckbox("Verify (SHA-256)", checked, modifier, enabled, onChange)
+}
+
+@Composable
+internal fun CompactCheckbox(title: String, checked: Boolean, modifier: Modifier = Modifier, enabled: Boolean = true,
+    onChange: (Boolean) -> Unit) {
+    Row(modifier.heightIn(min = 48.dp).toggleable(checked, enabled = enabled, role = Role.Checkbox, onValueChange = onChange),
+        verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked, onCheckedChange = null, enabled = enabled)
+        Spacer(Modifier.width(4.dp))
+        Text(title, style = MaterialTheme.typography.bodySmall)
     }
 }
 

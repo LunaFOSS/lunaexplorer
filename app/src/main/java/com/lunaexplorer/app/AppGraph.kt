@@ -171,6 +171,7 @@ class AppGraph(
     val procedures = ProcedureStore(application)
     val procedureScheduler = ProcedureScheduler(application, procedures)
     val queue = OperationQueue(application, database) {
+        clipFiles.discardFinished(database::pendingSources)
         incoming.discardFinishedCopies(database::pendingSources)
         vaultSubtitleInputs.discardFinished(database::pendingSources)
         vaultIncomingInputs.discardFinished(database::pendingSources)

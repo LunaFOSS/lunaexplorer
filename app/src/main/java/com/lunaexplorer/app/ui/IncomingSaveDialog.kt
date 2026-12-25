@@ -28,6 +28,7 @@ import com.lunaexplorer.app.model.Bookmark
 import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.saveFavorites
+import com.lunaexplorer.app.work.TransferVerification
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.ExpectedReplacement
 import com.lunaexplorer.core.NodeRef
@@ -121,6 +122,7 @@ internal fun SaveFilesToFolderDialog(
     var destination by remember { mutableStateOf(initialDestination) }
     var replacing by remember { mutableStateOf(false) }
     var names by remember(suggestedNames) { mutableStateOf(suggestedNames) }
+    var verify by remember(suggestedNames) { mutableStateOf(viewModel.state.value.preferences.verifyTransfers) }
     var error by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf<Job?>(null) }
     var operationId by remember { mutableStateOf<String?>(null) }
@@ -233,6 +235,7 @@ internal fun SaveFilesToFolderDialog(
                     else field(0)
                 }
                 if (warn && destinationVault == null) Text("The destination will receive decrypted files.")
+                VerifyCheckbox(verify, enabled = !busy) { verify = it }
                 if (warn && !busy) SwitchRow("Skip transfer warnings this session", skip) { skip = it }
                 if (busy) {
                     if (savingIndicator != null) savingIndicator() else LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -242,7 +245,7 @@ internal fun SaveFilesToFolderDialog(
         },
         confirmButton = { TextButton(enabled = !busy && (original != null || nameErrors.all { it == null }), onClick = {
             if (saving == null) {
-                val job = scope.launch(start = CoroutineStart.LAZY) {
+                val job = scope.launch(TransferVerification(verify), start = CoroutineStart.LAZY) {
                     try {
                         operationId = if (original == null) onSave(folder, names, privateContent)
                         else {

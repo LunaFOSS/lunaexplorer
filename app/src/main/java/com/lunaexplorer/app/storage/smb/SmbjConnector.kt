@@ -4,6 +4,7 @@ import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msdtyp.FileTime
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.msfscc.FileAttributes
+import com.hierynomus.msfscc.fileinformation.FileAllInformation
 import com.hierynomus.msfscc.fileinformation.FileBasicInformation
 import com.hierynomus.mssmb2.SMB2CreateDisposition
 import com.hierynomus.mssmb2.SMB2CreateOptions
@@ -22,6 +23,8 @@ import com.hierynomus.smbj.share.File as SmbFile
 import com.hierynomus.smbj.share.PipeShare
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.StorageException
+import kotlinx.coroutines.CancellationException
 import com.rapid7.client.dcerpc.Interface as RpcInterface
 import com.rapid7.client.dcerpc.RPCException
 import com.rapid7.client.dcerpc.mserref.SystemErrorCode
@@ -227,8 +230,12 @@ class SmbjConnector : SmbConnector {
                     error.status == NtStatus.STATUS_OBJECT_PATH_NOT_FOUND) return@onTree null
                 throw error
             }
+            item(path, info)
+        }
+
+        private fun item(path: String, info: FileAllInformation): SmbItem {
             val attributes = info.basicInformation.fileAttributes
-            SmbItem(
+            return SmbItem(
                 name = path.trimEnd('/').substringAfterLast('/'),
                 directory = info.standardInformation.isDirectory,
                 size = info.standardInformation.endOfFile,
@@ -257,6 +264,16 @@ class SmbjConnector : SmbConnector {
         override fun deleteFile(path: String) = onTree("delete") { share.rm(wire(path)) }
 
         override fun deleteFolder(path: String) = onTree("delete") { share.rmdir(wire(path), false) }
+
+        override fun deleteChecked(path: String, validate: (SmbItem) -> Unit) = onTree("delete") {
+            // Inspect and delete the same open object. The server refuses nonempty directories.
+            share.open(wire(path), EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES, AccessMask.FILE_READ_EA),
+                null, SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN,
+                EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT)).use { entry ->
+                validate(item(path, entry.fileInformation))
+                entry.deleteOnClose()
+            }
+        }
 
         override fun openReader(path: String): SmbReader = onTree("read") {
             val file = openRead(path)
@@ -315,6 +332,10 @@ class SmbjConnector : SmbConnector {
 
         private fun <T> mapping(what: String, block: () -> T): T = try {
             block()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: StorageException) {
+            throw error
         } catch (failure: SmbFailure) {
             throw failure
         } catch (error: SMBApiException) {

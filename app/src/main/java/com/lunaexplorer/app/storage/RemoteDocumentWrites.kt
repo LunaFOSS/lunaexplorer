@@ -8,6 +8,7 @@ import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.ConflictPolicy
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.ExpectedOperationSource
 import com.lunaexplorer.core.ExpectedReplacement
 import com.lunaexplorer.core.OperationRequest
 import com.lunaexplorer.core.OperationType
@@ -73,7 +74,7 @@ internal object RemoteDocumentWrites {
                 val (bytes, hash) = provider.openRead(entry.ref).use { input ->
                     input.copyAndHash(if (keep) Channels.newOutputStream(local.channel) else null)
                 }
-                val original = ExpectedReplacement(entry.ref, entry.modified, entry.version, bytes, hash)
+                val original = ExpectedReplacement(entry.ref, entry.modified, entry.version, bytes, requireNotNull(hash))
                 val after = provider.stat(entry.ref)
                 if (!original.matches(entry) || !original.matches(after) || after.name != entry.name || !canWrite(after)) {
                     throw FileNotFoundException("The document changed while it was opening")
@@ -106,19 +107,26 @@ internal object RemoteDocumentWrites {
                 local.channel.force(false)
                 val length = local.length()
                 local.seek(0)
+                val verify = graph.queue.verifyByDefault()
+                val original = requireNotNull(request.expectedReplacement)
+                var sourceDigest: String? = null
                 var changed = false
                 graph.incoming.withGeneratedFile(entry.name, entry.mimeType, graph.database::pendingSources, enqueue = { source ->
                     if (changed) {
                         failure = "The document is no longer shared for writing"
                         checkWritable()
                         failure = "Could not queue the document for upload"
-                        graph.queue.enqueue(request.copy(sources = listOf(source)), title)
+                        val expected = ExpectedOperationSource(graph.incoming.stat(source)).copy(sha256 = sourceDigest)
+                        check(expected.size == length)
+                        graph.queue.enqueue(request.copy(sources = listOf(source), expectedSources = listOf(expected),
+                            verify = verify), title)
                     }
                 }) { output ->
-                    val (bytes, hash) = Channels.newInputStream(local.channel).copyAndHash(output)
+                    // A size change already proves the editor changed the file. Same-size edits need a digest.
+                    val (bytes, hash) = Channels.newInputStream(local.channel).copyAndHash(output, verify || length == original.bytes)
                     check(bytes == length && local.length() == length)
-                    val original = requireNotNull(request.expectedReplacement)
                     changed = bytes != original.bytes || hash != original.sha256
+                    if (verify) sourceDigest = requireNotNull(hash)
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -136,8 +144,8 @@ internal object RemoteDocumentWrites {
         }
     }
 
-    private suspend fun InputStream.copyAndHash(output: OutputStream?): Pair<Long, String> {
-        val digest = MessageDigest.getInstance("SHA-256")
+    private suspend fun InputStream.copyAndHash(output: OutputStream?, hash: Boolean = true): Pair<Long, String?> {
+        val digest = if (hash) MessageDigest.getInstance("SHA-256") else null
         val buffer = ByteArray(128 * 1024)
         var bytes = 0L
         try {
@@ -146,13 +154,13 @@ internal object RemoteDocumentWrites {
                 val count = read(buffer)
                 if (count < 0) break
                 if (count == 0) throw IOException("The document stopped returning bytes")
-                digest.update(buffer, 0, count)
+                digest?.update(buffer, 0, count)
                 output?.write(buffer, 0, count)
                 bytes += count
             }
         } finally {
             buffer.fill(0)
         }
-        return bytes to digest.digest().toHexString()
+        return bytes to digest?.digest()?.toHexString()
     }
 }

@@ -1,6 +1,8 @@
 package com.lunaexplorer.app.storage.transfer
 
 import com.lunaexplorer.app.storage.RemoteReader
+import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.StorageException
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
@@ -31,6 +33,15 @@ interface TransferClient : Closeable {
     fun rename(from: String, to: String)
     fun deleteFile(path: String)
     fun deleteFolder(path: String)
+    /** Validate the current, unfollowed item on the same connection used to remove it. */
+    fun deleteChecked(path: String, validate: (TransferItem) -> Unit) {
+        val item = stat(path) ?: throw StorageException(StorageError.NOT_FOUND, "Not found on the server")
+        validate(item)
+        if (item.directory && !item.link) {
+            if (list(path).isNotEmpty()) throw StorageException(StorageError.CONFLICT, "The folder is not empty")
+            deleteFolder(path)
+        } else deleteFile(path)
+    }
     fun openReader(path: String): RemoteReader
     fun openStream(path: String): InputStream {
         val reader = openReader(path)

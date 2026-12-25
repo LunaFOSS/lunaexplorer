@@ -19,6 +19,8 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -53,6 +55,7 @@ class VideoClipEditorTest {
     private var stepping by mutableStateOf(false)
     private var buffering by mutableStateOf(false)
     private var busy by mutableStateOf(false)
+    private var verify by mutableStateOf(false)
     private var exportProgress by mutableStateOf<VideoClipProgress?>(null)
     private var playCount = 0
     private var pauseCount = 0
@@ -83,6 +86,7 @@ class VideoClipEditorTest {
                                 buffering = buffering,
                                 readPosition = readPosition,
                                 exportProgress = exportProgress,
+                                verify = verify, onVerify = { verify = it },
                                 onCancel = { cancelCount++; busy = false; exportProgress = null },
                                 preview = { Box(Modifier.fillMaxSize().testTag("testClipPreview")) })
                         }
@@ -232,6 +236,7 @@ class VideoClipEditorTest {
         compose.onNodeWithText("End").performScrollTo().performTextReplacement("00:01:02.009")
         compose.onNodeWithText("Export").performClick()
         compose.onNodeWithText("Burn in subtitles").performScrollTo().performClick()
+        compose.onNodeWithText("Verify (SHA-256)").assertIsOff().performClick()
         compose.onNodeWithText("Name").performScrollTo().performTextReplacement(" selected clip .mp4")
         compose.runOnIdle {
             busy = true
@@ -240,6 +245,7 @@ class VideoClipEditorTest {
         compose.onNodeWithText("Cancel").assertIsDisplayed().performClick()
         assertEquals(1, cancelCount)
         compose.onNodeWithText("Name").performScrollTo().assertIsEnabled()
+        compose.onNodeWithText("Verify (SHA-256)").assertIsOn()
         compose.onNodeWithText("Save clip").assertIsEnabled().performClick()
         assertEquals(listOf(" selected clip .mp4", 12_345L, 62_009L, true), saved)
     }

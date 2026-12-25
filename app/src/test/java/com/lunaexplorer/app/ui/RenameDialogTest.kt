@@ -15,6 +15,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -51,7 +52,9 @@ class RenameDialogTest {
     private var confirmed: String? = null
     private var remembered: Boolean? = null
 
-    private fun show(name: String, directory: Boolean = false) {
+    private var verification: Boolean? = null
+
+    private fun show(name: String, directory: Boolean = false, verifyByDefault: Boolean? = null) {
         compose.setContent {
             MaterialTheme {
                 RenameDialog(
@@ -59,7 +62,8 @@ class RenameDialogTest {
                     includeExtension = saved,
                     onRemember = { remembered = it; saved = it },
                     onDismiss = {},
-                    onConfirm = { confirmed = it },
+                    verifyByDefault = verifyByDefault,
+                    onConfirm = { next, verify -> confirmed = next; verification = verify },
                 )
             }
         }
@@ -79,7 +83,7 @@ class RenameDialogTest {
         compose.setContent {
             rememberSaveable { mutableStateOf(publicMarker) }
             PrivateVaultContent(true) {
-                MaterialTheme { RenameDialog(entry, false, {}, {}, {}) }
+                MaterialTheme { RenameDialog(entry, false, {}, {}) { _, _ -> } }
             }
         }
         field().performTextReplacement(privateDraft)
@@ -112,7 +116,7 @@ class RenameDialogTest {
         compose.setContent {
             CompositionLocalProvider(LocalUnlockedVaults provides sessions) {
                 PrivateVaultContent(true) {
-                    MaterialTheme { RenameDialog(entry, false, {}, {}, {}) }
+                    MaterialTheme { RenameDialog(entry, false, {}, {}) { _, _ -> } }
                 }
             }
         }
@@ -130,8 +134,18 @@ class RenameDialogTest {
         assertEquals("public", typed())
     }
 
+    @Test fun `a rename that copies the file can opt out of verification`() {
+        show("before.txt", verifyByDefault = true)
+        field().performTextReplacement("after")
+        compose.onNodeWithText("Verify (SHA-256)").assertIsOn().performClick()
+        confirm().performClick()
+        assertEquals("after.txt", confirmed)
+        assertEquals(false, verification)
+    }
+
     @Test fun `the extension waits outside the box and rides along on confirm`() {
         show("myfile.zip")
+        compose.onNodeWithText("Verify (SHA-256)").assertDoesNotExist()
         assertEquals("myfile", typed())
         assertTrue("The extension is shown next to the name", suffixShown(".zip"))
         confirm().assertIsNotEnabled()

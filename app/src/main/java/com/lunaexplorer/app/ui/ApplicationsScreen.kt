@@ -12,6 +12,7 @@ import androidx.compose.material.icons.automirrored.outlined.Launch
 import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -216,12 +217,13 @@ internal fun AppDetailScreen(app: InstalledApp, viewModel: BrowserViewModel, onD
     }
     if (choosingFolder) {
         val state by viewModel.state.collectAsState()
-        FolderDestinationChooser(viewModel, state.preferences.showHidden,
-            onDismiss = { choosingFolder = false }, deviceOnly = true) { folder, _ ->
+        var verify by rememberSaveable(app.packageName) { mutableStateOf(state.preferences.verifyTransfers) }
+        FolderDestinationChooser(viewModel, state.preferences.showHidden, onDismiss = { choosingFolder = false },
+            deviceOnly = true, footer = { VerifyCheckbox(verify) { verify = it } }) { folder, _ ->
             choosingFolder = false
             extracting = true
             extractionError = null
-            viewModel.packages.extract(app, folder.ref) { error ->
+            viewModel.packages.extract(app, folder.ref, verify) { error ->
                 extracting = false
                 extractionError = error
             }

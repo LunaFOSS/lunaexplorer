@@ -7,6 +7,8 @@ import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageRun
 import com.lunaexplorer.core.StorageException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -20,6 +22,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 
@@ -40,6 +43,10 @@ class B2StorageProviderTest {
     private val root = NodeRef("b2", "cloud:media:")
 
     private fun at(path: String) = NodeRef("b2", "cloud:media:$path")
+
+    private fun using(testBucket: B2Bucket) = B2StorageProvider({ listOf(account) }, { it.copy(applicationKey = "s") },
+        B2Connector { object : B2Session by connector.connect(it) { override fun bucket(name: String) = testBucket } },
+        B2ListingCache(temporary.newFolder("checked-listings")), temporary.newFolder("checked-uploads"))
 
     private suspend fun names(folder: NodeRef): List<String> = provider.list(folder, complete = true).toList().flatten().map { it.name }
 
@@ -64,6 +71,80 @@ class B2StorageProviderTest {
 
         assertEquals(listOf("a.jpg"), names(at("photos")))
         refused(StorageError.NOT_FOUND) { provider.stat(NodeRef("b2", "cloud:media:photos/")) }
+    }
+
+    @Test fun `deleting an empty B2 folder removes both marker formats and protects marker data`() = runBlocking {
+        backend.put("media", "first/", "")
+        backend.put("media", "first/.bzEmpty", "")
+        backend.put("media", "other/", "payload")
+        provider.deleteChecked(provider.stat(at("first")))
+        assertTrue(backend.versionsOf("media", "first/").isEmpty())
+        assertTrue(backend.versionsOf("media", "first/.bzEmpty").isEmpty())
+        refused(StorageError.CONFLICT) { provider.delete(at("other")) }
+        assertEquals("payload", backend.text("media", "other/"))
+    }
+
+    @Test fun `deleting a B2 folder never removes a file that has taken its name`() = runBlocking {
+        backend.put("media", "directory/child", "payload")
+        val selected = provider.stat(at("directory"))
+        names(at("directory"))
+        backend.put("media", "directory", "new")
+        refused(StorageError.CONFLICT) { provider.statForDeletion(selected.ref) }
+        refused(StorageError.CONFLICT) { provider.deleteChecked(selected) }
+        assertEquals("new", backend.text("media", "directory"))
+        assertEquals("payload", backend.text("media", "directory/child"))
+    }
+
+    @Test fun `recursive deletion rejects a shadowed folder even across B2 page boundaries`() = runBlocking {
+        pageSize = 1
+        backend.put("media", "group/entry", "file")
+        backend.put("media", "group/entry/sub", "child")
+        val selected = provider.stat(at("group"))
+        refused(StorageError.CONFLICT) { provider.listForDeletion(selected).toList() }
+    }
+
+    @Test fun `recursive deletion rejects data in a hidden marker before deleting visible children`() = runBlocking {
+        backend.put("media", "group/.bzEmpty", "payload")
+        backend.put("media", "group/entry", "file")
+        val selected = provider.stat(at("group"))
+        refused(StorageError.CONFLICT) { provider.listForDeletion(selected).toList() }
+    }
+
+    @Test fun `checked file deletion validates the version list without a separate object lookup`() = runBlocking {
+        backend.put("media", "data", "first")
+        val original = provider.stat(at("data"))
+        backend.put("media", "data", "other")
+        val bucket = backend.bucket("media")
+        val counted = using(object : B2Bucket by bucket {
+            override fun stat(key: String): B2Item? = error("Unexpected second lookup")
+        })
+        refused(StorageError.CONFLICT) { counted.deleteChecked(original) }
+        assertEquals("other", backend.text("media", "data"))
+        counted.deleteChecked(provider.stat(at("data")))
+        assertTrue(backend.versionsOf("media", "data").isEmpty())
+    }
+
+    @Test fun `a failed purge cannot expose an older version at the current name`() = runBlocking {
+        backend.put("media", "data", "old")
+        backend.put("media", "data", "current")
+        val bucket = backend.bucket("media")
+        var deleted = 0
+        val interrupted = using(object : B2Bucket by bucket {
+            override fun delete(version: B2Version) {
+                if (deleted++ == 1) throw B2Failure(StorageError.PERMISSION, "Denied")
+                bucket.delete(version)
+            }
+        })
+        refused(StorageError.PERMISSION) { interrupted.deleteChecked(provider.stat(at("data"))) }
+        assertEquals("current", backend.text("media", "data"))
+    }
+
+    @Test fun `a B2 hide refuses to cover a different version`() = runBlocking {
+        backend.put("media", "data", "first")
+        val original = provider.stat(at("data"))
+        backend.put("media", "data", "other")
+        refused(StorageError.CONFLICT) { withContext(KeepVersions()) { provider.deleteChecked(original) } }
+        assertEquals("other", backend.text("media", "data"))
     }
 
     @Test fun `a folder cannot be published under another name`() = runBlocking {
@@ -167,6 +248,86 @@ class B2StorageProviderTest {
         assertTrue(backend.versionsOf("media", "trip/b.jpg").isEmpty())
         assertEquals("A name that only shares the prefix's letters is not part of the folder",
             "not inside trip", backend.text("media", "tripod.txt"))
+    }
+
+    @Test fun `a mismatch late in a verified folder rename keeps every source`() = runBlocking {
+        backend.put("media", "trip/a.jpg", "a")
+        backend.put("media", "trip/b.jpg", "b")
+        val real = backend.bucket("media")
+        val checked = using(object : B2Bucket by real {
+            override fun open(item: B2Item, from: Long): InputStream =
+                if (item.key == "holiday/b.jpg") "X".byteInputStream() else real.open(item, from)
+        })
+
+        refused(StorageError.IO) {
+            withContext(StorageRun(verify = true)) { checked.rename(at("trip"), "holiday") }
+        }
+        assertEquals("a", backend.text("media", "trip/a.jpg"))
+        assertEquals("b", backend.text("media", "trip/b.jpg"))
+    }
+
+    @Test fun `verified move reads pinned versions and refuses to remove a concurrently edited source`() = runBlocking {
+        val original = backend.put("media", "before", "one")
+        val opened = mutableListOf<String>()
+        val real = backend.bucket("media")
+        val checked = using(object : B2Bucket by real {
+            override fun copy(from: B2Item, toKey: String) = real.copy(from, toKey).also {
+                backend.put("media", from.key, "two")
+            }
+
+            override fun open(item: B2Item, from: Long): InputStream {
+                opened += item.fileId
+                return real.open(item, from)
+            }
+        })
+
+        refused(StorageError.CONFLICT) {
+            withContext(StorageRun(verify = true)) { checked.relocate(at("before"), root, "after") }
+        }
+        assertEquals(listOf(original.fileId, real.stat("after")!!.fileId), opened)
+        assertEquals("two", backend.text("media", "before"))
+        assertEquals("one", backend.text("media", "after"))
+    }
+
+    @Test fun `a version arriving between verification and source removal is never purged`() = runBlocking {
+        backend.put("media", "before", "original")
+        val real = backend.bucket("media")
+        val checked = using(object : B2Bucket by real {
+            override fun versions(key: String): List<B2Version> {
+                backend.put("media", key, "edited")
+                return real.versions(key)
+            }
+        })
+
+        refused(StorageError.CONFLICT) {
+            withContext(StorageRun(verify = true)) { checked.rename(at("before"), "after") }
+        }
+        assertEquals(listOf("edited", "original"), backend.versionsOf("media", "before").map { it.bytes.decodeToString() })
+    }
+
+    @Test fun `cancelling a verified server copy closes the download and keeps the original`() = runBlocking {
+        backend.put("media", "before", "one")
+        val stop = Job()
+        var closed = false
+        val real = backend.bucket("media")
+        val checked = using(object : B2Bucket by real {
+            override fun open(item: B2Item, from: Long): InputStream {
+                val input = real.open(item, from)
+                if (item.key != "after") return input
+                return object : FilterInputStream(input) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int =
+                        super.read(b, off, len).also { stop.cancel() }
+                    override fun close() { closed = true; super.close() }
+                }
+            }
+        })
+
+        try {
+            withContext(stop + StorageRun(verify = true)) { checked.rename(at("before"), "after") }
+            fail("Expected cancellation")
+        } catch (_: CancellationException) { }
+        assertTrue(closed)
+        assertEquals("one", backend.text("media", "before"))
     }
 
     @Test fun `a folder move that fails midway names what was copied and removes nothing`() = runBlocking {

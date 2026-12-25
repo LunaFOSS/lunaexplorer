@@ -398,6 +398,7 @@ private fun ProcedureStepEditor(
     var tagTarget by remember { mutableStateOf(original?.tagAction?.target ?: ProcedureTagTarget.ORIGINALS) }
     var exclusions by remember { mutableStateOf(original?.copyChanges?.exclusions.orEmpty().joinToString("\n")) }
     var verifyContents by remember { mutableStateOf(original?.copyChanges?.verifyContents == true) }
+    var verify by remember { mutableStateOf(original?.verify) }
     var conflict by remember { mutableStateOf(original?.conflictPolicy ?: ConflictPolicy.ASK) }
     var keepVersions by remember { mutableStateOf(original?.keepVersions ?: false) }
     var format by remember { mutableStateOf(original?.archive?.format ?: ArchiveFormat.ZIP) }
@@ -540,7 +541,7 @@ private fun ProcedureStepEditor(
         OutlinedTextField(exclusions, { exclusions = it }, label = { Text("Exclusions (optional)") },
             supportingText = { Text("One relative path or pattern per line. * and ? match within a name.") },
             modifier = Modifier.fillMaxWidth().testTag("procedure-copy-exclusions"), maxLines = 5)
-        SwitchRow("Verify SHA-256 for all files", verifyContents) { verifyContents = it }
+        SwitchRow("Compare all files with SHA-256", verifyContents) { verifyContents = it }
     }
     if (needsName || type == OperationType.EXTRACT_ARCHIVE) {
         Spacer(Modifier.height(12.dp))
@@ -556,6 +557,18 @@ private fun ProcedureStepEditor(
         Spacer(Modifier.height(8.dp))
         ProcedureChoice("If a name exists", conflict,
             listOf(ConflictPolicy.ASK, ConflictPolicy.SKIP, ConflictPolicy.KEEP_BOTH, ConflictPolicy.REPLACE), ::conflictLabel) { conflict = it }
+    }
+    val canVerify = type in listOf(OperationType.COPY, OperationType.MOVE, OperationType.CREATE_ARCHIVE,
+        OperationType.EXTRACT_ARCHIVE) || type == OperationType.RENAME &&
+        (conflict == ConflictPolicy.REPLACE || sources.any { it.place.location?.let(procedures::renameMayCopy) == true })
+    if (canVerify) {
+        ProcedureChoice("Verify (SHA-256)", verify, listOf(null, true, false), { choice ->
+            when (choice) {
+                null -> if (state.preferences.verifyTransfers) "Default (on)" else "Default (off)"
+                true -> "On"
+                false -> "Off"
+            }
+        }) { verify = it }
     }
     HorizontalDivider(Modifier.padding(vertical = 16.dp))
     Text("Run when", style = MaterialTheme.typography.titleMedium)
@@ -615,6 +628,7 @@ private fun ProcedureStepEditor(
                         copyChanges = if (copyChanges) ProcedureCopyChanges(exclusions.lines().filter(String::isNotEmpty), verifyContents) else null,
                         deleteEmptyFolders = deleteEmptyFolders,
                         folderDepth = if (action.folderSource) folderDepth else ProcedureDepth.ALL_LEVELS,
+                        verify = verify.takeIf { canVerify },
                     )
                     require(!usedByTagAction || step.isCopyAction) { "A tag action uses this Copy step" }
                     validateProcedureSteps(preceding + step)

@@ -5,14 +5,17 @@ import com.lunaexplorer.app.storage.MountedFileVault
 import com.lunaexplorer.app.storage.RememberedVault
 import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.core.Capability
+import com.lunaexplorer.core.CheckedDeletion
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.StorageFailureDetail
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.VAULT_PROVIDER_PREFIX
+import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -63,7 +66,7 @@ internal class LunaCryptStorageProvider private constructor(
     private val cache: File,
     private var mount: Long,
     override val vaultSettingsId: String,
-) : MountedFileVault {
+) : MountedFileVault, CheckedDeletion {
     override val id = "$VAULT_PROVIDER_PREFIX${UUID.randomUUID()}"
     override val features = setOf(Feature.STABLE_KEYS, Feature.RANGE_READ)
     override val backingDirectory: File? = null
@@ -212,11 +215,16 @@ internal class LunaCryptStorageProvider private constructor(
         return entry(target)
     }
 
-    override suspend fun delete(ref: NodeRef) = io {
+    override suspend fun delete(ref: NodeRef) = remove(ref, null)
+
+    override suspend fun deleteChecked(entry: Entry) = remove(entry.ref, entry)
+
+    private suspend fun remove(ref: NodeRef, expected: Entry?) = io {
         checkWritable()
         val location = mutablePath(ref)
         checkNoWriters(location)
-        native { NativeLunaCrypt.remove(mount, location) }
+        expected?.requireSameForDeletion(entry(location))
+        native(deleting = true) { NativeLunaCrypt.remove(mount, location) }
         created.remove(location)
         Unit
     }
@@ -406,7 +414,8 @@ internal class LunaCryptStorageProvider private constructor(
         ?: fail(StorageError.NOT_FOUND, "Vault item unavailable")
 
     private fun checkNoWriters(path: String) {
-        if (writers.keys.any { within(it, path) }) fail(StorageError.CONFLICT, "Vault file is being written")
+        if (writers.keys.any { within(it, path) }) throw StorageException(StorageError.CONFLICT, "Vault file is being written",
+            detail = StorageFailureDetail.Delete.BUSY)
     }
 
     private fun checkWritable() {
@@ -435,8 +444,11 @@ internal class LunaCryptStorageProvider private constructor(
         }
     }
 
-    private inline fun <T> native(block: () -> T): T = try { block() }
+    private inline fun <T> native(deleting: Boolean = false, block: () -> T): T = try { block() }
         catch (failure: LunaCryptNativeException) {
+            if (deleting && failure.code == LunaCryptNativeException.CONFLICT) {
+                throw StorageException(StorageError.CONFLICT, "Folder not empty", failure, detail = StorageFailureDetail.Delete.NOT_EMPTY)
+            }
             if (failure.code == LunaCryptNativeException.COMMIT_UNCERTAIN || failure.code == LunaCryptNativeException.UNAVAILABLE) {
                 unusable = true
             }

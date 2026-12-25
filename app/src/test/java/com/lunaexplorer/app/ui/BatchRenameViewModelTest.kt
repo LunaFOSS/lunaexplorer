@@ -1,10 +1,18 @@
 package com.lunaexplorer.app.ui
 
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.FileAnnotation
+import com.lunaexplorer.core.MemoryStorageProvider
+import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.RenameStep
+import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.StorageRun
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -32,6 +40,32 @@ class BatchRenameViewModelTest {
     }
 
     private fun names() = harness.directory.list().orEmpty().sorted()
+
+    @Test fun `batch renames that copy files carry the verification default or the user's override`() {
+        listed()
+        viewModel.setPreferences(state.preferences.copy(verifyTransfers = true))
+        assertNull(viewModel.operations.renameVerification(state.entries))
+        val storage = MemoryStorageProvider("prefix")
+        val checks = mutableListOf<Boolean>()
+        harness.graph.providers.register(object : StorageProvider by storage {
+            override val features = storage.features + Feature.PREFIX_FOLDERS
+            override suspend fun rename(ref: NodeRef, name: String): Entry {
+                checks += requireNotNull(currentCoroutineContext()[StorageRun]).verify
+                return storage.rename(ref, name)
+            }
+        })
+        val entries = listOf("one.txt", "two.txt", "three.txt", "four.txt").map { name ->
+            runBlocking { storage.stat(storage.file(storage.root, name, "payload")) }
+        }
+        assertEquals(true, viewModel.operations.renameVerification(entries))
+        val rules = listOf(RenameStep.Replace("txt", "md"))
+        viewModel.batchRename(entries.take(2), rules, includeExtension = true)
+        assertTrue(harness.awaitUntil { state.message == "Renamed 2 items" })
+        viewModel.dismissMessage()
+        viewModel.batchRename(entries.drop(2), rules, includeExtension = true, verify = false)
+        assertTrue(harness.awaitUntil { state.message == "Renamed 2 items" })
+        assertEquals(listOf(true, true, false, false), checks)
+    }
 
     @Test fun `annotations follow both files through a name swap`() {
         listed()

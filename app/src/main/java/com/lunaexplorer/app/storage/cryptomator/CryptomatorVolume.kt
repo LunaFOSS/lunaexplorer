@@ -4,6 +4,7 @@ import com.google.common.io.BaseEncoding
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.StorageFailureDetail.Delete
 import com.lunaexplorer.core.validateName
 import java.security.DigestInputStream
 import java.security.MessageDigest
@@ -24,6 +25,7 @@ internal data class CryptomatorNode(
     val version: String? = null,
     val directory: Boolean = dirId != null,
     val unavailable: Boolean = false,
+    val unexpectedWrapper: Boolean = false,
 ) {
     val shortened: Boolean get() = path.endsWith(".c9s")
     val payload: String get() = when {
@@ -109,11 +111,13 @@ internal class CryptomatorVolume private constructor(
         return "${contentDirectory(dir)}/$name"
     }
 
-    fun listBatches(parent: CryptomatorNode, browsing: Boolean = false, browseRemote: Boolean = false,
+    fun listBatches(parent: CryptomatorNode, browsing: Boolean = false, browseRemote: Boolean = false, deleting: Boolean = false,
         checkActive: () -> Unit = {}): Sequence<List<CryptomatorNode>> {
+        if (deleting) checkDeletion(parent)
         val id = directoryId(parent)
         val folder = contentDirectory(id)
-        val entries = store.list(folder)
+        val entries = if (deleting) store.listDeletionContents(folder) else store.list(folder)
+        if (deleting) checkContents(entries, requireEmpty = false)
         fun decode(entry: CipherEntry): CryptomatorNode? {
             checkActive()
             val shortened = entry.name.endsWith(".c9s")
@@ -130,9 +134,9 @@ internal class CryptomatorVolume private constructor(
                 cryptor.fileNameCryptor().decryptFilename(BaseEncoding.base64Url(), full.dropLast(4), id.encodeToByteArray())
             } catch (_: AuthenticationFailedException) { invalidVault() }
             if (name.isEmpty() || name == "." || name == ".." || '/' in name || '\u0000' in name) invalidVault()
-            return describe(name, nodePath, entry, browsing)
+            return describe(name, nodePath, entry, browsing).also { if (deleting) checkDeletion(it) }
         }
-        return entries.asSequence().chunked(if (browseRemote) 16 else 128).map { batch ->
+        return entries.asSequence().chunked(if (browseRemote || deleting) 16 else 128).map { batch ->
             if (!browseRemote || batch.count { it.directory } < 2) batch.mapNotNull(::decode)
             else runBlocking {
                 val directories = batch.map { entry -> if (entry.directory) async(listingIo) { decode(entry) } else null }
@@ -158,21 +162,28 @@ internal class CryptomatorVolume private constructor(
         val full = encryptedName(id, name)
         val path = path(id, full)
         if (path.endsWith(".c9s") && store.metadata("$path/name.c9s", 8192).decodeToString() != full) invalidVault()
-        val payload = marker(store.listFolder(path)) ?: throw StorageException(StorageError.IO, "Missing or invalid Cryptomator directory file")
+        val markers = store.listFolder(path)
+        val payload = marker(markers) ?: throw StorageException(StorageError.IO, "Missing or invalid Cryptomator directory file")
         if (payload.name != "dir.c9r") throw StorageException(StorageError.NOT_FOUND, "Vault folder unavailable")
-        return directory(name, path, modified = null, resolve = true)
+        return directory(name, path, modified = null, resolve = true, version = payload.version)
+            .copy(unexpectedWrapper = !expectedWrapper(path, markers))
     }
 
     private fun marker(markers: List<CipherEntry>): CipherEntry? = markers.singleOrNull {
         it.name == "dir.c9r" || it.name == "symlink.c9r" || it.name == "contents.c9r"
     }?.takeUnless { it.directory }
 
-    private fun directory(name: String, path: String, modified: Long?, resolve: Boolean): CryptomatorNode {
+    // Call after identifying one valid payload. Only shortened wrappers also have a name marker.
+    private fun expectedWrapper(path: String, markers: List<CipherEntry>): Boolean =
+        if (path.endsWith(".c9s")) markers.size == 2 && markers.any { it.name == "name.c9s" && !it.directory }
+        else markers.size == 1
+
+    private fun directory(name: String, path: String, modified: Long?, resolve: Boolean, version: String?): CryptomatorNode {
         val id = if (resolve) store.metadata("$path/dir.c9r", 36).also { bytes ->
             if (bytes.isEmpty() || bytes.any { it.toInt() !in 32..126 })
                 throw StorageException(StorageError.IO, "Missing or invalid Cryptomator directory file")
         }.decodeToString() else null
-        return CryptomatorNode(name, path, id, null, null, modified, directory = true)
+        return CryptomatorNode(name, path, id, null, null, modified, version = version, directory = true)
     }
 
     private fun describe(name: String, path: String, entry: CipherEntry, browsing: Boolean = false): CryptomatorNode {
@@ -182,13 +193,15 @@ internal class CryptomatorVolume private constructor(
             return CryptomatorNode(name, path, null, null, null, entry.modified, directory = entry.directory, unavailable = true)
         }
         if (!entry.directory) return file(name, path, entry) ?: unavailable()
-        val payload = marker(store.list(path)) ?: return unavailable()
-        return when (payload.name) {
+        val markers = store.list(path)
+        val payload = marker(markers) ?: return unavailable()
+        val node = when (payload.name) {
             "dir.c9r" -> if (payload.size != null && payload.size !in 1L..36L) unavailable()
-                else directory(name, path, entry.modified, resolve = !browsing)
-            "symlink.c9r" -> CryptomatorNode(name, path, null, payload.size, null, entry.modified, link = true)
+                else directory(name, path, entry.modified, resolve = !browsing, version = payload.version)
+            "symlink.c9r" -> CryptomatorNode(name, path, null, payload.size, null, entry.modified, link = true, version = payload.version)
             else -> if (path.endsWith(".c9s")) file(name, path, payload) ?: unavailable() else unavailable()
         }
+        return if (expectedWrapper(path, markers)) node else node.copy(unexpectedWrapper = true)
     }
 
     private fun file(name: String, path: String, entry: CipherEntry): CryptomatorNode? {
@@ -252,24 +265,69 @@ internal class CryptomatorVolume private constructor(
         }
     }
 
-    private fun removeWrapper(node: CryptomatorNode) {
-        if (node.shortened) store.delete("${node.path}/name.c9s", false)
+    private fun removeWrapper(node: CryptomatorNode, nameVersion: String? = null) {
+        if (node.shortened) {
+            val remaining = store.list(node.path).singleOrNull()
+            if (remaining == null || remaining.name != "name.c9s" || remaining.directory)
+                deleteConflict(Delete.UNEXPECTED_WRAPPER)
+            if (nameVersion != null && remaining.version != nameVersion) deleteConflict(Delete.CHANGED)
+            store.delete("${node.path}/name.c9s", false, remaining.version)
+        }
         if (node.payload != node.path) store.delete(node.path, true)
+    }
+
+    /** Used with the provider's fresh node. Recursive preflight also checks the raw list in listBatches. */
+    fun checkDeletion(node: CryptomatorNode) {
+        if (node.unavailable || node.directory && node.dirId == null) deleteConflict(Delete.INCOMPLETE)
+        if (node.unexpectedWrapper) deleteConflict(Delete.UNEXPECTED_WRAPPER)
+    }
+
+    private fun checkContents(children: List<CipherEntry>, requireEmpty: Boolean): CipherEntry? {
+        var backup: CipherEntry? = null
+        var nonempty = false
+        for (child in children) {
+            when {
+                child.name == "dirid.c9r" -> {
+                    if (child.directory || backup != null) deleteConflict(Delete.UNEXPECTED_CONTENT)
+                    backup = child
+                }
+                child.name.endsWith(".c9r") || child.directory && child.name.endsWith(".c9s") -> nonempty = true
+                else -> deleteConflict(Delete.UNEXPECTED_CONTENT)
+            }
+        }
+        if (requireEmpty && nonempty) deleteConflict(Delete.NOT_EMPTY)
+        return backup
     }
 
     fun delete(node: CryptomatorNode) {
         if (node == root) unsupportedVault()
-        node.dirId?.let { id ->
-            val content = contentDirectory(id)
-            val children = store.list(content)
-            if (children.any { it.name != "dirid.c9r" || it.directory }) {
-                throw StorageException(StorageError.CONFLICT, "Vault folder is not empty")
-            }
-            if (children.isNotEmpty()) store.delete("$content/dirid.c9r", false)
-            store.delete(content, true)
+        checkDeletion(node)
+        if (node.payload == node.path) {
+            store.delete(node.path, false, node.version)
+            return
         }
-        store.delete(node.payload, false, node.version)
-        removeWrapper(node)
+        val content = node.dirId?.let(::contentDirectory)
+        store.withDeletionLocks(node.path, content) {
+            // The directory ID and shortened name are needed to recover their content. Validate both
+            // locations before touching either, even if the caller already inspected the subtree.
+            val markers = store.listFolder(node.path)
+            val payload = marker(markers) ?: deleteConflict(Delete.INCOMPLETE)
+            if (!expectedWrapper(node.path, markers)) deleteConflict(Delete.UNEXPECTED_WRAPPER)
+            if (node.payload.substringAfterLast('/') != payload.name ||
+                node.version != null && node.version != payload.version) deleteConflict(Delete.CHANGED)
+            if (node.shortened) {
+                val full = store.metadata("${node.path}/name.c9s", 8192).decodeToString()
+                if (!full.endsWith(".c9r") || shortName(full) != node.path.substringAfterLast('/')) deleteConflict(Delete.CHANGED)
+            }
+            if (content != null) {
+                if (store.metadata(node.payload, 36).decodeToString() != node.dirId) deleteConflict(Delete.CHANGED)
+                val backup = checkContents(store.listDeletionContents(content), requireEmpty = true)
+                if (backup != null) store.delete("$content/dirid.c9r", false, backup.version)
+                store.delete(content, true)
+            }
+            store.delete(node.payload, false, payload.version)
+            removeWrapper(node, markers.firstOrNull { it.name == "name.c9s" }?.version)
+        }
     }
 
     fun read(node: CryptomatorNode, offset: Long = 0, budget: ReadBudget? = null): CryptomatorInput {

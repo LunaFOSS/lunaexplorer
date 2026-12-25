@@ -31,10 +31,12 @@ fun BatchRenameDialog(
     includeExtension: Boolean,
     onRemember: (Boolean) -> Unit,
     onDismiss: () -> Unit,
-    onApply: (List<RenameStep>, Boolean) -> Unit,
+    verifyByDefault: Boolean? = null,
+    onApply: (List<RenameStep>, Boolean, Boolean?) -> Unit,
 ) {
     var steps by remember { mutableStateOf<List<RenameStep>>(emptyList()) }
     var include by rememberSaveable { mutableStateOf(includeExtension) }
+    var verify by rememberSaveable(entries) { mutableStateOf(verifyByDefault) }
     val preview = remember(entries, steps, existing, include) {
         BatchRename.preview(entries, steps, existing, keepExtension = !include)
     }
@@ -61,7 +63,7 @@ fun BatchRenameDialog(
                         )
                     }
                     TextButton(
-                        onClick = { onApply(steps, include) },
+                        onClick = { onApply(steps, include, verify) },
                         enabled = changing > 0 && blocked == 0,
                     ) { Text("Rename") }
                 }
@@ -81,6 +83,7 @@ fun BatchRenameDialog(
                                 TextButton(onClick = { onRemember(include) }, enabled = include != includeExtension,
                                     contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Remember") }
                             }
+                            verify?.let { checked -> VerifyCheckbox(checked) { verify = it } }
                             steps.forEachIndexed { index, step ->
                                 StepCard(
                                     step = step,

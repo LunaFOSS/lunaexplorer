@@ -3,6 +3,7 @@ package com.lunaexplorer.app.ui
 import com.lunaexplorer.app.AppGraph
 import com.lunaexplorer.app.model.StoredProcedure
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.ProcedureLocation
 import com.lunaexplorer.core.ProcedureMatch
@@ -34,8 +35,14 @@ class Procedures internal constructor(
     val pausedSchedules = graph.database.pausedProcedureSchedules
     private val previewer = ProcedurePreview(graph.providers, graph.annotations, graph.procedures)
 
+    internal fun renameMayCopy(location: ProcedureLocation): Boolean = location.isCurrentFolder ||
+        graph.providers.all.any { it.id == location.ref.provider && Feature.PREFIX_FOLDERS in it.features }
+
     suspend fun preview(steps: List<ProcedureStep>, procedureId: String = ""): List<ProcedureStepPreview> =
-        withContext(Dispatchers.IO) { previewer.inspect(steps, procedureId = procedureId) }
+        withContext(Dispatchers.IO) {
+            val verify = steps.any { it.copyChanges != null && it.verify == null } && graph.queue.verifyByDefault()
+            previewer.inspect(steps, procedureId = procedureId, verifyTransfers = verify)
+        }
 
     internal fun previewPath(match: ProcedureMatch): String =
         previewPath(ProcedureLocation(match.entry.ref), match.parentNames + match.entry.name)

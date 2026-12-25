@@ -43,7 +43,11 @@ class CustomSoundPickerTest {
     @get:Rule val compose = createEmptyComposeRule()
     @get:Rule val temporary = TemporaryFolder()
 
-    @Test fun browsingForAudioPublishesTheChosenAlarmOnlyOnConfirmation() {
+    @Test fun browsingForAudioPublishesTheChosenAlarmOnlyOnConfirmation() = saveSound(verify = false)
+
+    @Test fun verificationOfABrowsedSoundReadsItBackBeforePublication() = saveSound(verify = true)
+
+    private fun saveSound(verify: Boolean) {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val name = "Morning demo.wav"
         val audio = "wave fixture".toByteArray()
@@ -63,6 +67,7 @@ class CustomSoundPickerTest {
         ActivityScenario.launchActivityForResult<RingtonePickerActivity>(request).use { scenario ->
             compose.waitUntil(10_000) { compose.onAllNodesWithText("Browse files…").fetchSemanticsNodes().isNotEmpty() }
             compose.onNodeWithText("Files chosen with Browse files may fail in apps that require system sounds.").assertExists()
+            compose.onNodeWithText("Verify (SHA-256)").assertDoesNotExist()
             compose.onNodeWithText("Browse files…").performClick()
             scenario.onActivity { activity ->
                 val browse = requireNotNull(shadowOf(activity).nextStartedActivityForResult)
@@ -78,6 +83,7 @@ class CustomSoundPickerTest {
 
             compose.waitUntil(10_000) { compose.onAllNodesWithText(name).fetchSemanticsNodes().isNotEmpty() }
             assertNull(catalog.savedName)
+            if (verify) compose.onNodeWithText("Verify (SHA-256)").performClick()
             compose.onNodeWithText("Use sound").performClick()
             compose.waitUntil(10_000) {
                 var finishing = false
@@ -87,6 +93,7 @@ class CustomSoundPickerTest {
             val result = scenario.result
             assertEquals(Activity.RESULT_OK, result.resultCode)
             assertTrue(catalog.published)
+            assertEquals(if (verify) 1 else 0, catalog.reads)
             val data = requireNotNull(result.resultData)
             assertEquals(SharedAudio.sound, IntentCompat.getParcelableExtra(data, RingtoneManager.EXTRA_RINGTONE_PICKED_URI, Uri::class.java))
             assertEquals(SharedAudio.sound, data.clipData?.getItemAt(0)?.uri)
@@ -102,6 +109,7 @@ class CustomSoundPickerTest {
         @Volatile var savedName: String? = null
         @Volatile var folder: String? = null
         @Volatile var published = false
+        @Volatile var reads = 0
 
         override fun onCreate() = true
         override fun query(uri: Uri, projection: Array<String>?, selection: String?, selectionArgs: Array<String>?,
@@ -110,6 +118,7 @@ class CustomSoundPickerTest {
         override fun getType(uri: Uri): String = "audio/wav"
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
             if (uri != sound) throw FileNotFoundException()
+            if (mode == "r") reads++
             return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode))
         }
         override fun insert(uri: Uri, values: ContentValues?): Uri {

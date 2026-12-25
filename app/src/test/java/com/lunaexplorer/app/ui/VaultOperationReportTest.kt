@@ -60,6 +60,56 @@ class VaultOperationReportTest : RobolectricBrowserUiTest() {
         } finally { graph.providers.unregister(rejecting) }
     }
 
+    @Test fun recursiveVaultDeletionReportsTheChildConflictOnceWithoutPersistingPrivateDetails() {
+        awaitListing()
+        val graph = fixture.graph
+        val storage = MemoryStorageProvider("${VAULT_PROVIDER_PREFIX}private-volume")
+        val folder = storage.folder(storage.root, "private-parent")
+        storage.file(folder, "private-first", "one")
+        val nested = storage.folder(folder, "private-subfolder")
+        val child = storage.file(nested, "private-last", "two")
+        val rejecting = object : StorageProvider by storage {
+            override suspend fun stat(ref: NodeRef) = storage.stat(ref).let {
+                if (ref == folder) it.copy(version = "private-directory-etag") else it
+            }
+            override suspend fun delete(ref: NodeRef) {
+                if (ref == child) throw StorageException(StorageError.CONFLICT,
+                    "private-exception https://private-server.invalid/private-path ETag private-etag <urn:private-token>",
+                    detail = StorageFailureDetail.Delete.BUSY)
+                storage.delete(ref)
+            }
+        }
+        graph.providers.register(rejecting)
+        try {
+            val request = OperationRequest(type = OperationType.DELETE, sources = listOf(folder), vaultConfirmed = true,
+                expectedSources = listOf(ExpectedOperationSource(runBlocking { rejecting.stat(folder) })))
+            runBlocking { graph.queue.enqueue(request, "private-title") }
+            awaitCondition("Vault deletion stopped", 15_000) {
+                graph.database.queue.value.any { it.id == request.id && it.status == "PARTIAL" }
+            }
+            val report = java.io.StringWriter()
+            runBlocking { graph.database.exportReport(request.id, report) }
+            val text = report.toString()
+            assertTrue(text.lines().count { "CONFLICT" in it } == 1)
+            assertTrue(text.contains("Item in use"))
+            assertTrue(text.contains("1 deleted"))
+            assertTrue(text.indexOf("success") in 1 until text.indexOf("CONFLICT"))
+            fun checkPrivate(value: String) {
+                assertFalse("private-" in value || "opaque-" in value)
+            }
+            checkPrivate(text)
+            val db = graph.database.readableDatabase
+            for (query in listOf("SELECT * FROM operations WHERE id=?", "SELECT * FROM operation_events WHERE operation_id=?")) {
+                db.rawQuery(query, arrayOf(request.id)).use { rows ->
+                    assertTrue(rows.count > 0)
+                    while (rows.moveToNext()) {
+                        for (column in 0 until rows.columnCount) checkPrivate(rows.getString(column).orEmpty())
+                    }
+                }
+            }
+        } finally { graph.providers.unregister(rejecting) }
+    }
+
     private fun saveReport(title: String, status: String): File {
         openQueue()
         val inDialog = hasAnyAncestor(isDialog())

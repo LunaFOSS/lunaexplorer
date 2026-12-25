@@ -2,6 +2,7 @@ package com.lunaexplorer.app.storage.cryptomator
 
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.StorageFailureDetail.Delete
 import java.io.File
 import java.io.IOException
 import java.net.URLDecoder
@@ -128,14 +129,22 @@ internal class S3VaultStore(base: HttpUrl, region: String, bucket: String, prefi
         }
     }
 
+    override fun listDeletionContents(path: String): List<CipherEntry> {
+        // An empty implicit prefix may have no marker. Reject an exact-key file before touching the backup.
+        request("HEAD", url(path), missing = true, accepted = setOf(200)).use {
+            if (it.response.code == 200) deleteConflict(Delete.CHANGED)
+        }
+        return list(path)
+    }
+
     override fun delete(path: String, directory: Boolean, expectedVersion: String?) {
         require(path.isNotEmpty())
         val entry = stat(path)
         if (entry == null && directory) return
         if (entry == null) throw StorageException(StorageError.NOT_FOUND, "Vault item unavailable")
         if (entry.directory != directory || expectedVersion != null && expectedVersion != entry.version)
-            throw StorageException(StorageError.CONFLICT, "Vault entry changed")
-        if (directory && list(path).isNotEmpty()) throw StorageException(StorageError.CONFLICT, "Vault folder is not empty")
+            deleteConflict(Delete.CHANGED)
+        if (directory && list(path).isNotEmpty()) deleteConflict(Delete.NOT_EMPTY)
         val target = if (directory) objectUrl(key(path) + "/") else url(path)
         val version = if (!directory) entry.version else request("HEAD", target, missing = true, accepted = setOf(200)).use {
             if (it.response.code == 404) return
@@ -143,7 +152,7 @@ internal class S3VaultStore(base: HttpUrl, region: String, bucket: String, prefi
         }
         if (version == null) throw StorageException(StorageError.IO, "S3 object version unavailable")
         request("DELETE", target, mapOf("If-Match" to version), accepted = setOf(200, 204)).close()
-        if (directory && list(path).isNotEmpty()) throw StorageException(StorageError.CONFLICT, "Vault folder changed")
+        if (directory && list(path).isNotEmpty()) deleteConflict(Delete.NOT_EMPTY)
     }
     override fun move(from: String, to: String, directory: Boolean) {
         require(from.isNotEmpty() && to.isNotEmpty() && from != to)

@@ -35,7 +35,7 @@ data class FolderComparisonResult(val left: Entry, val right: Entry, val rows: L
     fun canCopyTo(direction: FolderCopyDirection): Boolean =
         Capability.CREATE in (if (direction == FolderCopyDirection.LEFT_TO_RIGHT) right else left).capabilities
 
-    fun copyRequest(direction: FolderCopyDirection, paths: Set<List<String>>): OperationRequest {
+    fun copyRequest(direction: FolderCopyDirection, paths: Set<List<String>>, verify: Boolean? = null): OperationRequest {
         require(canCopyTo(direction)) { "The destination folder is read-only" }
         val toRight = direction == FolderCopyDirection.LEFT_TO_RIGHT
         val selected = rows.filter { it.path in paths }
@@ -47,6 +47,7 @@ data class FolderComparisonResult(val left: Entry, val right: Entry, val rows: L
             type = OperationType.COPY,
             sources = sources.map { it.ref },
             destination = if (toRight) right.ref else left.ref,
+            verify = verify,
             expectedSources = sources.map(::ExpectedOperationSource),
             folderCopyTargets = selected.zip(sources) { row, source ->
                 FolderCopyTarget(

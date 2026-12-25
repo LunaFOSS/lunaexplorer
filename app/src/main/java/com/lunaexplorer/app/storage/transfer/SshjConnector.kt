@@ -190,6 +190,15 @@ private class ConnectedSftp(
 
     override fun deleteFolder(path: String) = sshFailure { sftp.rmdir(checked(path).path) }
 
+    override fun deleteChecked(path: String, validate: (TransferItem) -> Unit) = sshFailure {
+        if (path.isEmpty()) throw StorageException(StorageError.UNSUPPORTED, "A storage root cannot be changed")
+        val wire = checked(path, allowLeafLink = true)
+        val item = requireNotNull(wire.attributes).item(path.substringAfterLast('/'))
+        validate(item)
+        // SFTP RMDIR is nonrecursive. It rejects a folder that gained a child.
+        if (item.directory) sftp.rmdir(wire.path) else sftp.rm(wire.path)
+    }
+
     override fun openReader(path: String): RemoteReader = sshFailure {
         val wire = checked(path)
         requireRegular(wire.attributes)

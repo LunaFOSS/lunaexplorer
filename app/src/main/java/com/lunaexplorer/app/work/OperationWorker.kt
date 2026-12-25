@@ -7,6 +7,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.data.JournalRecord
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.model.OperationProgress
 import com.lunaexplorer.app.storage.LunaDocumentsProvider
@@ -17,6 +18,17 @@ import kotlinx.coroutines.sync.withLock
 private fun StorageFailureDetail.reportText(): String = when (this) {
     is StorageFailureDetail.Http -> "${method.name} HTTP $status"
     StorageFailureDetail.MissingStrongETag -> "Strong ETag unavailable"
+    is StorageFailureDetail.Delete -> when (this) {
+        StorageFailureDetail.Delete.CHANGED -> "Item changed"
+        StorageFailureDetail.Delete.NOT_EMPTY -> "Folder not empty"
+        StorageFailureDetail.Delete.UNEXPECTED_CONTENT -> "Unexpected folder contents"
+        StorageFailureDetail.Delete.UNEXPECTED_WRAPPER -> "Unexpected vault metadata"
+        StorageFailureDetail.Delete.BUSY -> "Item in use"
+        StorageFailureDetail.Delete.LOCK_CHANGED -> "Folder lock changed"
+        StorageFailureDetail.Delete.REPLACED -> "Item replaced"
+        StorageFailureDetail.Delete.LINK -> "Link changed"
+        StorageFailureDetail.Delete.INCOMPLETE -> "Incomplete listing"
+    }
 }
 
 private fun ProcedureStep.reportTitle() = label.ifEmpty {
@@ -43,7 +55,13 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
             return@withLock Result.retry()
         }
         while (currentCoroutineContext().isActive) {
-            val request = graph.database.claimNext() ?: break
+            val queued = graph.database.claimNext() ?: break
+            // Transfers already queued before the preference existed retain their original checks.
+            val request = if (queued.verify != null) queued else queued.copy(verify = when (queued.type) {
+                OperationType.CREATE_ARCHIVE, OperationType.EXTRACT_ARCHIVE -> queued.deleteAfterArchive || queued.involvesVault
+                OperationType.COPY, OperationType.MOVE, OperationType.RENAME, OperationType.PROCEDURE -> true
+                else -> false
+            })
             val vault = request.involvesVault
             val tracker = OperationProgressTracker(request)
             var completedMutation = false
@@ -58,6 +76,7 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                         if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
                         if (request.documentRootId != null) LunaDocumentsProvider.verifyQueuedWrite(graph, request)
                         var lastCancelCheck = 0L
+                        val journal = OperationJournal(request, graph.database::journal)
                         val emit: suspend (OperationEvent) -> Unit = { event ->
                             // Cleanup journal writes must still run after cancellation.
                             if (event is OperationEvent.Progress) {
@@ -68,7 +87,7 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                                 }
                             }
                             tracker.record(event)
-                            record(event, vault, request.overwriteSource)
+                            journal.record(event)
                             if (event is OperationEvent.SourceChanged) {
                                 completedMutation = true
                                 try {
@@ -120,9 +139,10 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                                         else " · ${result.outputCount} items"
                                     graph.database.journal(request.id, detail, emptyList(), detail)
                                 }).also { procedureResult = it }.operation
-                        } else if (vault) {
-                            DebugLog.duringVaultOperation { graph.engine.run(request, graph.queue.secretFor(request.id), emit) }
-                        } else graph.engine.run(request, graph.queue.secretFor(request.id), emit)
+                        } else try {
+                            if (vault) DebugLog.duringVaultOperation { graph.engine.run(request, graph.queue.secretFor(request.id), emit) }
+                            else graph.engine.run(request, graph.queue.secretFor(request.id), emit)
+                        } finally { journal.flush() }
                     }
                     graph.queue.running[request.id] = job
                     val reporting = launch {
@@ -206,36 +226,93 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
             ProcedureNotifications(applicationContext).post(request, title, status, detail)
         }
     }
-    private suspend fun record(event: OperationEvent, vault: Boolean, overwriteSource: Boolean) {
-        when (event) {
-            is OperationEvent.Started, is OperationEvent.Progress -> Unit
-            is OperationEvent.Journal -> if (vault) {
-                val phase = event.phase.name.lowercase().replace('_', ' ')
-                graph.database.journal(event.requestId, event.stagingName?.let { "$phase · $it" } ?: phase,
-                    listOfNotNull(event.artifact?.takeIf { it.isVaultEntry }), source = event.source?.takeIf { it.isVaultEntry },
-                    destination = event.destination?.takeIf { it.isVaultEntry })
-            } else graph.database.journal(event.requestId,
-                "${event.phase.name.lowercase().replace('_', ' ')}: ${event.message}", listOfNotNull(event.artifact),
-                if (event.phase != JournalPhase.STAGING || event.artifact == null) event.message else null,
-                source = event.source, destination = event.destination)
-            is OperationEvent.ItemFinished -> if (vault) {
-                val detail = if (overwriteSource && event.outcome.status != ItemStatus.SUCCESS &&
-                    event.outcome.destination != null) "Verified copy published; source removal incomplete"
-                    else event.outcome.status.name.lowercase()
-                val errno = event.outcome.errno?.let { "${it.call.name.lowercase()} (errno ${it.number})" }
-                graph.database.journal(event.requestId, listOfNotNull(detail, event.outcome.error?.name, errno, event.outcome.detail?.reportText()).joinToString(" · "),
-                    event.outcome.artifacts.filter { it.isVaultEntry })
-            } else graph.database.journal(event.requestId, event.outcome.message.orEmpty(), event.outcome.artifacts,
-                "${event.outcome.status.name.lowercase()}: ${event.outcome.message ?: "Item completed"}" +
-                    (event.outcome.error?.let { " ($it)" } ?: ""), source = event.outcome.source, destination = event.outcome.destination)
-            is OperationEvent.Finished, is OperationEvent.SourceChanged -> Unit
-        }
-    }
     override suspend fun getForegroundInfo(): ForegroundInfo = foreground("File operations")
     private fun foreground(text: String): ForegroundInfo {
         val notice = notifications.build(OperationProgress(text))
         return if (Build.VERSION.SDK_INT >= 29)
             ForegroundInfo(OperationNotifications.ID, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         else ForegroundInfo(OperationNotifications.ID, notice)
+    }
+}
+
+internal class OperationJournal(
+    private val request: OperationRequest,
+    private val append: suspend (String, List<JournalRecord>) -> Unit,
+) {
+    private val vault = request.involvesVault
+    private val deleteRoots = if (request.type == OperationType.DELETE) request.sources.toHashSet() else null
+    private var completedChild: JournalRecord? = null
+    private var deleted = 0
+    private var childFailed = false
+
+    suspend fun record(event: OperationEvent) {
+        val record = when (event) {
+            is OperationEvent.Journal -> intent(event)
+            is OperationEvent.ItemFinished -> {
+                val outcome = event.outcome
+                val source = outcome.source
+                val child = deleteRoots != null && source != null && source !in deleteRoots
+                val result = result(outcome, child) ?: return
+                // Share a transaction with the next intent. Every intent is still durable before mutation.
+                if (child && outcome.status == ItemStatus.SUCCESS && completedChild == null) {
+                    completedChild = result
+                    return
+                }
+                result
+            }
+            else -> return
+        }
+        if (completedChild == null) append(event.requestId, listOf(record))
+        else {
+            flush(record)
+            currentCoroutineContext().ensureActive()
+        }
+    }
+
+    suspend fun flush(next: JournalRecord? = null) {
+        val previous = completedChild ?: return
+        withContext(NonCancellable) {
+            append(request.id, listOfNotNull(previous, next))
+            completedChild = null
+        }
+    }
+
+    private fun intent(event: OperationEvent.Journal): JournalRecord {
+        val phase = event.phase.name.lowercase().replace('_', ' ')
+        if (!vault) return JournalRecord("$phase: ${event.message}", listOfNotNull(event.artifact),
+            if (event.phase != JournalPhase.STAGING || event.artifact == null) event.message else null,
+            source = event.source, destination = event.destination)
+        if (deleteRoots != null) return JournalRecord(phase)
+        return JournalRecord(event.stagingName?.let { "$phase · $it" } ?: phase,
+            listOfNotNull(event.artifact?.takeIf { it.isVaultEntry }), source = event.source?.takeIf { it.isVaultEntry },
+            destination = event.destination?.takeIf { it.isVaultEntry })
+    }
+
+    private fun result(outcome: ItemOutcome, child: Boolean): JournalRecord? {
+        if (!vault) return JournalRecord(outcome.message.orEmpty(), outcome.artifacts,
+            "${outcome.status.name.lowercase()}: ${outcome.message ?: "Item completed"}" +
+                (outcome.error?.let { " ($it)" } ?: ""), source = outcome.source, destination = outcome.destination)
+        if (deleteRoots != null) {
+            // A child failure propagates through each ancestor up to the selected folder.
+            if (child) {
+                if (outcome.status == ItemStatus.SUCCESS) deleted++
+                if (outcome.status == ItemStatus.FAILED) {
+                    if (childFailed) return null
+                    childFailed = true
+                }
+            } else {
+                val stopped = childFailed && outcome.status == ItemStatus.FAILED
+                val count = deleted
+                childFailed = false
+                deleted = 0
+                if (stopped) return JournalRecord("Folder deletion stopped · $count deleted")
+            }
+        }
+        val detail = if (request.overwriteSource && outcome.status != ItemStatus.SUCCESS &&
+            outcome.destination != null) "Copy published; source removal incomplete"
+            else outcome.status.name.lowercase()
+        val errno = outcome.errno?.let { "${it.call.name.lowercase()} (errno ${it.number})" }
+        return JournalRecord(listOfNotNull(detail, outcome.error?.name, errno, outcome.detail?.reportText()).joinToString(" · "),
+            if (deleteRoots != null) emptyList() else outcome.artifacts.filter { it.isVaultEntry })
     }
 }

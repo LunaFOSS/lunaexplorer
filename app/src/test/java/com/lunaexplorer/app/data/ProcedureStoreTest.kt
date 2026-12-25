@@ -8,6 +8,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.lunaexplorer.app.model.ProcedureSchedule
 import com.lunaexplorer.app.model.ProcedureScheduleKind
 import com.lunaexplorer.app.model.StoredProcedure
+import com.lunaexplorer.core.CopyChangesScope
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.OperationType
 import com.lunaexplorer.core.ProcedureLocation
@@ -204,12 +205,17 @@ class ProcedureStoreTest {
         val procedure = StoredProcedure(name = "Backup", steps = listOf(backup))
         store.save(procedure)
 
-        suspend fun run() = ProcedureExecution(ProcedurePlanner(registry, copyHistory = store), OperationEngine(registry))
-            .run(OperationRequest(type = OperationType.PROCEDURE, procedureId = procedure.id, steps = procedure.steps),
+        val scope = CopyChangesScope(procedure.id, backup.id, source, destination)
+        suspend fun run(verify: Boolean = false) = ProcedureExecution(ProcedurePlanner(registry, copyHistory = store), OperationEngine(registry))
+            .run(OperationRequest(type = OperationType.PROCEDURE, procedureId = procedure.id, steps = procedure.steps, verify = verify),
                 onStep = { _, _ -> }, onEvent = {})
         assertTrue(run().successful)
         store.replace(listOf(requireNotNull(store.get(legacy.id)), procedure.copy(name = "Renamed")))
         reopen()
+        assertFalse(store.readCopies(scope).values.single().verified)
+        assertTrue(run(verify = true).successful)
+        reopen()
+        assertTrue(store.readCopies(scope).values.single().verified)
         storage.setText(file, "changed")
 
         assertTrue(run().successful)

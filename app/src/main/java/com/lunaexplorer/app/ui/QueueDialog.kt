@@ -232,7 +232,7 @@ private fun RunningProgress(progress: OperationProgress) {
             LinearProgressIndicator(progress = { batch }, modifier = Modifier.fillMaxWidth(), color = colors.secondary)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(if (batch == null) progress.heading else progress.phase, Modifier.weight(1f),
+            Text(if (batch == null) progress.heading else progress.activity, Modifier.weight(1f),
                 style = MaterialTheme.typography.labelLarge, color = colors.primary)
             if (percent != null) Text("$percent%", style = MaterialTheme.typography.labelLarge, color = colors.primary)
         }

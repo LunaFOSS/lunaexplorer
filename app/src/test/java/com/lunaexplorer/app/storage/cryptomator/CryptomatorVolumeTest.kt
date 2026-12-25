@@ -4,6 +4,7 @@ import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.ReadBudgetExceeded
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.StorageFailureDetail.Delete
 import java.io.File
 import java.io.RandomAccessFile
 import java.util.zip.ZipInputStream
@@ -28,6 +29,80 @@ class CryptomatorVolumeTest {
         CryptomatorVolume.open(LocalCryptomatorStore(folder), password.encodeToByteArray(), create)
 
     private fun CryptomatorVolume.list(parent: CryptomatorNode) = listBatches(parent).flatten().toList()
+
+    @Test fun `recursive deletion detects hidden backing objects before removing visible children`() {
+        val folder = temp.newFolder()
+        open(folder, create = true).use { vault ->
+            val dir = vault.create(vault.root, "folder", true).node
+            val visible = vault.create(dir, "visible", false).node
+            val content = requireNotNull(File(folder, visible.payload).parentFile)
+            val extra = File(content, ".DS_Store").apply { writeText("unknown") }
+            assertEquals(listOf(visible), vault.list(dir))
+            val error = assertThrows(StorageException::class.java) { vault.listBatches(dir, deleting = true).toList() }
+            assertEquals(Delete.UNEXPECTED_CONTENT, error.detail)
+            assertEquals(Delete.UNEXPECTED_CONTENT, assertThrows(StorageException::class.java) { vault.delete(dir) }.detail)
+            assertEquals("unknown", extra.readText())
+            assertEquals(visible, vault.child(dir, visible.name))
+            check(extra.delete())
+            assertEquals(Delete.NOT_EMPTY, assertThrows(StorageException::class.java) { vault.delete(dir) }.detail)
+            vault.delete(visible)
+            assertEquals(emptyList<CryptomatorNode>(), vault.listBatches(dir, deleting = true).flatten().toList())
+            vault.delete(dir)
+            assertFalse(content.exists())
+        }
+    }
+
+    @Test fun `unexpected wrapper children preserve directory backups payloads and shortened names`() {
+        val folder = temp.newFolder()
+        open(folder, create = true).use { vault ->
+            for ((name, directory) in listOf("folder" to true, "d".repeat(220) to true, "f".repeat(220) to false)) {
+                val node = vault.create(vault.root, name, directory).node
+                val extra = File(folder, "${node.path}/unknown").apply { writeText("unknown") }
+                val before = folder.walk().filter { it.isFile }.associate { it.path to it.readBytes().toList() }
+                assertEquals(Delete.UNEXPECTED_WRAPPER, assertThrows(StorageException::class.java) {
+                    vault.listBatches(vault.root, deleting = true).toList()
+                }.detail)
+                // Recheck, even when the node itself predates the unexpected object.
+                assertEquals(Delete.UNEXPECTED_WRAPPER, assertThrows(StorageException::class.java) { vault.delete(node) }.detail)
+                assertEquals(before, folder.walk().filter { it.isFile }.associate { it.path to it.readBytes().toList() })
+                check(extra.delete())
+                vault.delete(requireNotNull(vault.child(vault.root, name)))
+                assertFalse(File(folder, node.path).exists())
+            }
+        }
+    }
+
+    @Test fun `changed directory marker cannot remove the old backup or the replacement folder`() {
+        val folder = temp.newFolder()
+        open(folder, create = true).use { vault ->
+            val dir = vault.create(vault.root, "old", true).node
+            val other = vault.create(vault.root, "other", true).node
+            File(folder, dir.payload).writeText(requireNotNull(other.dirId))
+            val before = folder.walk().filter { it.isFile }.toSet()
+            assertEquals(Delete.CHANGED, assertThrows(StorageException::class.java) { vault.delete(dir) }.detail)
+            assertEquals(before, folder.walk().filter { it.isFile }.toSet())
+        }
+    }
+
+    @Test fun `a backing object that arrives during lock acquisition preserves both directory markers`() {
+        val folder = temp.newFolder()
+        open(folder, create = true).use { vault -> vault.create(vault.root, "folder", true) }
+        val disk = LocalCryptomatorStore(folder)
+        val store = object : CryptomatorStore by disk {
+            override fun withDeletionLocks(wrapper: String, content: String?, action: () -> Unit) {
+                File(folder, "${requireNotNull(content)}/late").writeText("unrecognized")
+                action()
+            }
+        }
+        CryptomatorVolume.open(store, "pássword".encodeToByteArray(), false).use { vault ->
+            val node = vault.list(vault.root).single()
+            val before = folder.walk().filter { it.isFile }.toSet()
+            assertEquals(emptyList<CryptomatorNode>(), vault.listBatches(node, deleting = true).flatten().toList())
+            val failure = assertThrows(StorageException::class.java) { vault.delete(node) }
+            assertEquals(Delete.UNEXPECTED_CONTENT, failure.detail)
+            assertEquals(before, folder.walk().filter { it.isFile && it.name != "late" }.toSet())
+        }
+    }
 
     @Test fun `failed wrapper uploads do not publish a malformed child`() {
         val folder = temp.newFolder()

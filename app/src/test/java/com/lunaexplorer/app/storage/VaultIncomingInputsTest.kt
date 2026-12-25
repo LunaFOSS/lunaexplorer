@@ -44,7 +44,9 @@ class VaultIncomingInputsTest {
         val pending = mutableSetOf<NodeRef>()
         val staging = File(app.noBackupFilesDir, "incoming-saves")
         val before = staging.listFiles().orEmpty().toSet()
-        provider.withQueuedCopies(items, "vault-test", { pending.toSet() }) { refs ->
+        provider.withQueuedCopies(items, "vault-test", { pending.toSet() }, verify = true) { inputs ->
+            assertEquals(java.security.MessageDigest.getInstance("SHA-256").digest(bytes).toHexString(), inputs.first().sha256)
+            val refs = inputs.map { it.ref }
             assertEquals(items.size, refs.size)
             assertTrue(refs.all { it.isVaultEntry && !it.key.contains("secret") && !it.key.contains("content:") })
             assertEquals(before, staging.listFiles().orEmpty().toSet())

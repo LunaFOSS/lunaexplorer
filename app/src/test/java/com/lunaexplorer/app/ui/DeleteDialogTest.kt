@@ -102,7 +102,7 @@ class DeleteDialogTest {
         compose.onNodeWithContentDescription("Overwrite then delete").assertIsOff().performClick().assertIsOn()
     }
 
-    private fun offerVaultCopy(importing: Boolean, canMove: Boolean = true) {
+    private fun offerVaultCopy(importing: Boolean, canMove: Boolean = true, verify: Boolean? = null) {
         assertTrue(harness.awaitUntil { state.ready })
         viewModel.showScreen(Screen.BROWSER)
         assertTrue(harness.awaitUntil { state.entries.size == 2 })
@@ -110,7 +110,7 @@ class DeleteDialogTest {
         val vault = MemoryStorageProvider("vault-test")
         harness.graph.providers.register(vault)
         val source = state.entries.single { it.name == "small" }.ref
-        val request = OperationRequest(type = OperationType.COPY, sources = listOf(source), destination = vault.root)
+        val request = OperationRequest(type = OperationType.COPY, sources = listOf(source), destination = vault.root, verify = verify)
         viewModel.operations.submit(request, "Transfer", allowImportOptions = canMove, chooseImportMode = importing)
         val prompt = requireNotNull(viewModel.operations.vaultPrompt.value)
         compose.setContent { MaterialTheme { VaultOperationDialog(prompt, state, viewModel.operations) } }
@@ -121,14 +121,17 @@ class DeleteDialogTest {
         compose.waitUntil(10_000) {
             compose.onAllNodesWithContentDescription("Overwrite then delete").fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithText("Copy").performClick()
+        compose.onNodeWithContentDescription("Verify (SHA-256)").performScrollTo().assertIsOff().performClick()
+        compose.onNodeWithText("Copy").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Verify (SHA-256)").assertIsOn()
         compose.onNodeWithContentDescription("Overwrite then delete").assertDoesNotExist()
         compose.onNodeWithText("Import").assertIsEnabled()
         assertTrue(state.preferences.moveOnVaultImport)
     }
 
     @Test fun `the import preference cannot turn an explicit copy into a move`() {
-        offerVaultCopy(importing = false)
+        offerVaultCopy(importing = false, verify = true)
+        compose.onNodeWithContentDescription("Verify (SHA-256)").assertDoesNotExist()
         compose.onNodeWithContentDescription("Delete originals").assertIsOff()
         compose.onNodeWithText("Copy").assertIsEnabled()
     }
@@ -273,6 +276,19 @@ class DeleteDialogTest {
         assertNull(state.deleteCheck)
         assertTrue("The checked folder is the one deleted",
             harness.awaitUntil { state.operations.any { it.title == "Delete 1 item(s)" } })
+    }
+
+    @Test fun `folder totals are available on demand with large deletion warnings off`() {
+        show()
+        viewModel.setPreferences(state.preferences.copy(warnLargeDelete = false))
+        requestDeleting("small")
+        compose.waitUntil(10_000) { compose.waitForIdle(); state.deleteCheck?.guardKnown == true }
+        compose.onNodeWithText("Move to bin").assertIsEnabled()
+        compose.onNodeWithText("Check size").performClick()
+        compose.waitUntil(10_000) { compose.waitForIdle(); state.deleteCheck?.totals?.complete == true }
+        compose.onNodeWithText("in 1 file", substring = true).assertExists()
+        compose.onNodeWithText("Cancel").performClick()
+        assertTrue(state.operations.isEmpty())
     }
 
     @Test fun `a plain deletion still offers the session default`() {

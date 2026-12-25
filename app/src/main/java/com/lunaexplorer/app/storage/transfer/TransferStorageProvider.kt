@@ -7,6 +7,7 @@ import com.lunaexplorer.app.storage.ShellAddressable
 import com.lunaexplorer.app.storage.ShellLocation
 import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Capability
+import com.lunaexplorer.core.CheckedDeletion
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
@@ -15,8 +16,8 @@ import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.RootKind
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
-import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
+import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +27,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.IOException
@@ -37,6 +40,7 @@ import java.nio.channels.ClosedChannelException
 import java.nio.channels.NonWritableChannelException
 import java.nio.channels.SeekableByteChannel
 import java.util.UUID
+import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
 internal fun transferDocumentRoot(accounts: List<TransferAccount>, ref: NodeRef): NetworkDocumentRoot? {
@@ -56,7 +60,7 @@ class TransferStorageProvider(
     private val accounts: () -> List<TransferAccount>,
     private val credentials: (TransferAccount) -> TransferCredentials,
     private val connector: TransferConnector,
-) : StorageProvider, BudgetedReads, ShellAddressable {
+) : CheckedDeletion, BudgetedReads, ShellAddressable {
     private val seekable = id == TransferProtocol.SFTP.providerId
     override val features = buildSet {
         add(Feature.STABLE_KEYS)
@@ -100,12 +104,12 @@ class TransferStorageProvider(
 
     override suspend fun stat(ref: NodeRef): Entry {
         val place = place(ref)
-        return io(place) { client -> entry(place, found(client, place.path)) }
+        return io(place, deletionSession = true) { client -> entry(place, found(client, place.path)) }
     }
 
     override fun list(parent: NodeRef, complete: Boolean): Flow<List<Entry>> = flow {
         val place = place(parent)
-        val listed = io(place) { client ->
+        val listed = io(place, deletionSession = true) { client ->
             client.list(place.path).map { item -> entry(place.child(item.name), item) }
         }
         listed.chunked(256).forEach { emit(it) }
@@ -160,15 +164,19 @@ class TransferStorageProvider(
         }
     }
 
-    override suspend fun delete(ref: NodeRef) {
+    override suspend fun delete(ref: NodeRef) = remove(ref, null)
+
+    override suspend fun deleteChecked(entry: Entry) = remove(entry.ref, entry)
+
+    private suspend fun remove(ref: NodeRef, expected: Entry?) {
         val place = place(ref)
         requireNonRoot(place)
-        io(place) { client ->
-            val item = found(client, place.path)
-            if (item.directory && !item.link) {
-                if (client.list(place.path).isNotEmpty()) fail(StorageError.CONFLICT, "The folder is not empty")
-                client.deleteFolder(place.path)
-            } else client.deleteFile(place.path)
+        io(place, deletionSession = true) { client ->
+            val caller = currentCoroutineContext()
+            client.deleteChecked(place.path) { item ->
+                caller.ensureActive()
+                expected?.requireSameForDeletion(entry(place, item))
+            }
         }
     }
 
@@ -454,9 +462,45 @@ class TransferStorageProvider(
         return connections.acquire(account, caller)
     }
 
-    private suspend fun <T> io(place: Place, action: suspend (TransferClient) -> T): T = withContext(Dispatchers.IO) {
+    // FTP logins are normally not pooled. Reuse one control channel for the metadata
+    // and removals of a single recursive delete, never for streams or another job.
+    private class FtpDeletion(val provider: TransferStorageProvider) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<FtpDeletion>
+        val mutex = Mutex()
+        var account: TransferAccount? = null
+        var client: TransferConnections.Lease? = null
+    }
+
+    override suspend fun withDeletionScope(action: suspend () -> Unit) {
+        if (seekable) return action()
+        val session = FtpDeletion(this)
+        try {
+            withContext(session) { action() }
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) { session.client?.close() }
+        }
+    }
+
+    private suspend fun <T> io(place: Place, deletionSession: Boolean = false,
+        action: suspend (TransferClient) -> T): T = withContext(Dispatchers.IO) {
         val caller = currentCoroutineContext()
         mapped {
+            val session = caller[FtpDeletion]
+            if (deletionSession && session != null && session.provider === this@TransferStorageProvider) {
+                session.mutex.withLock {
+                    // A move or archive can also consult another account. Use its own connection below.
+                    val bound = session.account
+                    if (bound != null && bound.id != place.account.id) return@withLock
+                    if (bound != null && bound != place.account)
+                        fail(StorageError.CONFLICT, "The server settings changed during deletion")
+                    val client = session.client ?: connect(place.account, caller).also {
+                        session.account = place.account
+                        session.client = it
+                    }
+                    caller.ensureActive()
+                    return@mapped action(client).also { caller.ensureActive() }
+                }
+            }
             val client = connect(place.account, caller)
             try {
                 action(client).also { caller.ensureActive() }

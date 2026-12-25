@@ -26,7 +26,8 @@ class BrowserFilesClipTest {
         val id = harness.viewModel.files.saveClip(file, destination, " clip .mp4 ")
         val request = requireNotNull(harness.graph.database.request(id))
 
-        assertEquals(OperationType.MOVE, request.type)
+        assertEquals(OperationType.COPY, request.type)
+        assertEquals(false, request.verify)
         assertEquals(destination, request.destination)
         assertEquals(" clip .mp4 ", request.name)
         assertEquals(ConflictPolicy.ASK, request.conflictPolicy)
@@ -34,6 +35,11 @@ class BrowserFilesClipTest {
         val source = request.sources.single()
         assertNotEquals(destination.provider, source.provider)
         assertEquals("clip bytes", harness.graph.providers.provider(source).openRead(source).use { it.readBytes().decodeToString() })
+        harness.graph.queue.cancel(id)
+        assertThrows(StorageException::class.java) {
+            runBlocking { harness.graph.providers.provider(source).stat(source) }
+        }
+        Unit
     }
 
     @Test fun `an invalid filename leaves the render owned by its caller`() = runBlocking {
@@ -48,7 +54,7 @@ class BrowserFilesClipTest {
         }
     }
 
-    @Test fun `overwriting a video queues a guarded move to its original name`() = runBlocking {
+    @Test fun `overwriting a video queues a guarded copy to its original name with requested verification`() = runBlocking {
         val original = harness.directory.resolve("original.mp4").apply { writeText("original bytes") }
         val ref = requireNotNull(harness.graph.local.referenceTo(original.absolutePath))
         val entry = harness.graph.providers.provider(ref).stat(ref)
@@ -56,10 +62,11 @@ class BrowserFilesClipTest {
         val replacement = files.captureOriginalReplacement(entry)
         val rendered = files.createClipFile().apply { writeText("clip bytes") }
         val destination = harness.graph.local.root("harness")
-        val id = files.saveClip(rendered, destination, entry.name, expectedReplacement = replacement)
+        val id = files.saveClip(rendered, destination, entry.name, expectedReplacement = replacement, verify = true)
 
         val request = requireNotNull(harness.graph.database.request(id))
-        assertEquals(OperationType.MOVE, request.type)
+        assertEquals(OperationType.COPY, request.type)
+        assertEquals(true, request.verify)
         assertEquals(ConflictPolicy.REPLACE, request.conflictPolicy)
         assertEquals(entry.name, request.name)
         assertEquals(replacement, request.expectedReplacement)

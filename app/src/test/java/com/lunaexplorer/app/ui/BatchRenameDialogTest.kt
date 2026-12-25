@@ -4,6 +4,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
@@ -19,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,7 +32,9 @@ import org.robolectric.annotation.Config
 class BatchRenameDialogTest {
     @get:Rule val compose = createComposeRule()
 
-    private fun show(names: List<String>) {
+    private var verification: Boolean? = null
+
+    private fun show(names: List<String>, verifyByDefault: Boolean? = null) {
         compose.setContent {
             MaterialTheme {
                 BatchRenameDialog(
@@ -39,14 +43,24 @@ class BatchRenameDialogTest {
                     includeExtension = false,
                     onRemember = {},
                     onDismiss = {},
-                    onApply = { _, _ -> },
+                    verifyByDefault = verifyByDefault,
+                    onApply = { _, _, verify -> verification = verify },
                 )
             }
         }
     }
 
+    @Test fun renameByCopyOffersOneVerificationChoiceForAllFiles() {
+        show(listOf("ONE.txt", "TWO.txt"), verifyByDefault = false)
+        compose.onNodeWithText("Verify (SHA-256)").assertIsOff().performClick()
+        compose.onNodeWithText("Case").performScrollTo().performClick()
+        compose.onNodeWithText("Rename").performClick()
+        assertEquals(true, verification)
+    }
+
     @Test fun previewRemainsReachableAfterAddingManyRules() {
         show(listOf("sample.txt"))
+        compose.onNodeWithText("Verify (SHA-256)").assertDoesNotExist()
         repeat(8) {
             compose.onNodeWithText("Case").performScrollTo().performClick()
         }

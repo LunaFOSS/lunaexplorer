@@ -41,6 +41,7 @@ import com.lunaexplorer.app.storage.pdfworker.WorkerPdfEditReader
 import com.lunaexplorer.app.storage.pdfworker.WorkerPdfMerger
 import com.lunaexplorer.app.storage.pdfworker.openPdfWorker
 import com.lunaexplorer.app.playback.PlaybackSource
+import com.lunaexplorer.app.work.TransferVerification
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -242,7 +243,8 @@ class BrowserFiles internal constructor(
     }
 
     suspend fun saveClip(file: File, destination: NodeRef, name: String, vaultConfirmed: Boolean = false,
-        expectedReplacement: ExpectedReplacement? = null): String = withContext(Dispatchers.IO) {
+        expectedReplacement: ExpectedReplacement? = null,
+        verify: Boolean = _state.value.preferences.verifyTransfers): String = withContext(Dispatchers.IO) {
         validateName(name)
         require(!destination.isVaultEntry || vaultConfirmed) { "Confirm the transfer into the vault" }
         requireNotNull(folderForSaving(destination)) { "This folder is read-only" }
@@ -253,37 +255,32 @@ class BrowserFiles internal constructor(
             }
         }
         ensureActive()
-        val (queuedFile, source) = graph.clipFiles.take(file)
-        val request = OperationRequest(type = OperationType.MOVE, sources = listOf(source), destination = destination, name = name,
-            vaultConfirmed = vaultConfirmed, expectedReplacement = expectedReplacement,
-            conflictPolicy = if (expectedReplacement == null) ConflictPolicy.ASK else ConflictPolicy.REPLACE)
-        withContext(NonCancellable) {
-            try {
-                graph.queue.enqueue(request, "Save clip $name")
-            } catch (cancelled: CancellationException) {
-                if (graph.database.request(request.id) == null) queuedFile.delete()
-                throw cancelled
-            } catch (error: Exception) {
-                if (graph.database.request(request.id) == null) {
-                    queuedFile.delete()
-                    throw error
-                }
-            }
+        graph.clipFiles.withQueuedClip(file, graph.database::pendingSources) { source ->
+            val request = OperationRequest(type = OperationType.COPY, sources = listOf(source), destination = destination,
+                name = name, verify = verify, vaultConfirmed = vaultConfirmed, expectedReplacement = expectedReplacement,
+                conflictPolicy = if (expectedReplacement == null) ConflictPolicy.ASK else ConflictPolicy.REPLACE)
+            enqueueCopy(request, "Save clip $name")
+            request.id
         }
-        request.id
     }
 
     internal suspend fun saveSubtitle(text: String, destination: NodeRef, name: String, sourceVault: String?,
         vaultConfirmed: Boolean): String = withContext(Dispatchers.IO) {
         checkSaveDestination(destination, name, sourceVault, vaultConfirmed)
+        val privateVault = sourceVault ?: destination.provider.takeIf { destination.isVaultEntry }
         val id = UUID.randomUUID().toString()
-        val enqueue: suspend (NodeRef) -> Unit = { source ->
-            // The queued input has its own provider, but closing the original vault must stop the copy.
+        val verify = currentCoroutineContext()[TransferVerification]?.enabled ?: _state.value.preferences.verifyTransfers
+        suspend fun enqueue(source: NodeRef, expected: List<ExpectedOperationSource> = emptyList()) {
+            // Keep vault-bound subtitle data in memory and revoke it on lock.
             enqueueCopy(OperationRequest(id = id, type = OperationType.COPY, sources = listOf(source), destination = destination,
-                name = name, vaultConfirmed = vaultConfirmed || sourceVault != null, retryVaults = setOfNotNull(sourceVault)))
+                name = name, vaultConfirmed = vaultConfirmed || privateVault != null, retryVaults = setOfNotNull(privateVault),
+                verify = verify, expectedSources = expected))
         }
-        if (sourceVault == null) graph.incoming.withQueuedSubtitle(text, graph.database::pendingSources, enqueue)
-        else graph.vaultSubtitleInputs.withQueuedSubtitle(sourceVault, text, graph.database::pendingSources, enqueue)
+        if (privateVault == null) {
+            graph.incoming.withQueuedSubtitle(text, graph.database::pendingSources, verify) { enqueue(it.ref, listOf(it)) }
+        } else {
+            graph.vaultSubtitleInputs.withQueuedSubtitle(privateVault, text, graph.database::pendingSources) { enqueue(it) }
+        }
         id
     }
 

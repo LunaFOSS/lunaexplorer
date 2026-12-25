@@ -5,6 +5,7 @@ import android.provider.DocumentsContract
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.DropAction
 import com.lunaexplorer.app.storage.FakeShareProvider
+import com.lunaexplorer.app.work.TransferVerification
 import com.lunaexplorer.core.ConflictPolicy
 import com.lunaexplorer.core.OperationType
 import com.lunaexplorer.core.isVaultEntry
@@ -57,7 +58,7 @@ class IncomingDropTest {
     @Test fun `a drop queues copies in the chosen folder and releases the grant before conflicts are resolved`() {
         val parent = requireNotNull(state.location).ref
         val target = runBlocking { graph.local.create(parent, "other", directory = true) }.ref
-        vm.setPreferences(state.preferences.copy(dropAction = DropAction.MOVE))
+        vm.setPreferences(state.preferences.copy(dropAction = DropAction.MOVE, verifyTransfers = true))
         vm.importDrop(listOf(send("alpha.txt"), send("beta.txt")), target) { releases++ }
         assertTrue(harness.awaitUntil { state.saveIncoming.size == 2 })
         assertEquals(target, state.incomingDropDestination?.first?.ref)
@@ -74,6 +75,11 @@ class IncomingDropTest {
         runBlocking {
             val request = requireNotNull(graph.database.request(id))
             assertEquals(OperationType.COPY, request.type)
+            assertEquals(true, request.verify)
+            assertEquals(request.sources, request.expectedSources.map { it.ref })
+            assertEquals(listOf("alpha.txt", "beta.txt").map { content ->
+                java.security.MessageDigest.getInstance("SHA-256").digest(content.encodeToByteArray()).toHexString()
+            }, request.expectedSources.map { it.sha256 })
             assertEquals(ConflictPolicy.ASK, request.conflictPolicy)
             assertEquals(target, request.destination)
             assertEquals(names, request.sources.map { graph.incoming.stat(it).name })
@@ -125,7 +131,7 @@ class IncomingDropTest {
             assertThrows(IllegalArgumentException::class.java) {
                 runBlocking { vm.saveIncoming(files, target, names, vaultConfirmed = false) }
             }
-            val request = runBlocking {
+            val request = runBlocking(TransferVerification(true)) {
                 val id = vm.saveIncoming(files, target, names, vaultConfirmed = true)
                 requireNotNull(graph.database.request(id))
             }
@@ -134,6 +140,7 @@ class IncomingDropTest {
             assertTrue(request.sources.single().isVaultEntry)
             assertTrue(request.vaultConfirmed)
             assertNull(request.name)
+            val digest = requireNotNull(request.expectedSources.single().sha256)
             assertEquals(names.single(), runBlocking { graph.vaultIncomingInputs.stat(request.sources.single()).name })
             assertEquals("Vault operation", graph.database.queue.value.single().title)
             graph.database.readableDatabase.rawQuery(
@@ -144,6 +151,7 @@ class IncomingDropTest {
                     assertFalse(names.single() in row.getString(column))
                     assertFalse("private.txt" in row.getString(column))
                     assertFalse(uri.toString() in row.getString(column))
+                    assertFalse(digest in row.getString(column))
                 }
             }
             vm.dismissIncomingSave()

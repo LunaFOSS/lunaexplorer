@@ -37,6 +37,7 @@ import com.lunaexplorer.app.storage.cryptomator.cryptomatorSettingsId
 import com.lunaexplorer.app.storage.gocryptfs.gocryptfsConfigDigest
 import com.lunaexplorer.app.storage.gocryptfs.gocryptfsSettingsId
 import com.lunaexplorer.app.storage.shizuku.HelperState
+import com.lunaexplorer.app.work.TransferVerification
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -128,10 +129,10 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     internal fun versionHistoryProvider(ref: NodeRef): StorageVersionHistory? =
         graph.providers.all.firstOrNull { it.id == ref.provider } as? StorageVersionHistory
 
-    internal suspend fun restoreVersion(history: FileVersionHistory, version: StoredFileVersion) {
+    internal suspend fun restoreVersion(history: FileVersionHistory, version: StoredFileVersion, verify: Boolean) {
         val provider = requireNotNull(versionHistoryProvider(history.file)) { "Version history is unavailable" }
         val request = provider.restoreVersion(history, version)
-        graph.queue.enqueue(request, "Restore ${version.entry.name}")
+        graph.queue.enqueue(request.copy(verify = verify), "Restore ${version.entry.name}")
     }
 
     internal suspend fun downloadVersion(version: StoredFileVersion, destination: NodeRef, name: String, confirmed: Boolean): String {
@@ -1874,15 +1875,16 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         val vault = folder.provider.takeIf { folder.isVaultEntry }
         // The vault input already holds the chosen name for this unlock session.
         val name = names.singleOrNull().takeIf { vault == null }
+        val verify = currentCoroutineContext()[TransferVerification]?.enabled ?: _state.value.preferences.verifyTransfers
         val request = OperationRequest(type = OperationType.COPY, destination = folder, name = name, vaultConfirmed = vaultConfirmed,
-            retryVaults = setOfNotNull(vault))
+            retryVaults = setOfNotNull(vault), verify = verify)
         val title = if (vault != null) "Vault operation" else if (name != null) "Save $name" else "Save ${names.size} files"
-        val enqueue: suspend (List<NodeRef>) -> Unit = { staged ->
+        val enqueue: suspend (List<ExpectedOperationSource>) -> Unit = { staged ->
             currentCoroutineContext().ensureActive()
             check(drop == null || incomingDrop === drop) { "Drop cancelled" }
             check(vault == null || vault in graph.fileVaults.unlocked.value) { "Vault locked" }
             try {
-                graph.queue.enqueue(request.copy(sources = staged), title)
+                graph.queue.enqueue(request.copy(sources = staged.map { it.ref }, expectedSources = staged), title)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -1891,9 +1893,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
             }
         }
         if (vault != null) {
-            graph.vaultIncomingInputs.withQueuedCopies(sources, vault, graph.database::pendingSources, enqueue)
+            graph.vaultIncomingInputs.withQueuedCopies(sources, vault, graph.database::pendingSources, verify, enqueue)
         } else {
-            graph.incoming.withQueuedCopies(sources, graph.database::pendingSources, enqueue)
+            graph.incoming.withQueuedCopies(sources, graph.database::pendingSources, verify, enqueue)
         }
         drop?.release()
         return request.id
@@ -1952,8 +1954,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
 
     /**
      * Asks first when confirmation is on, the selection holds a volume's Android folder, or its size reaches
-     * the large-deletion warning. Otherwise deletes once folders are measured, showing the dialog only if
-     * measuring takes a while.
+     * the large-deletion warning. Measure folders automatically only when the warning needs a total.
      */
     fun requestDelete() = requestDelete(_state.value.selectedEntries, alwaysAsk = false)
 
@@ -1987,23 +1988,39 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
             // Set guardKnown even when the lookup failed: the dialog refuses to confirm until it is set.
             updateDeleteCheck { it.copy(androidPaths = androidPaths, guardKnown = true) }
             if (androidPaths.isNotEmpty()) askDelete()
-            if (folders.isEmpty()) { finishDeleteCheck(); return@launch }
+            if (folders.isEmpty() || check.threshold == null) { finishDeleteCheck(); return@launch }
             val reveal = launch { delay(DELETE_REVEAL_MILLIS); askDelete() }
             try {
-                files.measure(folders.map { it.ref }).collect { totals ->
-                    updateDeleteCheck { it.copy(totals = totals) }
-                    if (_state.value.deleteCheck?.large == true) askDelete()
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                if (entries.none { it.ref.isVaultEntry }) DebugLog.w(BROWSE, error) {
-                    "Could not measure the selection before deleting: ${error.message}"
-                }
+                measureDeleteFolders(check)
             } finally {
                 reveal.cancel()
             }
             finishDeleteCheck()
+        }
+    }
+
+    internal fun measureDeleteSelection() {
+        val check = _state.value.deleteCheck ?: return
+        if (!check.guardKnown || check.measuring || check.threshold != null) return
+        updateDeleteCheck { it.copy(measuring = true) }
+        deleteJob = viewModelScope.launch {
+            measureDeleteFolders(check)
+            updateDeleteCheck { it.copy(measuring = false) }
+        }
+    }
+
+    private suspend fun measureDeleteFolders(check: DeleteCheck) {
+        try {
+            files.measure(check.entries.filter { it.directory }.map { it.ref }).collect { totals ->
+                updateDeleteCheck { it.copy(totals = totals) }
+                if (_state.value.deleteCheck?.large == true) askDelete()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (check.entries.none { it.ref.isVaultEntry }) DebugLog.w(BROWSE, error) {
+                "Could not measure the selection before deleting: ${error.message}"
+            }
         }
     }
 
@@ -2092,12 +2109,14 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         dropAction: DropAction? = null,
         versionedDelete: VersionedDelete? = null,
         skipVaultTransferWarning: Boolean? = null,
+        verifyDrop: Boolean? = null,
     ) {
         _state.update {
             it.copy(session = it.session.copy(
                 confirmDelete = confirmDelete ?: it.session.confirmDelete,
                 recycleBin = recycleBin ?: it.session.recycleBin,
                 dropAction = dropAction ?: it.session.dropAction,
+                verifyDrop = verifyDrop ?: it.session.verifyDrop,
                 versionedDelete = versionedDelete ?: it.session.versionedDelete,
                 skipVaultTransferWarning = skipVaultTransferWarning ?: it.session.skipVaultTransferWarning,
             ))
@@ -2124,16 +2143,16 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         if (destination == dragOrigin) { showMessage("Already in $title"); return }
         when (_state.value.dropAction) {
             DropAction.ASK -> showOverlay(Overlay.Drop(sources, destination, title))
-            DropAction.COPY -> dropInto(sources, destination, move = false)
-            DropAction.MOVE -> dropInto(sources, destination, move = true)
+            DropAction.COPY -> dropInto(sources, destination, move = false, verify = _state.value.session.verifyDrop)
+            DropAction.MOVE -> dropInto(sources, destination, move = true, verify = _state.value.session.verifyDrop)
         }
     }
 
-    fun dropInto(entries: List<Entry>, destination: NodeRef, move: Boolean) {
+    fun dropInto(entries: List<Entry>, destination: NodeRef, move: Boolean, verify: Boolean? = null) {
         if (entries.isEmpty()) return
         operations.submit(OperationRequest(
             type = if (move) OperationType.MOVE else OperationType.COPY,
-            sources = entries.map { it.ref }, destination = destination,
+            sources = entries.map { it.ref }, destination = destination, verify = verify,
             conflictPolicy = ConflictPolicy.ASK,
             expectedSources = operations.guardedSources(entries),
         ), "${if (move) "Move" else "Copy"} ${entries.size} item(s)")
@@ -2285,7 +2304,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
      * [includeExtension] must match the preview the user saw. Names that collide with another source go
      * through a temporary name so swaps work; a failed entry does not stop the rest.
      */
-    fun batchRename(entries: List<Entry>, steps: List<RenameStep>, includeExtension: Boolean) {
+    fun batchRename(entries: List<Entry>, steps: List<RenameStep>, includeExtension: Boolean, verify: Boolean? = null) {
+        val verifyCopies = verify ?: _state.value.preferences.verifyTransfers
         viewModelScope.launch {
             val previews = BatchRename.preview(entries, steps, namesInFolder(), keepExtension = !includeExtension)
             val plan = BatchRename.plan(previews)
@@ -2309,7 +2329,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
                 // Rename inside one StorageRun so DeferredWrites providers (archives) apply everything in a
                 // single rewrite instead of one per rename.
                 val batched = graph.providers.all.filterIsInstance<DeferredWrites>()
-                val run = StorageRun()
+                val run = StorageRun(verify = verifyCopies)
                 var settled = false
                 try {
                     withContext(run) {

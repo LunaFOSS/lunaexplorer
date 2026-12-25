@@ -58,7 +58,8 @@ internal fun FolderComparisonDialog(overlay: Overlay.CompareFolders, viewModel: 
     }
     val screenshots = LocalVaultScreenshots.current
     ProtectDialogOverview(screenshots.blocks(overlay.left) || screenshots.blocks(other))
-    var verify by remember(overlay) { mutableStateOf(false) }
+    var compareContents by remember(overlay) { mutableStateOf(false) }
+    var verifyCopy by remember(overlay) { mutableStateOf(viewModel.state.value.preferences.verifyTransfers) }
     var showMatches by remember(overlay) { mutableStateOf(false) }
     var retry by remember(overlay) { mutableIntStateOf(0) }
     var result by remember(overlay) { mutableStateOf<FolderComparisonResult?>(null) }
@@ -70,13 +71,13 @@ internal fun FolderComparisonDialog(overlay: Overlay.CompareFolders, viewModel: 
     var copyFailure by remember(overlay, direction) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(overlay, showHidden, verify, retry) {
+    LaunchedEffect(overlay, showHidden, compareContents, retry) {
         result = null
         failure = null
         copyFailure = null
         selection = emptySet()
         try {
-            val compared = viewModel.compareFolders(overlay.left, other, showHidden, verify)
+            val compared = viewModel.compareFolders(overlay.left, other, showHidden, compareContents)
             if (!compared.canCopyTo(direction) && compared.canCopyTo(FolderCopyDirection.RIGHT_TO_LEFT)) {
                 direction = FolderCopyDirection.RIGHT_TO_LEFT
             }
@@ -95,7 +96,7 @@ internal fun FolderComparisonDialog(overlay: Overlay.CompareFolders, viewModel: 
         copyFailure = null
         scope.launch {
             try {
-                val request = compared.copyRequest(direction, selection)
+                val request = compared.copyRequest(direction, selection, verify = verifyCopy)
                 viewModel.operations.checkComparisonCopy(request)
                 onDismiss()
                 viewModel.operations.submit(request, "Copy compared files", allowImportOptions = false) {
@@ -138,8 +139,9 @@ internal fun FolderComparisonDialog(overlay: Overlay.CompareFolders, viewModel: 
                 }
                 FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = verify, enabled = !submitting, onClick = { result = null; verify = !verify },
-                        label = { Text("Verify SHA-256") })
+                    FilterChip(selected = compareContents, enabled = !submitting,
+                        onClick = { result = null; compareContents = !compareContents },
+                        label = { Text("Compare by SHA-256") })
                     FilterChip(selected = showMatches, enabled = compared != null, onClick = { showMatches = !showMatches },
                         label = { Text("Show matches") })
                 }
@@ -156,7 +158,7 @@ internal fun FolderComparisonDialog(overlay: Overlay.CompareFolders, viewModel: 
                     }
                     items(rows, key = { it.path.joinToString("/") }) { row ->
                         val copyable = row.canCopy(direction) && compared?.canCopyTo(direction) == true
-                        ComparisonRow(row, row.path in selection, copyable, !busy, verify) { selected ->
+                        ComparisonRow(row, row.path in selection, copyable, !busy, compareContents) { selected ->
                             selection = if (selected) selection + setOf(row.path) else selection - setOf(row.path)
                         }
                     }
@@ -172,6 +174,7 @@ internal fun FolderComparisonDialog(overlay: Overlay.CompareFolders, viewModel: 
                                         Text(if (choice == FolderCopyDirection.LEFT_TO_RIGHT) "Left → Right" else "Right → Left")
                                     })
                             }
+                            if (available.isNotEmpty()) VerifyCheckbox(verifyCopy, enabled = !busy) { verifyCopy = it }
                         }
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween) {

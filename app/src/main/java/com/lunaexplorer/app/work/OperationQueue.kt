@@ -20,6 +20,12 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+internal class TransferVerification(val enabled: Boolean) : AbstractCoroutineContextElement(TransferVerification) {
+    companion object Key : CoroutineContext.Key<TransferVerification>
+}
 
 class OperationQueue(private val context: Context, private val database: LunaDatabase,
     internal val discardFinishedInputs: suspend () -> Unit = {}) {
@@ -27,6 +33,12 @@ class OperationQueue(private val context: Context, private val database: LunaDat
     internal val running = ConcurrentHashMap<String, Job>()
     /** Archive passwords by request id. Memory only: the user can browse and copy the database. */
     private val secrets = ConcurrentHashMap<String, String>()
+    internal suspend fun verifyByDefault(): Boolean = database.verifyTransfers()
+
+    private suspend fun resolveVerification(request: OperationRequest): OperationRequest {
+        if (request.verify != null || request.type == OperationType.DELETE || request.type == OperationType.CREATE_FOLDER) return request
+        return request.copy(verify = currentCoroutineContext()[TransferVerification]?.enabled ?: verifyByDefault())
+    }
     suspend fun reconnect() {
         // A live worker holds this mutex. If none does, RUNNING rows belong to an earlier process.
         if (execution.tryLock()) {
@@ -36,9 +48,10 @@ class OperationQueue(private val context: Context, private val database: LunaDat
     }
     suspend fun enqueue(request: OperationRequest, title: String, secret: String = "") {
         currentCoroutineContext().ensureActive()
+        val resolved = resolveVerification(request)
         withContext(NonCancellable) {
             if (secret.isNotEmpty()) secrets[request.id] = secret
-            try { database.enqueue(request, title) } catch (failure: Exception) {
+            try { database.enqueue(resolved, title) } catch (failure: Exception) {
                 forgetSecret(request.id)
                 throw failure
             }
@@ -81,6 +94,7 @@ class OperationQueue(private val context: Context, private val database: LunaDat
         val request = OperationRequest(
             id = due?.let { "procedure:${procedure.id}:$it" } ?: java.util.UUID.randomUUID().toString(),
             type = OperationType.PROCEDURE, steps = procedure.steps, procedureId = procedure.id,
+            verify = verifyByDefault(),
             notifyOnSuccess = procedure.notifyOnSuccess, notifyOnFailure = procedure.notifyOnFailure,
         )
         val added = database.enqueueProcedure(request, procedure.name, scheduled = due != null)

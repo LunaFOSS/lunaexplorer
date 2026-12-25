@@ -16,6 +16,28 @@ import org.robolectric.annotation.Config
 class OperationNotificationsTest {
     private val notifications get() = OperationNotifications(RuntimeEnvironment.getApplication())
 
+    @Test fun `recursive vault removal shows a count and percentage without naming the source`() {
+        val ref = NodeRef("vault-private", "private-key")
+        val request = OperationRequest(type = OperationType.DELETE, sources = listOf(ref))
+        val tracker = OperationProgressTracker(request)
+        val scanning = OperationEvent.Progress(request.id, ref, "private-name", 0, null, 0, 1,
+            ProgressPhase.SCANNING, counts = OperationCounts(4))
+        tracker.record(scanning)
+        val scan = notifications.build(tracker.updates.value)
+        assertTrue(scan.extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE))
+        assertTrue("4" in scan.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        tracker.record(scanning.copy(phase = ProgressPhase.DELETING, counts = OperationCounts(0, 4)))
+        tracker.record(OperationEvent.SourceChanged(request.id, ref, counts = OperationCounts(1, 4)))
+        val notice = notifications.build(tracker.updates.value)
+        assertEquals(25, notice.extras.getInt(Notification.EXTRA_PROGRESS))
+        assertFalse(notice.extras.getBoolean(Notification.EXTRA_PROGRESS_INDETERMINATE))
+        assertTrue("1/4" in notice.extras.getCharSequence(Notification.EXTRA_TITLE).toString())
+        for (notification in listOf(scan, notice)) {
+            for (key in listOf(Notification.EXTRA_TITLE, Notification.EXTRA_TEXT, Notification.EXTRA_BIG_TEXT))
+                assertFalse("private" in notification.extras.getCharSequence(key).toString())
+        }
+    }
+
     @Test fun `vault progress shows the phase and bar without disclosing file names`() {
         val ref = NodeRef("vault-123", "secret")
         val request = OperationRequest(type = OperationType.COPY, sources = listOf(ref))

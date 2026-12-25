@@ -148,14 +148,14 @@ class SettingsTransfer(
     val exported: StateFlow<Int> = _exported
 
     internal fun exportToFolder(folder: NodeRef, name: String, ids: Set<String>, withPasswords: Boolean,
-        onDone: (Boolean) -> Unit = {}) {
+        verify: Boolean? = null, onDone: (Boolean) -> Unit = {}) {
         scope.launch {
             var count = 0
             val written = try {
                 val document = createExportDocument(ids, withPasswords)
                 count = document.values.size
                 val operationId = withContext(Dispatchers.IO) {
-                    queueExport(folder, name, document)
+                    queueExport(folder, name, document, verify)
                 }
                 val rows = graph.database.queue.first { items ->
                     items.none { it.id == operationId && (it.status == "QUEUED" || it.status == "RUNNING") }
@@ -198,7 +198,7 @@ class SettingsTransfer(
         }
     }
 
-    private suspend fun queueExport(folder: NodeRef, name: String, document: TransferDocument): String {
+    private suspend fun queueExport(folder: NodeRef, name: String, document: TransferDocument, verify: Boolean?): String {
         validateName(name)
         val provider = graph.providers.provider(folder)
         require(!folder.isVaultEntry && Feature.NETWORK !in provider.features)
@@ -209,7 +209,7 @@ class SettingsTransfer(
         val bytes = TransferCodec.encode(document).encodeToByteArray()
         return graph.settingsExportInputs.withQueuedInput(name, "application/json", bytes, graph.database::pendingSources) { source ->
             val request = OperationRequest(type = OperationType.COPY, sources = listOf(source), destination = folder,
-                name = name, conflictPolicy = ConflictPolicy.KEEP_BOTH)
+                name = name, conflictPolicy = ConflictPolicy.KEEP_BOTH, verify = verify)
             try {
                 graph.queue.enqueue(request, "Export settings")
             } catch (failure: Exception) {

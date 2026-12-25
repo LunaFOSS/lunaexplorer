@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -41,7 +42,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resumeWithException
 
-class SafStorageProvider(context: Context) : StorageProvider, ContentAddressable, LocalPathComparison {
+class SafStorageProvider(context: Context) : CheckedDeletion, ContentAddressable, LocalPathComparison {
     override val id = "saf"
     override val features = setOf(Feature.STABLE_KEYS, Feature.RANGE_READ)
     // Removable media and remote document providers may be case-insensitive.
@@ -234,14 +235,19 @@ class SafStorageProvider(context: Context) : StorageProvider, ContentAddressable
         result
     }
 
-    override suspend fun delete(ref: NodeRef) = io {
+    override suspend fun delete(ref: NodeRef) = remove(ref, null)
+    override suspend fun deleteChecked(entry: Entry) = remove(entry.ref, entry)
+
+    private suspend fun remove(ref: NodeRef, expected: Entry?) = io {
         val info = requireCapability(ref, Capability.DELETE)
+        if (info.ref != ref) fail(StorageError.CONFLICT, "The provider returned a different item")
+        expected?.requireSameForDeletion(info)
         if (info.directory) {
             // deleteDocument may delete recursively, so refuse nonempty folders.
-            var hasChildren = false
-            listing(ref, requireComplete = true).collect { if (it.isNotEmpty()) hasChildren = true }
-            if (hasChildren) fail(StorageError.CONFLICT, "The folder is not empty; its remaining contents were preserved")
+            if (listing(ref, requireComplete = true).firstOrNull { it.isNotEmpty() } != null)
+                fail(StorageError.CONFLICT, "The folder is not empty; its remaining contents were preserved")
         }
+        currentCoroutineContext().ensureActive()
         if (!DocumentsContract.deleteDocument(resolver, uri(ref))) fail(StorageError.IO, "The storage provider refused to delete the item")
     }
 
@@ -426,7 +432,9 @@ class SafStorageProvider(context: Context) : StorageProvider, ContentAddressable
             }
             if (!directory && flags and Document.FLAG_SUPPORTS_WRITE != 0) caps += Capability.WRITE
             if (parent != null && flags and Document.FLAG_SUPPORTS_RENAME != 0) caps += Capability.RENAME
-            if (parent != null && flags and Document.FLAG_SUPPORTS_DELETE != 0) caps += Capability.DELETE
+            // A restored operation or an evicted parent cache entry still has the tree ID.
+            if (documentId != DocumentsContract.getTreeDocumentId(document) &&
+                flags and Document.FLAG_SUPPORTS_DELETE != 0) caps += Capability.DELETE
         }
         return Entry(reference(document, parent), name, directory,
             if (directory) null else cursor.long(Document.COLUMN_SIZE)?.takeIf { it >= 0 },

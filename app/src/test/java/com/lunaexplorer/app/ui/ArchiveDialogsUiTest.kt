@@ -116,21 +116,26 @@ class ArchiveDialogsUiTest {
         val source = Entry(NodeRef("local", "source"), "source.txt", directory = false,
             capabilities = setOf(Capability.READ, Capability.DELETE))
         var deleteAfter: Boolean? = null
+        var verify: Boolean? = null
         var options: ArchiveOptions? = null
         compose.setContent {
             MaterialTheme {
-                ArchiveDialog(listOf(source), onDismiss = {}) { _, archiveOptions, delete ->
+                ArchiveDialog(listOf(source), onDismiss = {}, verifyByDefault = true) { _, archiveOptions, delete, verifyOutput ->
                     options = archiveOptions
                     deleteAfter = delete
+                    verify = verifyOutput
                 }
             }
         }
 
         compose.onNodeWithText("Create").performClick()
         assertEquals(false, deleteAfter)
+        assertEquals(true, verify)
+        compose.onNodeWithText("Verify (SHA-256)").performScrollTo().performClick()
         compose.onNodeWithText("Delete files after archiving").performScrollTo().performClick()
         compose.onNodeWithText("Create").performClick()
         assertEquals(true, deleteAfter)
+        assertEquals(false, verify)
         assertEquals(com.lunaexplorer.core.ArchiveFormat.ZIP, options?.format)
     }
 
@@ -195,6 +200,7 @@ class ArchiveDialogsUiTest {
         val archive = Entry(NodeRef("local", "bundle.zip"), "bundle.zip", directory = false,
             capabilities = setOf(Capability.READ, Capability.DELETE))
         var keepBoth: Boolean? = null
+        var verify: Boolean? = null
         var here: Boolean? = null
         var into: String? = "unset"
         compose.setContent {
@@ -203,13 +209,16 @@ class ArchiveDialogsUiTest {
                     into = plan.intoFolder
                     here = inPlace
                     keepBoth = plan.keepBoth
+                    verify = plan.verify
                 }
             }
         }
 
         compose.onNodeWithText("Rename conflicting files and folders").performScrollTo().performClick()
+        compose.onNodeWithText("Verify (SHA-256)").performScrollTo().assertIsOff().performClick()
         compose.onNodeWithText("Choose folder").performClick()
         assertEquals(true, keepBoth)
+        assertEquals(true, verify)
         assertEquals(false, here)
         assertEquals("bundle", into)
 
@@ -218,6 +227,7 @@ class ArchiveDialogsUiTest {
         compose.onNodeWithText("Extract here").performClick()
         assertEquals(true, keepBoth)
         assertEquals(true, here)
+        assertEquals(true, verify)
         assertNull(into)
 
         compose.onNodeWithText("Rename conflicting files and folders").performScrollTo().performClick()

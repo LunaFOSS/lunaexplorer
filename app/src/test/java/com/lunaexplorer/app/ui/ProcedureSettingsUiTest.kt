@@ -87,6 +87,8 @@ class ProcedureSettingsUiTest : RobolectricBrowserUiTest() {
         click("Add source")
         replace("Source 3", File(fixture.directory, "alpha/alpha-note.txt").absolutePath)
         replace("Destination", File(fixture.directory, " target ").absolutePath)
+        click("Verify (SHA-256): Default (off)")
+        compose.onNodeWithText("On").performClick()
         click("Save step")
         awaitText("2. Copy")
         compose.onNodeWithContentDescription("Move step 2 up").performScrollTo().performClick()
@@ -113,6 +115,7 @@ class ProcedureSettingsUiTest : RobolectricBrowserUiTest() {
         assertEquals(listOf(OperationType.CREATE_FOLDER, OperationType.COPY), saved.steps.map { it.type })
         assertEquals(" target ", saved.steps.first().name)
         assertEquals(3, saved.steps.last().sources.size)
+        assertEquals(true, saved.steps.last().verify)
         assertEquals(File(fixture.directory, ".hidden.txt").absolutePath,
             fixture.graph.local.pathOf(saved.steps.last().sources[1].location.ref))
         assertEquals(File(fixture.directory, "alpha/alpha-note.txt").absolutePath,

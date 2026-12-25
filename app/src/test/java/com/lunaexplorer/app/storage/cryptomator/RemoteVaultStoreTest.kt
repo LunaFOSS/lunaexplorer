@@ -108,6 +108,57 @@ class RemoteVaultStoreTest {
         }
     }
 
+    @Test fun `DAV sibling deletes share bounded locks and release on failure without retrying`() {
+        var deleted = 0
+        dav { request ->
+            when (request.method) {
+                "LOCK" -> reply(request, 200, "", "Lock-Token" to "<urn:test:token>")
+                "PROPFIND" -> reply(request, 207, multistatus(davEntry(request.url.encodedPath, false)))
+                "DELETE" -> {
+                    assertEquals("\"v1\"", request.header("If-Match"))
+                    assertEquals("<${request.url.resolve("./")}> (<urn:test:token>)", request.header("If"))
+                    reply(request, if (++deleted == 35) 423 else 204)
+                }
+                "UNLOCK" -> reply(request, 204)
+                else -> error(request.method)
+            }
+        }.use { store ->
+            val failure = assertThrows(StorageException::class.java) {
+                store.DeletionLocks().use { locks ->
+                    repeat(35) { index ->
+                        val path = if (index < 33) "a/$index" else "ab/$index"
+                        locks.withFileLock(path) { store.delete(path, false, "\"v1\"") }
+                    }
+                }
+            }
+            assertEquals(StorageError.CONFLICT, failure.reason)
+        }
+        assertEquals(35, deleted)
+        assertEquals(35, requests.count { it.method == "PROPFIND" })
+        assertEquals(3, requests.count { it.method == "LOCK" })
+        assertEquals(3, requests.count { it.method == "UNLOCK" })
+        assertEquals("UNLOCK", requests.last().method)
+    }
+
+    @Test fun `DAV short server timeouts prevent sibling lock reuse`() {
+        dav { request ->
+            when (request.method) {
+                "LOCK" -> reply(request, 200, "", "Lock-Token" to "<urn:test:token>", "Timeout" to "Second-1")
+                "PROPFIND" -> reply(request, 207, multistatus(davEntry(request.url.encodedPath, false)))
+                "DELETE", "UNLOCK" -> reply(request, 204)
+                else -> error(request.method)
+            }
+        }.use { store ->
+            store.DeletionLocks().use { locks ->
+                for (path in listOf("a/f1", "a/f2")) {
+                    locks.withFileLock(path) { store.delete(path, false, "\"v1\"") }
+                }
+            }
+        }
+        assertEquals(2, requests.count { it.method == "LOCK" })
+        assertEquals(2, requests.count { it.method == "UNLOCK" })
+    }
+
     @Test fun `a versioned DAV delete checks the version under the lock with one property request`() {
         val path = folder.encodedPath + "/entry.c9r"
         dav { request ->
@@ -120,6 +171,23 @@ class RemoteVaultStoreTest {
         }.use { it.delete("entry.c9r", false, "\"v1\"") }
         assertEquals(listOf("LOCK", "PROPFIND", "DELETE", "UNLOCK"), requests.map { it.method })
     }
+    @Test fun `DAV retains a file replaced under the parent lock and records only a safe reason`() {
+        dav { request ->
+            when (request.method) {
+                "LOCK" -> reply(request, 200, "", "Lock-Token" to "<urn:test:token>")
+                "PROPFIND" -> reply(request, 207, multistatus(davEntry(request.url.encodedPath, false, etag = "\"new\"")))
+                "UNLOCK" -> reply(request, 204)
+                else -> error(request.method)
+            }
+        }.use { store ->
+            val error = assertThrows(StorageException::class.java) { store.delete("private.c9r", false, "\"old\"") }
+            assertEquals(StorageError.CONFLICT, error.reason)
+            assertEquals(StorageFailureDetail.Delete.CHANGED, error.detail)
+            assertFalse("private" in error.message.orEmpty())
+        }
+        assertEquals(listOf("LOCK", "PROPFIND", "UNLOCK"), requests.map { it.method })
+    }
+
     private fun bucketResult(contents: String, truncated: Boolean = false) = """<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
         <EncodingType>url</EncodingType><IsTruncated>$truncated</IsTruncated>$contents</ListBucketResult>"""
 
@@ -215,6 +283,48 @@ class RemoteVaultStoreTest {
             }
         }.use { it.delete("wrapper", directory = true) }
         assertEquals(listOf("PROPFIND", "LOCK", "PROPFIND", "PROPFIND", "DELETE", "UNLOCK"), requests.map { it.method })
+    }
+
+    @Test fun `a stale DAV backup listing stops folder removal without deleting the directory marker`() {
+        val content = "d/AA/content"
+        val wrapper = "d/AA/parent/name.c9r"
+        val parent = "$folder/d/AA/"
+        dav { request ->
+            val path = request.url.encodedPath
+            when (request.method) {
+                "LOCK" -> {
+                    assertEquals(parent, request.url.toString())
+                    reply(request, 200, "", "Lock-Token" to "<urn:uuid:test>")
+                }
+                "PROPFIND" -> {
+                    val self = davEntry(path, !path.endsWith(".c9r"))
+                    val result = if (request.header("Depth") == "1") {
+                        multistatus(self, davEntry(path + "dirid.c9r", false))
+                    } else multistatus(self)
+                    reply(request, 207, result)
+                }
+                "UNLOCK" -> reply(request, 204)
+                "DELETE" -> {
+                    assertEquals("<$parent> (<urn:uuid:test>)", request.header("If"))
+                    assertEquals("\"v1\"", request.header("If-Match"))
+                    assertTrue(path.endsWith("/dirid.c9r"))
+                    reply(request, 204)
+                }
+                else -> error(request.method)
+            }
+        }.use { store ->
+            val failure = assertThrows(StorageException::class.java) {
+                store.withDeletionLocks(wrapper, content) {
+                    store.delete("$content/dirid.c9r", false, "\"v1\"")
+                    store.delete(content, true)
+                    store.delete("$wrapper/dir.c9r", false, "\"v1\"")
+                }
+            }
+            assertEquals(StorageFailureDetail.Delete.NOT_EMPTY, failure.detail)
+        }
+        assertEquals(1, requests.count { it.method == "LOCK" })
+        assertEquals(1, requests.count { it.method == "DELETE" })
+        assertEquals("UNLOCK", requests.last().method)
     }
 
     @Test fun `DAV compares the version under lock when a server ignores HTTP preconditions`() {
@@ -369,6 +479,26 @@ class RemoteVaultStoreTest {
             assertEquals(StorageError.CONFLICT, conflict.reason)
             assertEquals(1, requests.count { it.method == "PUT" })
         }
+    }
+
+    @Test fun `S3 refuses a stale vault delete before sending a conditional request`() {
+        s3 { request ->
+            when (request.method) {
+                "HEAD" -> reply(request, 200, "", "ETag" to "\"new\"")
+                "GET" -> reply(request, 200, bucketResult(""))
+                "DELETE" -> {
+                    assertEquals("\"new\"", request.header("If-Match"))
+                    reply(request, 204)
+                }
+                else -> error(request.method)
+            }
+        }.use { store ->
+            val failure = assertThrows(StorageException::class.java) { store.delete("a", false, "\"old\"") }
+            assertEquals(StorageFailureDetail.Delete.CHANGED, failure.detail)
+            assertFalse(requests.any { it.method == "DELETE" })
+            store.delete("a", false, "\"new\"")
+        }
+        assertEquals(1, requests.count { it.method == "DELETE" })
     }
 
     @Test fun `S3 deletes a moved object only after verifying the exclusive copy against its source`() {

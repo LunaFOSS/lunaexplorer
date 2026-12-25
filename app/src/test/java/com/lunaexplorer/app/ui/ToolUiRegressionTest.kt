@@ -29,11 +29,19 @@ import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.View
 import com.lunaexplorer.app.storage.InstalledApp
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.FileVersionHistory
+import com.lunaexplorer.core.HiddenVersionCursor
+import com.lunaexplorer.core.HiddenVersionFile
+import com.lunaexplorer.core.HiddenVersionPage
 import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationRequest
+import com.lunaexplorer.core.OperationType
 import com.lunaexplorer.core.SearchFilter
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
+import com.lunaexplorer.core.StorageVersionHistory
+import com.lunaexplorer.core.StoredFileVersion
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -87,6 +95,7 @@ class ToolUiRegressionTest {
         compose.onNodeWithText("Backups").performClick()
         val choose = hasText("Choose this folder") and isEnabled()
         compose.waitUntil(5_000) { compose.onAllNodes(choose).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Verify (SHA-256)").assertIsOff().performClick()
         compose.onNode(choose).performClick()
 
         assertTrue(harness.awaitUntil { harness.graph.database.queue.value.isNotEmpty() })
@@ -94,6 +103,39 @@ class ToolUiRegressionTest {
         val request = runBlocking { requireNotNull(harness.graph.database.request(queued.id)) }
         assertEquals(folder, request.destination)
         assertEquals("Example-1.xapk", request.name)
+        assertEquals(true, request.verify)
+    }
+
+    @Test fun `recovering a hidden file offers verification when confirming the chosen version`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val storage = MemoryStorageProvider("versions")
+        val hidden = NodeRef(storage.id, "hidden")
+        val ref = storage.file(storage.root, "old.txt", "retained")
+        val older = StoredFileVersion(runBlocking { storage.stat(ref) }, 100, current = false)
+        harness.graph.providers.register(object : StorageProvider by storage, StorageVersionHistory {
+            override fun supportsVersionHistory(ref: NodeRef, directory: Boolean) = true
+            override suspend fun hiddenVersionFiles(folder: NodeRef, cursor: HiddenVersionCursor?) =
+                HiddenVersionPage(listOf(HiddenVersionFile(hidden, "deleted.txt", 200)), next = null)
+            override suspend fun versionHistory(ref: NodeRef) =
+                FileVersionHistory(ref, listOf(older), current = null, hidden = true, canRestore = true)
+            override fun restoreVersion(history: FileVersionHistory, version: StoredFileVersion) =
+                OperationRequest(type = OperationType.COPY, sources = listOf(version.entry.ref),
+                    destination = storage.root, name = "deleted.txt")
+        })
+        val overlay = Overlay.VersionHistory(storage.root, "Versions", hiddenFiles = true)
+        compose.setContent {
+            MaterialTheme { VersionHistoryDialog(overlay, harness.state, harness.viewModel) {} }
+        }
+        compose.onNodeWithText("deleted.txt").performClick()
+        compose.onNodeWithText("Verify (SHA-256)").assertDoesNotExist()
+        compose.onNodeWithText("Restore as latest").performClick()
+        compose.onNodeWithText("Verify (SHA-256)").assertIsOff().performClick()
+        compose.onNodeWithText("Restore").performClick()
+        assertTrue(harness.awaitUntil { harness.graph.database.queue.value.isNotEmpty() })
+        val queued = harness.graph.database.queue.value.single()
+        val request = runBlocking { requireNotNull(harness.graph.database.request(queued.id)) }
+        assertEquals(listOf(ref), request.sources)
+        assertEquals(true, request.verify)
     }
 
     @Composable

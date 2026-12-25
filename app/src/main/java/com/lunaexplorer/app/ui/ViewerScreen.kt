@@ -324,9 +324,10 @@ private fun ViewerOverflow(
     if (renaming) {
         val state by viewModel.state.collectAsState()
         RenameDialog(entry, includeExtension = state.preferences.renameIncludesExtension,
+            verifyByDefault = viewModel.operations.renameVerification(listOf(entry)),
             onRemember = { viewModel.setPreferences(viewModel.state.value.preferences.copy(renameIncludesExtension = it)) },
-            onDismiss = { renaming = false }) { name ->
-            viewModel.operations.renameEntry(entry, name)
+            onDismiss = { renaming = false }) { name, verify ->
+            viewModel.operations.renameEntry(entry, name, verify)
             renaming = false
             if (closeOnRename) onDismiss()
         }

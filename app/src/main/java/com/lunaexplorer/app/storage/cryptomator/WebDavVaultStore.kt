@@ -5,6 +5,7 @@ import com.lunaexplorer.app.storage.webdav.parseWebDavProperties
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageFailureDetail
+import com.lunaexplorer.core.StorageFailureDetail.Delete
 import java.io.File
 import java.io.IOException
 import java.time.ZonedDateTime
@@ -69,19 +70,77 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
         return if (parent.encodedPath.endsWith('/')) parent else parent.newBuilder().addPathSegment("").build()
     }
 
-    private fun withParentLock(path: String, action: (String) -> Unit) {
-        val target = parent(path)
-        val headers = mapOf("Depth" to "infinity", "If-Match" to "*", "Timeout" to "Second-120")
-        val (status, token) = request("LOCK", target, headers, LOCK, accepted = setOf(200, 201)).use {
-            it.response.code to it.response.header("Lock-Token")
-        }
-        if (token == null || !LOCK_TOKEN.matches(token)) throw IOException("WebDAV lock unavailable")
-        try {
-            if (status != 200) throw StorageException(StorageError.CONFLICT, "Vault folder changed")
-            action("<$target> ($token)")
-        } finally {
+    private inner class ParentLock(val target: HttpUrl, private val token: String,
+        private val started: Long, private val reuseNanos: Long) : AutoCloseable {
+        val condition = "<$target> ($token)"
+        fun reusable() = System.nanoTime() - started < reuseNanos
+        override fun close() {
             try { request("UNLOCK", target, mapOf("Lock-Token" to token), accepted = setOf(204)).close() }
             catch (_: IOException) { /* The server expires the lock. */ }
+        }
+    }
+
+    private fun acquire(target: HttpUrl): ParentLock {
+        val started = System.nanoTime()
+        val headers = mapOf("Depth" to "infinity", "If-Match" to "*", "Timeout" to "Second-120")
+        val (status, token, timeout) = request("LOCK", target, headers, LOCK, accepted = setOf(200, 201)).use {
+            Triple(it.response.code, it.response.header("Lock-Token"), it.response.header("Timeout"))
+        }
+        if (token == null || !LOCK_TOKEN.matches(token)) throw IOException("WebDAV lock unavailable")
+        val seconds = when (timeout?.lowercase()) {
+            null, "infinite" -> 120
+            else -> timeout.lowercase().removePrefix("second-").toIntOrNull()?.coerceIn(0, 120) ?: 0
+        }
+        val lock = ParentLock(target, token, started, (seconds - 2).coerceIn(0, 20) * 1_000_000_000L)
+        if (status != 200) {
+            lock.close()
+            deleteConflict(Delete.LOCK_CHANGED)
+        }
+        return lock
+    }
+
+    // Store calls are synchronous. Make a covering lock visible only inside its own call stack,
+    // never to another operation or across a coroutine suspension.
+    private val activeLocks = ThreadLocal<List<ParentLock>>()
+
+    private fun underLock(lock: ParentLock, action: () -> Unit) {
+        val previous = activeLocks.get()
+        activeLocks.set(previous.orEmpty() + lock)
+        try {
+            action()
+        } finally {
+            if (previous == null) activeLocks.remove() else activeLocks.set(previous)
+        }
+    }
+
+    private fun withParentLock(path: String, action: (String) -> Unit) {
+        val target = parent(path)
+        // All targets come from this store's base URL and have a trailing slash.
+        val covering = activeLocks.get()?.firstOrNull { target.encodedPath.startsWith(it.target.encodedPath) }
+        if (covering != null) action(covering.condition)
+        else acquire(target).use { lock -> underLock(lock) { action(lock.condition) } }
+    }
+
+    /** Owned by one explicit delete. Only ordinary files in the same collection share a lock.
+     * Each DELETE still carries the lock condition and rechecks the entry under the lock. */
+    inner class DeletionLocks : AutoCloseable {
+        private var held: ParentLock? = null
+        private var uses = 0
+
+        fun withFileLock(path: String, action: () -> Unit) {
+            val target = parent(path)
+            val lock = held?.takeIf { it.target == target && uses < 32 && it.reusable() } ?: run {
+                close()
+                acquire(target).also { held = it; uses = 0 }
+            }
+            uses++
+            underLock(lock, action)
+        }
+
+        override fun close() {
+            val lock = held
+            held = null
+            lock?.close()
         }
     }
 
@@ -122,11 +181,18 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
         header.all { input.read() == it.toUByte().toInt() } && input.read() == -1
     }
 
+    override fun withDeletionLocks(wrapper: String, content: String?, action: () -> Unit) {
+        // The content parent can contain the wrapper parent when their hashes share a prefix.
+        // Acquire the wider lock first so a nested delete uses the existing token.
+        if (content == null) withParentLock(wrapper) { action() }
+        else withParentLock(content) { withParentLock(wrapper) { action() } }
+    }
+
     override fun delete(path: String, directory: Boolean, expectedVersion: String?) {
         require(path.isNotEmpty())
         val version = if (expectedVersion != null) expectedVersion else {
             val entry = stat(path) ?: throw StorageException(StorageError.NOT_FOUND, "Vault entry not found")
-            if (entry.directory != directory) throw StorageException(StorageError.CONFLICT, "Vault entry changed")
+            if (entry.directory != directory) deleteConflict(Delete.CHANGED)
             entry.version
         }
         val target = url(path).let { if (directory) it.newBuilder().addPathSegment("").build() else it }
@@ -134,9 +200,13 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
         withParentLock(path) { condition ->
             val current = stat(path)
             if (current == null || current.directory != directory || current.version != version)
-                throw StorageException(StorageError.CONFLICT, "Vault entry changed")
-            if (directory && list(path).isNotEmpty()) throw StorageException(StorageError.CONFLICT, "Vault folder is not empty")
-            request("DELETE", target, mapOf("If" to condition), accepted = setOf(200, 204)).close()
+                deleteConflict(Delete.CHANGED)
+            if (directory && list(path).isNotEmpty()) deleteConflict(Delete.NOT_EMPTY)
+            val guards = buildMap {
+                put("If", condition)
+                if (!directory && version != null) put("If-Match", version)
+            }
+            request("DELETE", target, guards, accepted = setOf(200, 204)).close()
         }
     }
     override fun move(from: String, to: String, directory: Boolean) {

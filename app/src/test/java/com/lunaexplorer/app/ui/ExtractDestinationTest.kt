@@ -51,7 +51,7 @@ class ExtractDestinationTest {
         val archive = archived()
 
         viewModel.operations.carryExtract(archive, ExtractPlan(intoFolder = "unpacked", deleteAfter = true,
-            keepBoth = true, overwriteSource = true))
+            keepBoth = true, overwriteSource = true, verify = true))
         val carried = requireNotNull(state.clipboard)
         assertNotNull("It is carried as an extraction, not a copy", carried.extract)
         assertEquals(listOf("bundle.zip"), carried.entries.map { it.name })
@@ -70,6 +70,7 @@ class ExtractDestinationTest {
         assertTrue(stored.deleteAfterArchive)
         assertTrue(stored.overwriteSource)
         assertTrue(stored.archiveKeepBoth)
+        assertEquals(true, stored.verify)
         assertNull("An archive is unpacked once, so it is not still being carried", state.clipboard)
     }
 

@@ -2,6 +2,7 @@ package com.lunaexplorer.app.storage.gocryptfs
 
 import com.lunaexplorer.core.VAULT_PROVIDER_PREFIX
 import com.lunaexplorer.core.Capability
+import com.lunaexplorer.core.CheckedDeletion
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.app.storage.MountedFileVault
@@ -12,7 +13,9 @@ import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageCall
 import com.lunaexplorer.core.StorageErrno
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.StorageFailureDetail
 import com.lunaexplorer.core.StorageRoot
+import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import java.io.File
 import java.io.InputStream
@@ -32,7 +35,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 
-class GocryptfsStorageProvider : MountedFileVault {
+class GocryptfsStorageProvider : MountedFileVault, CheckedDeletion {
     override val configName = "gocryptfs.conf"
     override val vaultKind = VaultKind.GOCRYPTFS
     override val defaultVaultTitle get() = backingDirectory?.let { it.name.ifEmpty { it.path } }.orEmpty()
@@ -258,9 +261,17 @@ class GocryptfsStorageProvider : MountedFileVault {
         }
     }
 
-    override suspend fun delete(ref: NodeRef) = io {
+    override suspend fun delete(ref: NodeRef) = remove(ref, null)
+
+    override suspend fun deleteChecked(entry: Entry) = remove(entry.ref, entry)
+
+    private suspend fun remove(ref: NodeRef, expected: Entry?) = io {
         val path = mutablePath(ref)
-        checked(NativeVolume.remove(mount, path.vaultBytes(), entry(path).directory), StorageCall.DELETE)
+        if (ref in handles.values) throw StorageException(StorageError.CONFLICT, "Vault file is being written",
+            detail = StorageFailureDetail.Delete.BUSY)
+        val current = entry(path)
+        expected?.requireSameForDeletion(current)
+        checked(NativeVolume.remove(mount, path.vaultBytes(), current.directory), StorageCall.DELETE)
         Unit
     }
 
@@ -373,7 +384,13 @@ private fun checked(result: Long, call: StorageCall): Long {
         38L, 95L -> StorageError.UNSUPPORTED
         else -> StorageError.IO
     }
-    throw StorageException(reason, "Vault operation failed (${-result})", errno = StorageErrno(call, (-result).toInt()))
+    val detail = if (call == StorageCall.DELETE) when (-result) {
+        16L -> StorageFailureDetail.Delete.BUSY
+        39L -> StorageFailureDetail.Delete.NOT_EMPTY
+        else -> null
+    } else null
+    throw StorageException(reason, "Vault operation failed (${-result})", errno = StorageErrno(call, (-result).toInt()),
+        detail = detail)
 }
 
 internal object NativeVolume {

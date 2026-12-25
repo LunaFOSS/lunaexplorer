@@ -65,7 +65,7 @@ class BrowserOperations internal constructor(
     internal fun cancelVaultPrompt() { pendingVault.value = null }
 
     internal fun confirmVaultPrompt(prompt: VaultPrompt, move: Boolean, overwrite: Boolean,
-        skipTransfer: Boolean, skipDelete: Boolean) {
+        skipTransfer: Boolean, skipDelete: Boolean, verify: Boolean? = prompt.request.verify) {
         if (!pendingVault.compareAndSet(prompt, null)) return
         _state.update { state -> state.copy(session = state.session.copy(
             skipVaultTransferWarning = state.session.skipVaultTransferWarning || skipTransfer,
@@ -76,7 +76,7 @@ class BrowserOperations internal constructor(
             prompt.request.copy(type = if (removeOriginals) OperationType.MOVE else OperationType.COPY,
                 overwriteSource = removeOriginals && overwrite && canOverwrite(prompt.request.sources), vaultConfirmed = true)
         } else prompt.request.copy(vaultConfirmed = true)
-        enqueue(request, prompt.title, prompt.secret, prompt.onQueued,
+        enqueue(request.copy(verify = verify), prompt.title, prompt.secret, prompt.onQueued,
             snapshotCopies = prompt.chooseImportMode && request.type == OperationType.COPY)
     }
 
@@ -90,7 +90,7 @@ class BrowserOperations internal constructor(
                 val known = existing.entries.mapTo(HashSet()) { it.ref }
                 val added = entries.filter { it.ref !in known }
                 Clipboard(existing.entries + added, move,
-                    expectedSources = existing.expectedSources + guardedSources(added, state.view))
+                    expectedSources = existing.expectedSources + guardedSources(added, state.view), verify = existing.verify)
             } else {
                 Clipboard(entries, move, expectedSources = guardedSources(entries, state.view))
             }
@@ -107,6 +107,14 @@ class BrowserOperations internal constructor(
 
     fun clearClipboard() { _state.update { it.copy(clipboard = null) } }
 
+    private fun clearPastedSelection(clipboard: Clipboard) {
+        _state.update { if (it.clipboard?.entries === clipboard.entries) it.copy(clipboard = null) else it }
+    }
+
+    internal fun verifyClipboard(verify: Boolean) {
+        _state.update { it.copy(clipboard = it.clipboard?.copy(verify = verify)) }
+    }
+
     internal fun isExtraction(clipboard: Clipboard): Boolean = !clipboard.move &&
         (clipboard.extract != null || clipboard.entries.any { it.ref.provider == graph.insideArchives.id })
 
@@ -118,11 +126,12 @@ class BrowserOperations internal constructor(
         if (_state.value.screen != Screen.BROWSER || _state.value.view is View.VirtualFolder) return
         val destination = _state.value.location?.ref ?: return
         val unpacking = clipboard.extract
+        val verify = clipboard.verify ?: _state.value.preferences.verifyTransfers
         if (unpacking != null) {
             val archive = clipboard.entries.firstOrNull() ?: return
-            submit(extractRequest(archive, unpacking, destination, clipboard.expectedSources),
+            submit(extractRequest(archive, unpacking.copy(verify = verify), destination, clipboard.expectedSources),
                 "Extract ${archive.name} to ${_state.value.location?.title}", unpacking.password,
-                onQueued = { if (_state.value.clipboard === clipboard) clearClipboard() },
+                onQueued = { clearPastedSelection(clipboard) },
             )
             return
         }
@@ -152,10 +161,11 @@ class BrowserOperations internal constructor(
                 else -> "Copy"
             }
             submit(OperationRequest(type = if (clipboard.move) OperationType.MOVE else OperationType.COPY,
-                sources = sources, destination = destination, expectedSources = clipboard.expectedSources.filter { it.ref in sources }),
+                sources = sources, destination = destination, verify = verify,
+                expectedSources = clipboard.expectedSources.filter { it.ref in sources }),
                 "$action ${clipboard.entries.size} item(s) to ${_state.value.location?.title}",
                 allowImportOptions = sources == clipboard.entries.map { it.ref },
-                onQueued = { queued -> if (_state.value.clipboard === clipboard && (queued.type == OperationType.MOVE || !keep)) clearClipboard() })
+                onQueued = { queued -> if (queued.type == OperationType.MOVE || !keep) clearPastedSelection(clipboard) })
         }
     }
 
@@ -191,12 +201,19 @@ class BrowserOperations internal constructor(
         }
     }
 
-    fun renameEntry(entry: Entry, name: String) {
+    internal fun renameVerification(entries: List<Entry>): Boolean? =
+        _state.value.preferences.verifyTransfers.takeIf {
+            graph.providers.all.any { provider ->
+                Feature.PREFIX_FOLDERS in provider.features && entries.any { it.ref.provider == provider.id }
+            }
+        }
+
+    fun renameEntry(entry: Entry, name: String, verify: Boolean? = null) {
         val state = _state.value
         val virtual = state.view as? View.VirtualFolder
         fun queue(parent: NodeRef?) {
             submit(OperationRequest(type = OperationType.RENAME, sources = listOf(entry.ref),
-                destination = parent, name = name, expectedSources = guardedSources(listOf(entry), virtual)),
+                destination = parent, name = name, expectedSources = guardedSources(listOf(entry), virtual), verify = verify),
                 "Rename ${entry.name} to $name")
         }
         if (virtual == null) queue(state.location?.ref)
@@ -219,12 +236,12 @@ class BrowserOperations internal constructor(
 
     /** The password goes to the queue separately from the request and is never persisted or logged. */
     fun createArchive(sources: List<Entry>, name: String, options: ArchiveOptions, deleteAfter: Boolean = false,
-        destination: NodeRef? = null) {
+        destination: NodeRef? = null, verify: Boolean? = null) {
         if (sources.isEmpty()) return
         val target = destination ?: _state.value.takeUnless { it.view is View.VirtualFolder }?.location?.ref ?: return
         submit(OperationRequest(type = OperationType.CREATE_ARCHIVE, sources = sources.map { it.ref },
             destination = target, name = name, archive = options.spec(), deleteAfterArchive = deleteAfter,
-            expectedSources = guardedSources(sources)),
+            expectedSources = guardedSources(sources), verify = verify),
             "Create archive $name", options.password)
     }
 
@@ -232,7 +249,7 @@ class BrowserOperations internal constructor(
         expectedSources: List<ExpectedOperationSource> = emptyList()) =
         OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive.ref),
             destination = destination, name = plan.intoFolder, archive = ArchiveSpec(needsPassword = plan.password.isNotEmpty()),
-            deleteAfterArchive = plan.deleteAfter, archiveKeepBoth = plan.keepBoth,
+            deleteAfterArchive = plan.deleteAfter, archiveKeepBoth = plan.keepBoth, verify = plan.verify,
             overwriteSource = plan.deleteAfter && plan.overwriteSource, expectedSources = expectedSources)
 
     fun extractArchive(archive: Entry, plan: ExtractPlan) {
@@ -241,12 +258,12 @@ class BrowserOperations internal constructor(
         submit(extractRequest(archive, plan, destination), "Extract ${archive.name}", plan.password)
     }
 
-    fun renameSelection(name: String) {
+    fun renameSelection(name: String, verify: Boolean? = null) {
         val entry = _state.value.selectedEntries.singleOrNull() ?: return
         if (_state.value.searchActive && _state.value.view !is View.VirtualFolder) {
             showMessage("Open the containing folder before renaming a search result"); return
         }
-        renameEntry(entry, name)
+        renameEntry(entry, name, verify)
     }
 
     internal fun keepsVersions(entries: List<Entry>): Boolean = entries.isNotEmpty() && entries.all { entry ->
@@ -261,7 +278,7 @@ class BrowserOperations internal constructor(
         if (entries.any { it.ref.isVaultEntry }) {
             val (vault, others) = entries.partition { it.ref.isVaultEntry }
             submit(OperationRequest(type = OperationType.DELETE, sources = vault.map { it.ref }, vaultConfirmed = vaultConfirmed,
-                expectedSources = guardedSources(vault, virtual)), "Delete ${vault.size} vault item(s)",
+                expectedSources = vault.map(::ExpectedOperationSource)), "Delete ${vault.size} vault item(s)",
                 onQueued = { deleteEntries(others, toBin, keepVersions, overwrite, virtual = virtual) })
             return
         }
@@ -272,7 +289,7 @@ class BrowserOperations internal constructor(
         if (overwrite || !toBin || insideArchive || versioned) {
             val hide = versioned && keepVersions
             submit(OperationRequest(type = OperationType.DELETE, sources = entries.map { it.ref }, keepVersions = hide,
-                overwriteSource = overwrite, expectedSources = guardedSources(entries, virtual)),
+                overwriteSource = overwrite, expectedSources = entries.map(::ExpectedOperationSource)),
                 "${if (hide) "Hide" else "Delete"} ${entries.size} item(s)")
             return
         }

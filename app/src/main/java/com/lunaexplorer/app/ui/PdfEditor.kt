@@ -34,6 +34,7 @@ import com.lunaexplorer.app.storage.pdfFormChangesForPage
 import com.lunaexplorer.app.storage.pdfFormFieldValues
 import com.lunaexplorer.app.storage.supportsMarkComment
 import com.lunaexplorer.app.storage.updatePdfFormValue
+import com.lunaexplorer.app.work.TransferVerification
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.ExpectedReplacement
 import com.lunaexplorer.core.NodeRef
@@ -442,14 +443,14 @@ internal fun PdfEditor(
             }
         }
     }
-    fun acceptSave(request: PdfSaveRequest) {
+    fun acceptSave(request: PdfSaveRequest, verify: Boolean = browser.preferences.verifyTransfers) {
         if (!request.replace) {
             saveCopy = request
             return
         }
         saving = true
         val snapshot = history.current
-        scope.launch {
+        scope.launch(TransferVerification(verify)) {
             try {
                 pending = PdfPendingSave(request, snapshot, onReplace(request.plan))
             } catch (error: Exception) {
@@ -763,6 +764,7 @@ internal fun PdfEditor(
     }
 
     confirmSave?.let { request ->
+        var verify by remember(request) { mutableStateOf(browser.preferences.verifyTransfers) }
         val redacting = request.plan.applyRedactions
         val kept = request.plan.pages.mapTo(hashSetOf()) { it.sourceIndex }
         val replacesText = request.plan.annotations.any { it.page in kept && it.kind == PdfEditKind.REPLACE_TEXT }
@@ -774,16 +776,21 @@ internal fun PdfEditor(
         }
         AlertDialog(properties = vaultDialogProperties(), onDismissRequest = { confirmSave = null },
             title = { Text(title) },
-            text = if (redacting) { {
-                val changes = when {
-                    replacesText && removesContent -> "Selected original text will be replaced, and marked areas will be redacted."
-                    replacesText -> "Selected original text will be replaced."
-                    else -> "Content under the marked areas will be removed."
+            text = {
+                Column {
+                    if (redacting) {
+                        val changes = when {
+                            replacesText && removesContent -> "Selected original text will be replaced, and marked areas will be redacted."
+                            replacesText -> "Selected original text will be replaced."
+                            else -> "Content under the marked areas will be removed."
+                        }
+                        Text(if (request.replace) "The original PDF will be replaced. $changes" else changes)
+                    } else Text(entry.name)
+                    if (request.replace) VerifyCheckbox(verify) { verify = it }
                 }
-                Text(if (request.replace) "The original PDF will be replaced. $changes" else changes)
-            } } else ({ Text(entry.name) }),
+            },
             confirmButton = {
-                TextButton(onClick = { confirmSave = null; acceptSave(request) }) {
+                TextButton(onClick = { confirmSave = null; acceptSave(request, verify) }) {
                     Text(if (redacting) "Apply and save" else "Replace")
                 }
             },

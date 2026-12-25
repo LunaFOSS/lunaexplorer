@@ -50,6 +50,22 @@ class VaultMutationTest {
         harness.graph.database.queue.value.mapNotNull { harness.graph.database.request(it.id) }
     }
 
+    @Test fun `queued permanent deletes keep the selection snapshot and stop if a file changes`() {
+        val (local, inside) = entries()
+        operations.deleteEntries(listOf(local, inside), toBin = false, vaultConfirmed = true)
+        assertTrue(harness.awaitUntil { requests().size == 2 })
+        val queued = requests()
+        vault.setText(inside.ref, "different")
+        File(harness.directory, "outside").writeText("different")
+        for (request in queued) {
+            val snapshot = request.expectedSources.single()
+            val original = if (snapshot.ref == local.ref) local else inside
+            assertTrue(snapshot.matches(original))
+            val latest = runBlocking { harness.graph.providers.provider(snapshot.ref).stat(snapshot.ref) }
+            assertFalse(snapshot.matches(latest))
+        }
+    }
+
     @Test fun `a live Luna database is ineligible for source overwrite`() = runBlocking {
         assertTrue(harness.awaitUntil { harness.state.ready })
         harness.graph.appDataVisible = true
@@ -69,20 +85,22 @@ class VaultMutationTest {
 
         vm.dropInto(listOf(local), vault.root, move = true)
         operations.confirmVaultPrompt(requireNotNull(operations.vaultPrompt.value),
-            move = true, overwrite = true, skipTransfer = true, skipDelete = false)
+            move = true, overwrite = true, skipTransfer = true, skipDelete = false, verify = true)
         assertTrue(harness.awaitUntil { requests().size == 1 })
         val imported = requests().single()
         assertEquals(OperationType.MOVE, imported.type)
         assertTrue(imported.overwriteSource)
         assertTrue(imported.vaultConfirmed)
+        assertEquals(true, imported.verify)
         vm.dropInto(listOf(local), vault.root, move = true)
         assertTrue(requireNotNull(operations.vaultPrompt.value).importOptions)
         operations.cancelVaultPrompt()
         assertEquals(1, requests().size)
         val outside = runBlocking { harness.graph.local.root("harness") }
-        vm.dropInto(listOf(inside), outside, move = false)
+        vm.dropInto(listOf(inside), outside, move = false, verify = true)
         assertNull(operations.vaultPrompt.value)
         assertTrue(harness.awaitUntil { requests().any { it.destination == outside && it.type == OperationType.COPY } })
+        assertEquals(true, requests().first { it.destination == outside }.verify)
 
         val fresh = BrowserViewModel(harness.application, harness.graph)
         val store = ViewModelStore().apply { put("fresh", fresh) }

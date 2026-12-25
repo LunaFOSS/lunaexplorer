@@ -41,11 +41,11 @@ internal class CustomSounds(context: Context) {
 
     suspend fun describe(uri: Uri): String = withContext(Dispatchers.IO) { soundInfo(uri).name }
 
-    suspend fun install(uri: Uri, type: Int): Uri = withContext(Dispatchers.IO) {
+    suspend fun install(uri: Uri, type: Int, verify: Boolean = false): Uri = withContext(Dispatchers.IO) {
         val sound = soundInfo(uri)
         val directory = soundDirectory(type)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) installToMediaStore(uri, sound, directory)
-        else installToPublicDirectory(uri, sound, directory)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) installToMediaStore(uri, sound, directory, verify)
+        else installToPublicDirectory(uri, sound, directory, verify)
     }
 
     private data class SoundInfo(val name: String, val mimeType: String, val size: Long?)
@@ -86,7 +86,7 @@ internal class CustomSounds(context: Context) {
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private suspend fun installToMediaStore(uri: Uri, sound: SoundInfo, directory: String): Uri {
+    private suspend fun installToMediaStore(uri: Uri, sound: SoundInfo, directory: String, verify: Boolean): Uri {
         val pending = resolver.insert(
             MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
             ContentValues().apply {
@@ -98,8 +98,8 @@ internal class CustomSounds(context: Context) {
         ) ?: throw IOException("Could not create the sound")
         var published = false
         try {
-            val expected = outputStream(pending).use { copy(uri, sound, it) }
-            verify(expected, inputStream(pending))
+            val expected = outputStream(pending).use { copy(uri, sound, it, verify) }
+            if (expected != null) verifyCopy(expected, inputStream(pending))
             validateAudio { setDataSource(application, pending, null) }
             currentCoroutineContext().ensureActive()
             if (resolver.update(pending, ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) },
@@ -112,15 +112,15 @@ internal class CustomSounds(context: Context) {
     }
 
     @Suppress("DEPRECATION")
-    private suspend fun installToPublicDirectory(uri: Uri, sound: SoundInfo, directory: String): Uri {
+    private suspend fun installToPublicDirectory(uri: Uri, sound: SoundInfo, directory: String, verify: Boolean): Uri {
         val folder = Environment.getExternalStoragePublicDirectory(directory)
         if (!folder.isDirectory && !folder.mkdirs()) throw IOException("Could not open the sound folder")
         val staged = File.createTempFile(".luna-sound-", ".partial", folder)
         var target: File? = null
         var published = false
         try {
-            val expected = staged.outputStream().use { copy(uri, sound, it) }
-            verify(expected, staged.inputStream())
+            val expected = staged.outputStream().use { copy(uri, sound, it, verify) }
+            if (expected != null) verifyCopy(expected, staged.inputStream())
             staged.inputStream().use { input -> validateAudio { setDataSource(input.fd) } }
             currentCoroutineContext().ensureActive()
             val destination = publish(staged, folder, sound.name)
@@ -166,20 +166,20 @@ internal class CustomSounds(context: Context) {
     private fun outputStream(uri: Uri): OutputStream =
         resolver.openOutputStream(uri, "w") ?: throw IOException("Could not write the sound")
 
-    private suspend fun copy(uri: Uri, sound: SoundInfo, output: OutputStream): ByteArray {
-        val digest = MessageDigest.getInstance("SHA-256")
+    private suspend fun copy(uri: Uri, sound: SoundInfo, output: OutputStream, verify: Boolean): ByteArray? {
+        val digest = if (verify) MessageDigest.getInstance("SHA-256") else null
         val count = inputStream(uri).use { it.transfer(digest, output) }
         if (count == 0L || sound.size?.let { it != count } == true) throw IOException("Could not read the complete audio file")
-        return digest.digest()
+        return digest?.digest()
     }
 
-    private suspend fun verify(expected: ByteArray, input: InputStream) = input.use {
+    private suspend fun verifyCopy(expected: ByteArray, input: InputStream) = input.use {
         val digest = MessageDigest.getInstance("SHA-256")
         it.transfer(digest)
         if (!digest.digest().contentEquals(expected)) throw IOException("Could not verify the saved sound")
     }
 
-    private suspend fun InputStream.transfer(digest: MessageDigest, output: OutputStream? = null): Long =
+    private suspend fun InputStream.transfer(digest: MessageDigest?, output: OutputStream? = null): Long =
         suspendCancellableCoroutine { continuation ->
             // Closing an incoming document pipe lets cancellation stop a blocked read.
             continuation.invokeOnCancellation { runCatching { close() } }
@@ -189,7 +189,7 @@ internal class CustomSounds(context: Context) {
                 while (continuation.isActive) {
                     val count = read(buffer)
                     if (count < 0) break
-                    digest.update(buffer, 0, count)
+                    digest?.update(buffer, 0, count)
                     output?.write(buffer, 0, count)
                     length += count
                 }

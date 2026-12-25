@@ -160,6 +160,7 @@ internal fun storedProcedures() = TransferUnit(
             val steps = procedures.flatMap { it.steps }
             // Older readers would silently drop new actions and filters from a plain procedure array.
             when {
+                steps.any { it.verify != null } -> JsonObject(mapOf("transferVerification" to encoded))
                 steps.any { it.folderDepth != ProcedureDepth.ALL_LEVELS || it.sources.any { source -> source.subfoldersOnly } } ->
                     JsonObject(mapOf("scopedProcedures" to encoded))
                 procedures.any { it.showInFolderMenu } || steps.requiresCurrentFolder ||
@@ -199,7 +200,8 @@ internal fun storedProcedures() = TransferUnit(
 
 private fun procedureRows(json: JsonElement): JsonElement {
     if (json !is JsonObject) return json
-    return json["scopedProcedures"] ?: json["folderProcedures"] ?: json["copyChanges"] ?: json["tagAware"] ?: json
+    return json["transferVerification"] ?: json["scopedProcedures"] ?: json["folderProcedures"] ?:
+        json["copyChanges"] ?: json["tagAware"] ?: json
 }
 
 private val Bookmark.isVaultRoot get() = destination is Destination.Vault || destination is Destination.RemoteVault

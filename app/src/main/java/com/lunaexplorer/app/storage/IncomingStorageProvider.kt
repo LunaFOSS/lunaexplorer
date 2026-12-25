@@ -12,6 +12,7 @@ import android.system.OsConstants
 import android.webkit.MimeTypeMap
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.ExpectedOperationSource
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.RetainedObjects
@@ -155,7 +156,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
 
     // A sender's grant can expire while the copy is queued or waiting for a conflict decision.
     internal suspend fun withQueuedCopies(entries: List<Entry>, pending: suspend () -> Set<NodeRef>,
-        enqueue: suspend (List<NodeRef>) -> Unit) {
+        verify: Boolean = false, enqueue: suspend (List<ExpectedOperationSource>) -> Unit) {
         require(entries.isNotEmpty() && entries.all { !it.directory && it.ref.provider == id && queuedFile(it.ref) == null })
         val types = MimeTypeMap.getSingleton()
         val inputs = entries.map { entry ->
@@ -163,16 +164,19 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
             val mime = extension?.let(types::getMimeTypeFromExtension) ?: "application/octet-stream"
             QueuedInput(SAVED, mime, entry.name)
         }
-        withInputFiles(inputs, pending, enqueue) { index, file ->
+        withStagedInputs(inputs, pending, enqueue) { index, file ->
             val entry = entries[index]
-            prepareVerifiedInput(file, entry.size) { openRead(entry.ref) }
+            prepareInput(entry.size, verify, { openRead(entry.ref) }, file::outputStream, file::length)
         }
     }
 
-    internal suspend fun withQueuedSubtitle(text: String, pending: suspend () -> Set<NodeRef>, enqueue: suspend (NodeRef) -> Unit) =
+    internal suspend fun withQueuedSubtitle(text: String, pending: suspend () -> Set<NodeRef>, verify: Boolean,
+        enqueue: suspend (ExpectedOperationSource) -> Unit) =
         withContext(Dispatchers.IO) {
             val bytes = text.encodeToByteArray()
-            withQueuedInput(SUBTITLE, bytes.size.toLong(), "text/plain", pending, enqueue) { bytes.inputStream() }
+            withStagedInputs(listOf(QueuedInput(SUBTITLE, "text/plain")), pending, { enqueue(it.single()) }) { _, file ->
+                prepareInput(bytes.size.toLong(), verify, { bytes.inputStream() }, file::outputStream, file::length)
+            }
         }
 
     internal suspend fun withGeneratedImage(mime: String, pending: suspend () -> Set<NodeRef>, enqueue: suspend (NodeRef) -> Unit,
@@ -220,23 +224,23 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         file.outputStream().buffered().use { write(it) }
     }
 
-    private suspend fun withQueuedInput(prefix: String, size: Long?, mime: String, pending: suspend () -> Set<NodeRef>,
-        enqueue: suspend (NodeRef) -> Unit, open: suspend () -> InputStream) =
-        withInputFile(prefix, mime, pending, enqueue) { file -> prepareVerifiedInput(file, size, open) }
+    // Compare the sender's digest during the final copy, without rereading the temporary file here.
+    private suspend fun withStagedInputs(inputs: List<QueuedInput>, pending: suspend () -> Set<NodeRef>,
+        enqueue: suspend (List<ExpectedOperationSource>) -> Unit, prepare: suspend (Int, File) -> String?) {
+        val digests = ArrayList<String?>(inputs.size)
+        withInputFiles(inputs, pending, { refs ->
+            enqueue(refs.mapIndexed { index, ref -> ExpectedOperationSource(stat(ref)).copy(sha256 = digests[index]) })
+        }) { index, file -> digests += prepare(index, file) }
+    }
 
-    private suspend fun prepareVerifiedInput(file: File, size: Long?, open: suspend () -> InputStream) =
-        prepareVerifiedInput(size, open, file::outputStream, file::length) { file.inputStream() }
-
-    internal suspend fun prepareVerifiedInput(size: Long?, open: suspend () -> InputStream,
-        write: () -> OutputStream, length: () -> Long, read: suspend () -> InputStream) {
-        val expected = MessageDigest.getInstance("SHA-256")
-        open().use { input ->
-            write().use { output -> input.digestTo(expected, output) }
+    internal suspend fun prepareInput(size: Long?, verify: Boolean, open: suspend () -> InputStream,
+        write: () -> OutputStream, length: () -> Long): String? {
+        val digest = if (verify) MessageDigest.getInstance("SHA-256") else null
+        val count = open().use { input ->
+            write().use { output -> input.copyInput(digest, output) }
         }
-        check(size == null || length() == size) { "The shared file changed size" }
-        val actual = MessageDigest.getInstance("SHA-256")
-        read().use { it.digestTo(actual, null) }
-        check(actual.digest().contentEquals(expected.digest())) { "The saved input could not be verified" }
+        check((size == null || size == count) && length() == count) { "The shared file changed size" }
+        return digest?.digest()?.toHexString()
     }
 
     private data class QueuedInput(val prefix: String, val mime: String, val name: String? = null)
@@ -272,18 +276,20 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         }
     }
 
-    private suspend fun InputStream.digestTo(digest: MessageDigest, output: OutputStream?) = suspendCancellableCoroutine { continuation ->
+    private suspend fun InputStream.copyInput(digest: MessageDigest?, output: OutputStream): Long = suspendCancellableCoroutine { continuation ->
         // Closing a pipe wakes a read blocked on a sender that has stopped writing.
         continuation.invokeOnCancellation { runCatching { close() } }
         val buffer = ByteArray(128 * 1024)
         try {
+            var copied = 0L
             while (continuation.isActive) {
                 val count = read(buffer)
                 if (count < 0) break
-                digest.update(buffer, 0, count)
-                output?.write(buffer, 0, count)
+                digest?.update(buffer, 0, count)
+                output.write(buffer, 0, count)
+                copied += count
             }
-            continuation.resume(Unit)
+            continuation.resume(copied)
         } catch (error: Exception) { continuation.resumeWith(Result.failure(error)) }
         finally { buffer.fill(0) }
     }
