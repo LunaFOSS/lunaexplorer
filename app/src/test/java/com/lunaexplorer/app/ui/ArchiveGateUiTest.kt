@@ -112,7 +112,7 @@ class ArchiveGateUiTest {
 
         compose.runOnIdle { viewModel.unlockArchive("hunter2") }
         assertTrue("Unlocking lets the paste through",
-            harness.awaitUntil { state.operations.any { it.title.startsWith("Copy 1 item(s)") } })
+            harness.awaitUntil { state.operations.any { it.title.startsWith("Extract 1 item(s)") } })
         assertNull(state.overlay)
     }
 
@@ -145,6 +145,7 @@ class ArchiveGateUiTest {
         harness.idle()
         compose.setContent { CarriedFilesBar() }
 
+        compose.onNodeWithText("Paste, keep").assertIsEnabled()
         compose.onNodeWithText("Paste here").assertIsEnabled().performClick()
         assertTrue(harness.awaitUntil { state.operations.isNotEmpty() })
         assertNull("Plain files are never asked about", state.overlay)

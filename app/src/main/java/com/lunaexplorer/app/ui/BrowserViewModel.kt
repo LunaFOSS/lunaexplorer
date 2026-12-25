@@ -48,6 +48,7 @@ import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 
 class BrowserViewModel(application: Application, private val graph: AppGraph,
     private val pickerLocationAllowed: ((NodeRef) -> Boolean)? = null) : AndroidViewModel(application) {
@@ -167,6 +168,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     }
     private val flats = HashMap<String, FlatSession>()
     private val flat: FlatSession? get() = flats[_state.value.activeTabId]
+    internal fun tabShowsResults(tabId: String): Boolean = flats[tabId]?.showing == true
 
     /** Rows the sessions behind the front tab may hold between them. A test lowers it. */
     internal var backgroundRows = 400_000
@@ -487,7 +489,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     fun browseArchive(
         entry: Entry,
         password: String? = null,
-        location: Location? = (_state.value.view as? View.Folder)?.listingLocation,
+        location: Location? = if (fromExternalOpen(entry)) null else (_state.value.view as? View.Folder)?.listingLocation,
     ) {
         if (entry.ref.isVaultEntry) {
             showMessage("Archive browsing is unavailable inside a vault")
@@ -523,7 +525,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
                 if (password != null) settlePasswordPrompt(entry, error = null, dismiss = true)
                 // Ignore the result if the tab, folder or screen changed during loading.
                 if (origin() != from) return@launch
-                if (_state.value.view is View.VirtualFolder) parkFlatView()
+                if (fromExternalOpen(entry) || _state.value.view is View.VirtualFolder) parkFlatView()
                 navigate(
                     if (location == null) Location(listOf(Crumb(root, entry.name)))
                     else Location(location.crumbs + Crumb(root, entry.name)),
@@ -908,6 +910,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     fun lockFileVaults(id: String) = graph.fileVaults.lock(id)
 
     private fun discardFileVault(id: String) {
+        if (incomingDrop?.destination?.provider == id) dismissIncomingSave()
         val state = _state.value
         fun closed(ref: NodeRef) = ref.provider == id
         fun privateLocation(location: Location) = location.crumbs.any { closed(it.ref) }
@@ -1332,11 +1335,15 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     }
 
     fun newTab() {
-        if (_state.value.tabs.size >= 12) { showMessage("Up to 12 tabs are supported"); return }
-        val location = _state.value.location ?: return
+        val state = _state.value
+        if (state.tabs.size >= 12) { showMessage("Up to 12 tabs are supported"); return }
+        val source = state.tab ?: return
         cancelArchiveOpening()
         leaveFront()
-        val tab = BrowserTab(history = listOf(location))
+        val tab = if (state.preferences.inheritTabHistory) {
+            BrowserTab(history = source.history, index = source.index, floor = source.floor,
+                backStack = state.backStackFor(Screen.BROWSER))
+        } else BrowserTab(history = listOf(source.location))
         _state.update { it.copy(tabs = it.tabs + tab, activeTabId = tab.id,
             screen = tab.screen, backStack = tab.backStack) }
         trimBackground()
@@ -1708,11 +1715,21 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     }
 
     private var externalOpen: Job? = null
+    private var externalLaunch = 0L
     private var externalEntry: Entry? = null
     private var externalSource: NodeRef? = null
+    @Volatile private var incomingDrop: IncomingDrop? = null
+
+    private class IncomingDrop(val destination: NodeRef, release: () -> Unit) {
+        private val grant = AtomicReference<(() -> Unit)?>(release)
+        var loading: Job? = null
+        fun release() { grant.getAndSet(null)?.invoke() }
+    }
 
     private fun loadExternal(failureMessage: String, load: suspend () -> Unit) {
         externalOpen?.cancel()
+        cancelArchiveOpening()
+        dismissArchivePassword()
         externalEntry = null
         externalSource = null
         dismissIncomingSave()
@@ -1741,50 +1758,112 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         val typed = if (declared != null && entry.mimeType == "application/octet-stream") entry.copy(mimeType = declared) else entry
         externalEntry = typed.takeUnless { it.directory }
         externalSource = incoming
+        val launch = ++externalLaunch
         when {
             save -> {
                 require(!typed.directory) { "Choose a file to save" }
                 requestIncomingSave(typed)
             }
-            packages.isPackage(typed) -> showOverlay(Overlay.Package(typed))
-            opensAsArchive(typed, graph.archives) -> browseArchive(typed)
+            packages.isPackage(typed) -> showOverlay(Overlay.Package(typed, launch))
+            opensAsArchive(typed, graph.archives) -> {
+                if (_state.value.overlay != null && activeEditor?.changed != true) dismissOverlay()
+                browseArchive(typed, location = null)
+            }
             else -> when (val kind = viewerFor(typed)) {
-                ViewerKind.NONE -> showOverlay(Overlay.Opening(typed))
-                else -> showOverlay(Overlay.Viewer(typed, kind))
+                ViewerKind.NONE -> showOverlay(Overlay.Opening(typed, launch))
+                else -> showOverlay(Overlay.Viewer(typed, kind, externalLaunch = launch))
             }
         }
     }
 
     internal fun openShared(uris: List<Uri>, declaredType: String?) = loadExternal("Luna could not open the shared files") {
-        require(uris.isNotEmpty()) { "No shared files" }
-        val entries = withContext(Dispatchers.IO) {
-            uris.map { uri ->
-                val ref = graph.incoming.referenceTo(uri, declaredType)
-                graph.incoming.metadata(ref, checkReadable = false).also { entry ->
-                    require(!entry.directory && entry.mimeType != android.provider.DocumentsContract.Document.MIME_TYPE_DIR) {
-                        "Choose files to save"
-                    }
-                }
-            }
-        }
+        val entries = incomingEntries(uris, declaredType)
         _state.update { it.copy(saveIncoming = entries) }
     }
 
-    internal fun canSaveIncoming(entry: Entry): Boolean = entry == externalEntry
+    private suspend fun incomingEntries(uris: List<Uri>, declaredType: String?) = withContext(Dispatchers.IO) {
+        require(uris.isNotEmpty()) { "No shared files" }
+        uris.map { uri ->
+            ensureActive()
+            val ref = graph.incoming.referenceTo(uri, declaredType)
+            graph.incoming.metadata(ref, checkReadable = false).also { entry ->
+                require(!entry.directory && entry.mimeType != android.provider.DocumentsContract.Document.MIME_TYPE_DIR &&
+                    entry.mimeType != "inode/directory") {
+                    "Choose files to save"
+                }
+            }
+        }
+    }
+
+    internal fun importDrop(uris: List<Uri>, destination: NodeRef, release: () -> Unit) {
+        if (pickerLocationAllowed != null || incomingDrop != null || externalOpen?.isActive == true ||
+            _state.value.saveIncoming.isNotEmpty()) {
+            release()
+            return
+        }
+        val drop = IncomingDrop(destination, release)
+        incomingDrop = drop
+        val job = viewModelScope.launch {
+            try {
+                require(uris.all { it.scheme == "content" && !it.authority.isNullOrEmpty() }) { "Choose files to save" }
+                check(!destination.isVaultEntry || destination.provider in graph.fileVaults.unlocked.value) { "Vault locked" }
+                val folder = requireNotNull(files.folderForSaving(destination)) { "This folder is read-only" }
+                val label = files.shownPathOf(destination) ?: folder.name
+                val entries = incomingEntries(uris, null)
+                ensureActive()
+                check(!destination.isVaultEntry || destination.provider in graph.fileVaults.unlocked.value) { "Vault locked" }
+                if (incomingDrop === drop) {
+                    _state.update { it.copy(saveIncoming = entries, incomingDropDestination = folder to label) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                ensureActive()
+                if (incomingDrop === drop) {
+                    incomingDrop = null
+                    drop.release()
+                    showMessage(when (error) {
+                        is IllegalArgumentException -> "Choose readable files and a writable folder"
+                        else -> "Could not open the dropped files or destination"
+                    })
+                }
+            }
+        }
+        drop.loading = job
+        job.invokeOnCompletion { if (it != null) drop.release() }
+    }
+
+    // A file URI can resolve to the same local file as a row in the previous listing.
+    private fun fromExternalOpen(entry: Entry) = entry.ref.provider == graph.incoming.id || entry === externalEntry
+
+    internal fun canSaveIncoming(entry: Entry): Boolean = entry == externalEntry && fromExternalOpen(entry)
 
     internal fun requestIncomingSave(entry: Entry) {
         if (canSaveIncoming(entry)) _state.update { it.copy(saveIncoming = listOf(entry)) }
     }
 
-    internal fun dismissIncomingSave() { _state.update { it.copy(saveIncoming = emptyList()) } }
+    internal fun dismissIncomingSave() {
+        val drop = incomingDrop
+        incomingDrop = null
+        _state.update { it.copy(saveIncoming = emptyList(), incomingDropDestination = null) }
+        drop?.loading?.cancel()
+        drop?.release()
+    }
+
+    override fun onCleared() {
+        incomingDrop?.release()
+        super.onCleared()
+    }
 
     internal suspend fun saveIncoming(entries: List<Entry>, folder: NodeRef, names: List<String>, vaultConfirmed: Boolean): String {
-        require(entries.isNotEmpty() && entries == _state.value.saveIncoming && entries.size == names.size) {
+        val drop = incomingDrop
+        require(entries.isNotEmpty() && entries == _state.value.saveIncoming && entries.size == names.size &&
+            (drop == null || drop.destination == folder)) {
             "Open the shared files again"
         }
         names.forEach(::validateName)
         val sources = entries.zip(names) { entry, name ->
-            entry.copy(ref = if (canSaveIncoming(entry)) requireNotNull(externalSource) else entry.ref, name = name)
+            entry.copy(ref = if (drop == null && canSaveIncoming(entry)) requireNotNull(externalSource) else entry.ref, name = name)
         }
         require(!folder.isVaultEntry || vaultConfirmed) { "Confirm the transfer into the vault" }
         requireNotNull(files.folderForSaving(folder)) { "This folder is read-only" }
@@ -1792,10 +1871,16 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
             (graph.providers.provider(folder) as? PathAddressable)?.pathOf(folder)?.let(graph.incoming::ownsDirectory) == true
         }
         require(!staging) { "Choose a folder outside Luna’s temporary files" }
-        val name = names.singleOrNull()
-        val request = OperationRequest(type = OperationType.COPY, destination = folder, name = name, vaultConfirmed = vaultConfirmed)
-        val title = if (name != null) "Save $name" else "Save ${names.size} files"
-        graph.incoming.withQueuedCopies(sources, graph.database::pendingSources) { staged ->
+        val vault = folder.provider.takeIf { folder.isVaultEntry }
+        // The vault input already holds the chosen name for this unlock session.
+        val name = names.singleOrNull().takeIf { vault == null }
+        val request = OperationRequest(type = OperationType.COPY, destination = folder, name = name, vaultConfirmed = vaultConfirmed,
+            retryVaults = setOfNotNull(vault))
+        val title = if (vault != null) "Vault operation" else if (name != null) "Save $name" else "Save ${names.size} files"
+        val enqueue: suspend (List<NodeRef>) -> Unit = { staged ->
+            currentCoroutineContext().ensureActive()
+            check(drop == null || incomingDrop === drop) { "Drop cancelled" }
+            check(vault == null || vault in graph.fileVaults.unlocked.value) { "Vault locked" }
             try {
                 graph.queue.enqueue(request.copy(sources = staged), title)
             } catch (cancelled: CancellationException) {
@@ -1805,6 +1890,12 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
                 if (graph.database.request(request.id) == null) throw error
             }
         }
+        if (vault != null) {
+            graph.vaultIncomingInputs.withQueuedCopies(sources, vault, graph.database::pendingSources, enqueue)
+        } else {
+            graph.incoming.withQueuedCopies(sources, graph.database::pendingSources, enqueue)
+        }
+        drop?.release()
         return request.id
     }
 
@@ -1979,6 +2070,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     }
 
     fun siblingsOf(entry: Entry, predicate: (Entry) -> Boolean): List<Entry> {
+        if (fromExternalOpen(entry)) return listOf(entry)
         val shown = _state.value.entries.filter { !it.directory && predicate(it) }
         return if (shown.any { it.ref == entry.ref }) shown else listOf(entry)
     }
@@ -2013,14 +2105,16 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     }
 
     fun beginDrag(entry: Entry): List<Entry> {
-        if (entry.ref !in _state.value.selected) {
-            _state.update { it.copy(selected = it.selected + entry.ref) }
-        }
         val state = _state.value
+        val selected = if (entry.ref in state.selected) state.selected else state.selected + entry.ref
+        val entries = state.entries.filter { it.ref in selected }
+        // A disappearing vault row must never turn a mixed drag into a public one.
+        if (entries.size != selected.size || entries.none { it.ref == entry.ref }) return emptyList()
+        if (selected !== state.selected) _state.update { it.copy(selected = selected) }
         val virtual = state.view as? View.VirtualFolder
-        dragOrigin = if (virtual == null) state.listingRef else state.selectedEntries
+        dragOrigin = if (virtual == null) state.listingRef else entries
             .map { virtual.matches[it.ref]?.parent }.distinct().singleOrNull()
-        return state.selectedEntries
+        return entries
     }
 
     fun dropOnto(entries: List<Entry>, destination: NodeRef, title: String) {
@@ -2311,10 +2405,6 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
 
     fun insideArchive(): Boolean = _state.value.let { it.view !is View.VirtualFolder && it.location?.ref?.provider == graph.insideArchives.id }
 
-    /** Checks the clipboard rather than the current folder: by paste time the user has left the archive. */
-    fun carryingArchiveMembers(): Boolean =
-        _state.value.clipboard?.entries?.any { it.ref.provider == graph.insideArchives.id } == true
-
     fun runInBackground(block: suspend () -> Unit) { viewModelScope.launch { block() } }
 
     private val revealed = mutableSetOf<String>()
@@ -2538,8 +2628,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
                     withContext(Dispatchers.IO) { runCatching { publishShortcuts(snapshot.recent) } }
                 }
                 // Pickers read the served folders from the saved session, so tell them after the save.
-                if (snapshot.preferences.servedFolders != served) {
-                    served = snapshot.preferences.servedFolders
+                val roots = LunaDocumentsProvider.publishedFolders(snapshot)
+                if (roots != served) {
+                    served = roots
                     withContext(Dispatchers.IO) { runCatching { LunaDocumentsProvider.rootsChanged(getApplication()) } }
                 }
             }

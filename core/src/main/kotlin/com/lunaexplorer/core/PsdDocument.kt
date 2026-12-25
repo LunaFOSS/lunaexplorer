@@ -148,6 +148,25 @@ class PsdDocument private constructor(
             ?.displayPreview(checkCancelled)
     }
 
+    fun withRenderedRows(layers: List<PsdLayer>, checkCancelled: () -> Unit,
+        write: (readRows: (first: Int, count: Int) -> IntArray) -> Unit) {
+        checkCancelled()
+        val original = layers == this.layers || renameEditsAllowed(layers)
+        val writable = !original && editsAllowed(layers)
+        check(original || writable || layerPreviewAllowed(layers)) { "These PSD layers cannot be previewed" }
+        val reorder = writable && orderChanged(layers)
+        PsdStripCache().use { strips ->
+            write { first, count ->
+                checkCancelled()
+                require(first in 0 until height && count in 1..(height - first) && count.toLong() * width <= MAX_TILE_PIXELS)
+                val area = PsdRenderArea(0, first, width, first + count, 1)
+                val saved = if (original) renderComposite(area, checkCancelled) else null
+                saved?.argb ?: layerPreview?.renderRegion(layers, area, checkCancelled, reorder, strips)
+                    ?.displayPreview(checkCancelled)?.argb ?: throw IOException("Full-resolution preview unavailable")
+            }
+        }
+    }
+
     /** The caller owns the empty scratch channel and keeps it open after a successful cache. */
     @Synchronized fun prepareCompositeCache(channel: SeekableByteChannel, checkCancelled: () -> Unit = {}): Boolean {
         if (!benefitsFromCompositeCache) return false

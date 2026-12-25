@@ -31,12 +31,18 @@ import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import java.io.IOException
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
 
+internal enum class ZoomImageFailure { MEMORY, LIMIT, UNAVAILABLE }
+
 internal class ZoomImageDetail(
     val size: IntSize,
+    // A failure observer opts in to one delayed retry for I/O errors.
+    val onFailure: ((ZoomImageFailure?) -> Unit)? = null,
+    val isRenderLimit: (Exception) -> Boolean = { false },
     val read: suspend (area: IntRect, sample: Int) -> ImageBitmap?,
 ) {
     init { require(size.width > 0 && size.height > 0) }
@@ -90,30 +96,69 @@ internal fun ZoomImageSurface(picture: Painter, description: String?, detail: Zo
         }
     }
     var ready by remember(detail) { mutableStateOf(emptyMap<ZoomImageTile, ImageBitmap>()) }
+    val failures = remember(detail) { mutableMapOf<ZoomImageTile, ZoomImageFailure>() }
     LaunchedEffect(detail, requested) {
         if (detail == null) return@LaunchedEffect
-        ready = requested.mapNotNull { tile -> cache.get(tile)?.let { tile to it } }.toMap()
-        if (ready.size == requested.size) return@LaunchedEffect
+        fun reportFailures() {
+            detail.onFailure?.invoke(when {
+                failures.containsValue(ZoomImageFailure.MEMORY) -> ZoomImageFailure.MEMORY
+                failures.containsValue(ZoomImageFailure.LIMIT) -> ZoomImageFailure.LIMIT
+                failures.isNotEmpty() -> ZoomImageFailure.UNAVAILABLE
+                else -> null
+            })
+        }
+        // Panning past a failed tile or fitting the image clears its warning and allows a fresh read on return.
+        if (failures.isNotEmpty()) failures.keys.retainAll(requested.toSet())
+        reportFailures()
+        ready = requested.mapNotNull { tile -> (cache.get(tile) ?: ready[tile])?.let { tile to it } }.toMap()
+        if (ready.size + failures.size == requested.size) return@LaunchedEffect
         delay(48)
-        for (tile in requested) {
-            if (tile in ready) continue
-            val bitmap = try {
-                detail.read(tile.readArea(detail.size), tile.sample)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
+        // An edge tile can contain just a sliver of the viewport and still take a full
+        // layer stack to render. Prioritize the center without changing the effect key on a small pan.
+        val center = Offset(viewport.bounds.width / 2f, viewport.bounds.height / 2f)
+        val loadOrder = requested.sortedBy {
+            (viewport.destination(it.area, detail.size).center - center).getDistanceSquared()
+        }
+        for (attempt in 0..1) {
+            var retry = false
+            for (tile in loadOrder) {
+                if (tile in ready || tile in failures) continue
+                val bitmap = try {
+                    detail.read(tile.readArea(detail.size), tile.sample)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    ensureActive()
+                    if (detail.isRenderLimit(error)) {
+                        failures[tile] = ZoomImageFailure.LIMIT
+                        reportFailures()
+                        continue
+                    }
+                    if (detail.onFailure != null && error is IOException && attempt == 0) {
+                        retry = true
+                        continue
+                    }
+                    null
+                } catch (_: OutOfMemoryError) {
+                    ensureActive()
+                    cache.evictAll()
+                    if (detail.onFailure != null) {
+                        failures[tile] = ZoomImageFailure.MEMORY
+                        reportFailures()
+                    }
+                    return@LaunchedEffect
+                }
                 ensureActive()
-                null
-            } catch (_: OutOfMemoryError) {
-                ensureActive()
-                cache.evictAll()
-                return@LaunchedEffect
+                if (bitmap != null) {
+                    cache.put(tile, bitmap)
+                    ready = ready + (tile to bitmap)
+                } else if (detail.onFailure != null) {
+                    failures[tile] = ZoomImageFailure.UNAVAILABLE
+                    reportFailures()
+                }
             }
-            ensureActive()
-            if (bitmap != null) {
-                cache.put(tile, bitmap)
-                ready = ready + (tile to bitmap)
-            }
+            if (!retry) break
+            delay(180)
         }
     }
     val modifier = Modifier.fillMaxSize().then(

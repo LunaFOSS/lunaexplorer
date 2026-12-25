@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.storage.webdav
 
+import com.lunaexplorer.app.storage.NetworkDocumentRoot
 import com.lunaexplorer.app.storage.cryptomator.WebDavCertificate
 import com.lunaexplorer.app.storage.cryptomator.WebDavCertificateException
 import com.lunaexplorer.app.storage.cryptomator.validSegment
@@ -40,6 +41,17 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+
+internal fun webDavDocumentRoot(accounts: List<WebDavAccount>, ref: NodeRef): NetworkDocumentRoot? {
+    val id = ref.key.substringBefore(':')
+    val account = accounts.singleOrNull { it.id == id } ?: return null
+    if (account.validationError() != null) return null
+    val scope = account.scope()
+    val prefix = "$id:$scope:"
+    return NetworkDocumentRoot.scoped(ref, listOf(scope), account.username.isNotEmpty(), canWrite = false) {
+        if (it.key.startsWith(prefix)) it.key.substring(prefix.length) else null
+    }
+}
 
 internal class WebDavStorageProvider(
     private val accounts: () -> List<WebDavAccount>,

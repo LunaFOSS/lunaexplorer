@@ -8,6 +8,8 @@ import java.nio.channels.FileChannel
 import java.nio.channels.SeekableByteChannel
 
 internal abstract class PsdSource(val size: Int) {
+    open val packedReadAhead: Int get() = 0
+
     abstract operator fun get(position: Int): Byte
 
     abstract fun read(position: Int, bytes: ByteArray, offset: Int, length: Int)
@@ -54,6 +56,7 @@ internal class PsdMemorySource(private val bytes: ByteArray) : PsdSource(bytes.s
 
 internal class PsdChannelSource(private val channel: SeekableByteChannel) : PsdSource(channel.psdSize()) {
     private val cache = ByteArray(8192)
+    override val packedReadAhead = if (channel is FileChannel) cache.size else 0
     private var start = 0
     private var end = 0
 

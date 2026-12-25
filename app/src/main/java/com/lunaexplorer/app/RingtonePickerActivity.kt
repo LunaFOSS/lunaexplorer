@@ -318,26 +318,13 @@ class RingtonePickerActivity : FragmentActivity() {
         overview.windowFocusChanged(hasFocus)
     }
 
-    override fun onUserLeaveHint() {
-        overview.leaving(true)
-        if (::appScreenLock.isInitialized) appScreenLock.leaving()
-        super.onUserLeaveHint()
-    }
-
     override fun onPause() {
-        overview.leaving(true)
         preview?.cancel()
         super.onPause()
     }
 
-    override fun onResume() {
-        super.onResume()
-        overview.leaving(false)
-    }
-
     @androidx.annotation.RequiresApi(29)
     override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
-        overview.leaving(!isTopResumedActivity)
         if (::appScreenLock.isInitialized) appScreenLock.topResumed(isTopResumedActivity)
         super.onTopResumedActivityChanged(isTopResumedActivity)
     }

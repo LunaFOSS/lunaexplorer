@@ -46,11 +46,12 @@ sealed interface Overlay {
     data class FileConversion(val entry: Entry, val reduce: Boolean = false) : Overlay
     data class VersionHistory(val ref: NodeRef, val title: String, val hiddenFiles: Boolean = false) : Overlay
     data class CompareFolders(val left: NodeRef, val leftPath: String, val right: NodeRef? = null, val rightPath: String = "") : Overlay
-    data class Viewer(val entry: Entry, val kind: ViewerKind, val initialPage: Int = 0) : Overlay
-    data class Package(val entry: Entry) : Overlay
+    // StateFlow would otherwise conflate two intents handing over the same file.
+    data class Viewer(val entry: Entry, val kind: ViewerKind, val initialPage: Int = 0, val externalLaunch: Long = 0) : Overlay
+    data class Package(val entry: Entry, val externalLaunch: Long = 0) : Overlay
+    data class Opening(val entry: Entry, val externalLaunch: Long = 0) : Overlay
     data class Install(val entry: Entry) : Overlay
     data class Manifest(val entry: Entry) : Overlay
-    data class Opening(val entry: Entry) : Overlay
     data class ArchivePassword(
         val entry: Entry,
         val title: String,

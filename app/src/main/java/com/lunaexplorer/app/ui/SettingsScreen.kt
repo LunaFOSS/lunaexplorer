@@ -223,7 +223,7 @@ internal fun SettingsScreen(
                                 VaultSettings(preferences, viewModel, onChange, location, ::navigate)
                             } else key(vaultKind) { RemoteVaultSettings(vaultKind, viewModel, onDismiss) }
                             SettingsPage.OPEN_WITH -> OpenWithLunaSettings(state, viewModel.bookmarks, onChange)
-                            SettingsPage.DOCUMENTS -> DocumentProviderSettings(preferences, viewModel, onChange)
+                            SettingsPage.DOCUMENTS -> DocumentProviderSettings(state, viewModel, onChange)
                             SettingsPage.CREDENTIALS -> if (location.networkCredentials) {
                                 NetworkCredentialEntries(state, viewModel, actions,
                                     editSmb = { editing = it to false }, editB2 = { editingB2 = it to false },

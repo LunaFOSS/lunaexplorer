@@ -35,6 +35,7 @@ import com.lunaexplorer.app.storage.SystemProbe
 import com.lunaexplorer.app.storage.ThumbnailLoader
 import com.lunaexplorer.app.storage.VaultShares
 import com.lunaexplorer.app.storage.VaultSubtitleInputs
+import com.lunaexplorer.app.storage.VaultIncomingInputs
 import com.lunaexplorer.app.storage.VaultKeys
 import com.lunaexplorer.app.storage.VirtualFolderIndex
 import com.lunaexplorer.app.storage.b2.B2Account
@@ -149,13 +150,16 @@ class AppGraph(
     private val assistedLocal = AssistedLocalProvider(local, application.packageName) { shizuku.files }
     internal val clipFiles = ClipFiles(File(application.filesDir, "video-clips"), probe)
     internal val vaultSubtitleInputs = VaultSubtitleInputs { it in fileVaults.unlocked.value }
+    internal val vaultIncomingInputs = VaultIncomingInputs(File(application.cacheDir, "vault-incoming"), incoming) {
+        it in fileVaults.unlocked.value && fileVaults.withinAccessDeadline()
+    }
     internal val vaultImageInputs = MemoryOperationInputs("${VAULT_PROVIDER_PREFIX}image-inputs", "Image") { it in fileVaults.unlocked.value }
     internal val vaultChecksumInputs = MemoryOperationInputs("${VAULT_PROVIDER_PREFIX}checksum-inputs", "Checksum manifest") {
         it in fileVaults.unlocked.value
     }
     internal val settingsExportInputs = MemoryOperationInputs("settings-export-inputs", "Settings")
     val providers: ProviderRegistry = ProviderRegistry(listOf(assistedLocal, saf, insideArchives, smb, b2, b2.versionFiles, ftp, sftp, webDav, incoming,
-        clipFiles.provider, vaultSubtitleInputs, vaultImageInputs, vaultChecksumInputs, settingsExportInputs))
+        clipFiles.provider, vaultSubtitleInputs, vaultIncomingInputs, vaultImageInputs, vaultChecksumInputs, settingsExportInputs))
     internal val virtualIndex = VirtualFolderIndex(application, providers)
     @Volatile internal var virtualSourceProviders = emptySet<String>()
     internal val virtualFolderChanges = Channel<Set<NodeRef>>(Channel.UNLIMITED)
@@ -169,6 +173,7 @@ class AppGraph(
     val queue = OperationQueue(application, database) {
         incoming.discardFinishedCopies(database::pendingSources)
         vaultSubtitleInputs.discardFinished(database::pendingSources)
+        vaultIncomingInputs.discardFinished(database::pendingSources)
         vaultImageInputs.discardFinished(database::pendingSources)
         vaultChecksumInputs.discardFinished(database::pendingSources)
         settingsExportInputs.discardFinished(database::pendingSources)
@@ -179,6 +184,7 @@ class AppGraph(
         vaultShares.revokeMount(id)
         virtualIndex.lockVault(id)
         vaultSubtitleInputs.revoke(id)
+        vaultIncomingInputs.revoke(id)
         vaultImageInputs.revoke(id)
         vaultChecksumInputs.revoke(id)
         queue.closeVault(id)

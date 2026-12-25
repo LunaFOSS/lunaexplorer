@@ -30,6 +30,24 @@ import java.io.RandomAccessFile
 @Config(sdk = [35], application = LunaApplication::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class PsdViewerTest : RobolectricBrowserUiTest() {
+    @Test fun largePngReportsProgressAndKeepsTheWholeCanvas() {
+        val document = PsdDocument.read(psd(listOf(Layer("Paint"), Layer("Background")),
+            savedComposite = false, width = 2560, height = 1200))
+        val changes = document.layers.map { it.copy(visible = it.name == "Paint") }
+        val progress = mutableListOf<Int>()
+        val output = ByteArrayOutputStream()
+        writePsdPng(document, changes, true, output, {}) { progress.add(it) }
+        assertEquals(0, progress.first())
+        assertTrue(progress.any { it in 1..99 })
+        assertTrue(progress.zipWithNext().all { (a, b) -> a < b })
+        assertEquals(100, progress.last())
+        val png = BitmapFactory.decodeByteArray(output.toByteArray(), 0, output.size())
+        assertEquals(2560, png.width)
+        assertEquals(1200, png.height)
+        assertEquals(0xffff0000.toInt(), png.getPixel(0, 0))
+        assertEquals(0, png.getPixel(2559, 1199))
+    }
+
     @Test fun opensA300MegapixelPsb() {
         val width = 20_000
         val height = 15_000
@@ -412,7 +430,8 @@ class PsdViewerTest : RobolectricBrowserUiTest() {
     private fun singleLayerPsd(name: String = "Paint", extraResource: Boolean = false) =
         psd(listOf(Layer(name)), extraResource)
 
-    private fun psd(layers: List<Layer>, extraResource: Boolean = false, savedComposite: Boolean = true): ByteArray {
+    private fun psd(layers: List<Layer>, extraResource: Boolean = false, savedComposite: Boolean = true,
+        width: Int = 2, height: Int = 1): ByteArray {
         val records = layers.asReversed()
         val layer = data {
             writeShort(records.size)
@@ -459,8 +478,8 @@ class PsdViewerTest : RobolectricBrowserUiTest() {
             writeShort(1)
             write(ByteArray(6))
             writeShort(3)
-            writeInt(1)
-            writeInt(2)
+            writeInt(height)
+            writeInt(width)
             writeShort(8)
             writeShort(3)
             writeInt(0)

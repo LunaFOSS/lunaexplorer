@@ -13,6 +13,26 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SettingsInputTest {
+    @Test fun `disabling tab history inheritance survives export import and restart`() {
+        val current = TransferSource()
+        val selected = setOf("advanced.inheritTabHistory")
+        val source = TransferSource(preferences = Preferences(inheritTabHistory = false))
+        val document = TransferCodec.export(source, selected, "test", 0)
+        val imported = SettingsPreviewer.apply(SettingsPreviewer.of(document, current), current, selected).source
+        val reopened = SessionCodec.decode(SessionCodec.encode(BrowserState(preferences = imported.preferences)))
+        assertFalse(reopened.preferences.inheritTabHistory)
+    }
+
+    @Test fun `opening system Files in a new window survives export import and restart`() {
+        val current = TransferSource()
+        val selected = setOf("advanced.newSystemFilesWindow")
+        val source = TransferSource(preferences = Preferences(newSystemFilesWindow = true))
+        val document = TransferCodec.export(source, selected, "test", 0)
+        val imported = SettingsPreviewer.apply(SettingsPreviewer.of(document, current), current, selected).source
+        val reopened = SessionCodec.decode(SessionCodec.encode(BrowserState(preferences = imported.preferences)))
+        assertTrue(reopened.preferences.newSystemFilesWindow)
+    }
+
     @Test fun `overwrite preselection survives export import and restart`() {
         val selected = setOf("advanced.overwriteDeleteDefault")
         val source = TransferSource(preferences = Preferences(overwriteDeleteDefault = OverwriteDeleteDefault.EVERYWHERE))

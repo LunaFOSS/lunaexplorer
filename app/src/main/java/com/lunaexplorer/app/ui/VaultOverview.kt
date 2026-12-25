@@ -4,10 +4,13 @@ import android.app.Activity
 import android.app.Dialog
 import android.graphics.drawable.ColorDrawable
 import android.os.Build
+import android.view.Gravity
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.WindowManager.LayoutParams
 import android.view.inspector.WindowInspector
+import android.widget.Button
+import android.widget.FrameLayout
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -18,9 +21,12 @@ internal class VaultOverview(private val activity: Activity) {
     private var secure = false
     private var appLockEnabled = false
     private var appLocked = false
+    private var unlock: (() -> Unit)? = null
+    private var unlockButton: Button? = null
     private var showingPipVideo = false
     private var privateDialogs = 0
     private var leaving = false
+    private var inactive = false
     private var hadFocus = false
     private var unfocused = false
     private var snapshotsBlocked: Boolean? = null
@@ -65,10 +71,11 @@ internal class VaultOverview(private val activity: Activity) {
         update()
     }
 
-    fun appLock(enabled: Boolean, locked: Boolean) {
-        if (appLockEnabled == enabled && appLocked == locked) return
+    fun appLock(enabled: Boolean, locked: Boolean, onUnlock: (() -> Unit)? = null) {
+        if (appLockEnabled == enabled && appLocked == locked && unlock === onUnlock) return
         appLockEnabled = enabled
         appLocked = locked
+        unlock = onUnlock
         update()
     }
 
@@ -82,8 +89,15 @@ internal class VaultOverview(private val activity: Activity) {
     }
 
     fun leaving(value: Boolean) {
+        if (leaving == value) return
         leaving = value
         if (!value) unfocused = false
+        update()
+    }
+
+    fun inactive(value: Boolean) {
+        if (inactive == value) return
+        inactive = value
         update()
     }
 
@@ -105,7 +119,8 @@ internal class VaultOverview(private val activity: Activity) {
     }
 
     private fun update() {
-        val protect = appLockEnabled || browser == true || privateDialogs > 0 || leaving && snapshotsBlocked == true
+        val privateContent = browser == true || privateDialogs > 0
+        val protect = appLockEnabled || privateContent || leaving && snapshotsBlocked == true
         if (browser == null && snapshotsBlocked == null && !protect) return
         if (protect != snapshotsBlocked) {
             if (Build.VERSION.SDK_INT >= 33) activity.setRecentsScreenshotEnabled(!protect)
@@ -118,7 +133,8 @@ internal class VaultOverview(private val activity: Activity) {
                 watched.toList().forEach(::unwatch)
             }
         }
-        val hide = appLocked || protect && (leaving || unfocused)
+        // An unlocked folder can remain visible without focus while its Recents snapshot stays blocked.
+        val hide = appLocked || protect && leaving || privateContent && (inactive || unfocused)
         val window = activity.window
         val flag = LayoutParams.FLAG_SECURE
         val blockScreenshots = secure || hide
@@ -128,9 +144,11 @@ internal class VaultOverview(private val activity: Activity) {
         if (!hide || showingPipVideo && activity.isInPictureInPictureMode) {
             cover?.dismiss()
             cover = null
+            unlockButton = null
         } else if (cover == null && !activity.isFinishing && !activity.isDestroyed) {
             // Overview can animate the live task before switching to the saved snapshot.
             val dialog = Dialog(activity, android.R.style.Theme_Material_NoActionBar_Fullscreen)
+            dialog.setCancelable(false)
             dialog.window!!.apply {
                 setBackgroundDrawable(ColorDrawable(activity.getColor(R.color.luna_window_background)))
                 addFlags(LayoutParams.FLAG_NOT_FOCUSABLE or LayoutParams.FLAG_SECURE)
@@ -145,9 +163,27 @@ internal class VaultOverview(private val activity: Activity) {
     }
 
     private fun coverTouchPolicy() {
-        val window = cover?.window ?: return
-        val mask = LayoutParams.FLAG_NOT_TOUCHABLE
-        val flags = if (appLocked) 0 else mask
+        val dialog = cover ?: return
+        val window = dialog.window ?: return
+        val actionable = appLocked && unlock != null
+        if (actionable && unlockButton == null) {
+            val button = Button(dialog.context).apply {
+                setText(R.string.unlock_luna)
+                isAllCaps = false
+                setOnClickListener { unlock?.invoke() }
+            }
+            unlockButton = button
+            dialog.setContentView(FrameLayout(dialog.context).apply {
+                addView(button, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+            })
+        }
+        unlockButton?.visibility = if (actionable) View.VISIBLE else View.GONE
+        val mask = LayoutParams.FLAG_NOT_TOUCHABLE or LayoutParams.FLAG_NOT_FOCUSABLE
+        val flags = when {
+            actionable -> 0
+            appLocked -> LayoutParams.FLAG_NOT_FOCUSABLE
+            else -> mask
+        }
         if (window.attributes.flags and mask != flags) window.setFlags(flags, mask)
     }
 
@@ -158,6 +194,8 @@ internal class VaultOverview(private val activity: Activity) {
         unfocused = false
         cover?.dismiss()
         cover = null
+        unlockButton = null
+        unlock = null
     }
 }
 

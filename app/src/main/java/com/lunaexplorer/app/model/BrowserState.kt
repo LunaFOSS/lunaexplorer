@@ -104,6 +104,7 @@ data class BrowserState(
     val deleteCheck: DeleteCheck? = null,
     val vaultShare: List<Entry>? = null,
     val saveIncoming: List<Entry> = emptyList(),
+    val incomingDropDestination: Pair<Entry, String>? = null,
     val operations: List<QueueItem> = emptyList(),
     val moreOperationHistory: Boolean = false,
     val queueFocus: String? = null,

@@ -3,6 +3,7 @@ package com.lunaexplorer.app.ui
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.Crumb
 import com.lunaexplorer.app.model.Location
+import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.View
 import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -133,6 +135,72 @@ class FolderNavigationTest {
 
         assertEquals(Location(listOf(Crumb(second, "folder2"))), state.location)
         arrived(second)
+    }
+
+    @Test fun `new tabs inherit back and forward history and can branch independently`() {
+        browsing()
+        open(second)
+        arrived(second)
+        open(child)
+        arrived(child)
+        viewModel.back()
+        arrived(second)
+        val original = state.tab!!
+
+        viewModel.newTab()
+        arrived(second)
+        assertTrue(state.activeTabId != original.id)
+        viewModel.forward()
+        arrived(child)
+        viewModel.back()
+        arrived(second)
+        viewModel.back()
+        arrived(memory.root)
+        open(first)
+        arrived(first)
+
+        viewModel.selectTab(original.id)
+        arrived(second)
+        viewModel.forward()
+        arrived(child)
+    }
+
+    @Test fun `back in a new tab respects the folder opened from Home`() {
+        browsing()
+        viewModel.showScreen(Screen.HOME)
+        viewModel.navigate(Location(home.crumbs + Crumb(second, "folder2")))
+        arrived(second)
+        open(child)
+        arrived(child)
+        val original = state.activeTabId
+
+        viewModel.newTab()
+        arrived(child)
+        viewModel.back()
+        arrived(second)
+        viewModel.back()
+        assertEquals(Screen.HOME, state.screen)
+
+        viewModel.selectTab(original)
+        arrived(child)
+        assertEquals(Screen.BROWSER, state.screen)
+    }
+
+    @Test fun `turning off history inheritance starts a new tab at the current folder only`() {
+        browsing()
+        open(second)
+        arrived(second)
+        viewModel.setPreferences(state.preferences.copy(inheritTabHistory = false))
+        val original = state.tab!!
+
+        viewModel.newTab()
+        arrived(second)
+        assertEquals(listOf(original.location), state.tab!!.history)
+        assertFalse(viewModel.canGoBack())
+
+        viewModel.selectTab(original.id)
+        viewModel.back()
+        arrived(memory.root)
     }
 
     @Test fun `rows retained while switching tabs keep their original parent`() {

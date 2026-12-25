@@ -119,16 +119,17 @@ object DeviceStorage {
         return if (text.contains("usb") || text.contains("otg")) RootKind.USB else RootKind.SD_CARD
     }
 
-    fun systemBrowseIntents(context: Context, absolutePath: String?): List<Intent> =
-        browseIntents(absolutePath).flatMap { aimedAtSystemBrowser(context, it) }
-
-    private fun browseIntents(absolutePath: String?): List<Intent> = buildList {
-        externalDocumentId(absolutePath)?.let {
-            add(Intent(Intent.ACTION_VIEW)
-                .setDataAndType(DocumentsContract.buildDocumentUri(EXTERNAL_AUTHORITY, it), DocumentsContract.Document.MIME_TYPE_DIR)
-                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+    fun systemBrowseIntents(context: Context, absolutePath: String?, newWindow: Boolean = false): List<Intent> = buildList {
+        val directory = DocumentsContract.Document.MIME_TYPE_DIR
+        val fallback = Intent(Intent.ACTION_VIEW).setType(directory)
+        if (newWindow) fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+        externalDocumentUri(context, absolutePath, forSystemBrowser = true)?.let { uri ->
+            // DocumentsUI reads ACTION_VIEW data using its own storage access.
+            fallback.putExtra(DocumentsContract.EXTRA_INITIAL_URI, uri)
+            addAll(aimedAtSystemBrowser(context, Intent(fallback).setDataAndType(uri, directory)))
         }
-        add(Intent(Intent.ACTION_VIEW).setType(DocumentsContract.Document.MIME_TYPE_DIR))
+        // Some system browsers accept only a directory MIME type. Keep the initial location.
+        addAll(aimedAtSystemBrowser(context, fallback))
         // ACTION_OPEN_DOCUMENT_TREE is left to the caller: its result handler has to persist the grant.
     }
 
@@ -148,13 +149,13 @@ object DeviceStorage {
         return listOf(Intent(intent).setComponent(ComponentName(best.activityInfo.packageName, best.activityInfo.name)))
     }
 
-    fun pickerIntent(absolutePath: String?): Intent {
+    fun pickerIntent(context: Context, absolutePath: String?, forSystemBrowser: Boolean = false): Intent {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
             Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
                 Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
-        externalDocumentId(absolutePath)?.let {
+        externalDocumentUri(context, absolutePath, forSystemBrowser)?.let {
             // EXTRA_INITIAL_URI requires a document URI; a tree-only URI is ignored by the picker.
-            intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, DocumentsContract.buildDocumentUri(EXTERNAL_AUTHORITY, it))
+            intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, it)
         }
         return intent
     }
@@ -177,12 +178,29 @@ object DeviceStorage {
         return File(base, relative)
     }
 
-    private fun externalDocumentId(absolutePath: String?): String? {
-        val primary = runCatching { Environment.getExternalStorageDirectory()?.canonicalPath }.getOrNull() ?: return null
-        val raw = absolutePath ?: return "primary:"
-        val path = runCatching { File(raw).canonicalPath }.getOrDefault(raw)
-        if (path == primary) return "primary:"
-        if (!path.startsWith("$primary/")) return null
-        return "primary:${path.removePrefix("$primary/")}"
+    private fun externalDocumentUri(context: Context, absolutePath: String?, forSystemBrowser: Boolean): Uri? {
+        val id = externalDocumentId(absolutePath) { volumes(context, includeDeviceRoot = false) } ?: return null
+        // Files can silently drop a request for the volume's Android/data folder.
+        val target = if (forSystemBrowser && id.substringAfter(':') == "Android/data") id.substringBeforeLast('/') else id
+        return DocumentsContract.buildDocumentUri(EXTERNAL_AUTHORITY, target)
+    }
+
+    internal fun externalDocumentId(absolutePath: String?, mountedVolumes: () -> List<LocalRoot>): String? {
+        if (absolutePath == null) return "primary:"
+        if (!File(absolutePath).isAbsolute) return null
+        // Resolve /sdcard aliases, but keep paths that cannot be inspected by this app.
+        fun File.normalizedPath() = runCatching { canonicalPath }.getOrElse { normalize().path }
+        val path = File(absolutePath).normalizedPath()
+        fun under(root: File, id: String): String? {
+            val base = root.normalizedPath()
+            if (path == base) return "$id:"
+            if (!path.startsWith("$base/")) return null
+            return "$id:${path.removePrefix("$base/")}"
+        }
+        val primary = runCatching { Environment.getExternalStorageDirectory() }.getOrNull()
+        if (primary != null) under(primary, "primary")?.let { return it }
+        return mountedVolumes().firstNotNullOfOrNull { root ->
+            if (root.id.startsWith("volume-")) under(root.path, root.id.removePrefix("volume-")) else null
+        }
     }
 }

@@ -207,13 +207,21 @@ class SmbjConnector : SmbConnector {
                         modified = item.lastWriteTime.toEpochMillis(),
                         readOnly = attributes has FileAttributes.FILE_ATTRIBUTE_READONLY,
                         hidden = attributes has FileAttributes.FILE_ATTRIBUTE_HIDDEN,
+                        link = attributes has FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT,
                     )
                 }
         }
 
-        override fun stat(path: String): SmbItem? = onTree("stat") {
+        override fun stat(path: String): SmbItem? = stat(path, noFollow = false)
+        override fun statNoFollow(path: String): SmbItem? = stat(path, noFollow = true)
+
+        private fun stat(path: String, noFollow: Boolean): SmbItem? = onTree("stat") {
             val info = try {
-                share.getFileInformation(wire(path))
+                if (noFollow) {
+                    share.open(wire(path), EnumSet.of(AccessMask.FILE_READ_ATTRIBUTES, AccessMask.FILE_READ_EA), null,
+                        SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT))
+                        .use { it.fileInformation }
+                } else share.getFileInformation(wire(path))
             } catch (error: SMBApiException) {
                 if (error.status == NtStatus.STATUS_OBJECT_NAME_NOT_FOUND ||
                     error.status == NtStatus.STATUS_OBJECT_PATH_NOT_FOUND) return@onTree null
@@ -227,6 +235,7 @@ class SmbjConnector : SmbConnector {
                 modified = info.basicInformation.lastWriteTime.toEpochMillis(),
                 readOnly = attributes has FileAttributes.FILE_ATTRIBUTE_READONLY,
                 hidden = attributes has FileAttributes.FILE_ATTRIBUTE_HIDDEN,
+                link = attributes has FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT,
             )
         }
 

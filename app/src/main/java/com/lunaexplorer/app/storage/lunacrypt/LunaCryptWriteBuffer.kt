@@ -16,16 +16,31 @@ import javax.crypto.spec.SecretKeySpec
 
 internal class LunaCryptWriteBuffer(directory: File) : AutoCloseable {
     private val key = ByteArray(32).apply(random::nextBytes)
-    private val plaintext = ByteArray(BLOCK_BYTES)
-    private val ciphertext = ByteArray(BLOCK_BYTES + TAG_BYTES)
+    private var plaintext = EMPTY
+    private var ciphertext = EMPTY
     private val channel = try { scratch(directory) } catch (failure: Exception) { key.fill(0); throw failure }
     private var used = 0
     private var records = 0L
     var size = 0L
         private set
 
+    private fun acquireBuffers() {
+        if (plaintext.isEmpty()) {
+            plaintext = ByteArray(BLOCK_BYTES)
+            ciphertext = ByteArray(BLOCK_BYTES + TAG_BYTES)
+        }
+    }
+
+    private fun releaseBuffers() {
+        plaintext.fill(0)
+        ciphertext.fill(0)
+        plaintext = EMPTY
+        ciphertext = EMPTY
+    }
+
     fun write(bytes: ByteArray, offset: Int, length: Int) {
         require(offset >= 0 && length >= 0 && offset <= bytes.size - length)
+        if (length > 0) acquireBuffers()
         val end = offset + length
         var at = offset
         while (at < end) {
@@ -53,6 +68,7 @@ internal class LunaCryptWriteBuffer(directory: File) : AutoCloseable {
         if (used > 0) saveRecord()
         channel.position(0)
         return object : InputStream() {
+            private var closed = false
             private var remaining = size
             private var record = 0L
             private var at = 0
@@ -65,10 +81,12 @@ internal class LunaCryptWriteBuffer(directory: File) : AutoCloseable {
 
             override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
                 require(offset >= 0 && length >= 0 && offset <= bytes.size - length)
+                if (closed) throw IOException("Vault staging reader is closed")
                 checkActive()
                 if (length == 0) return 0
                 if (remaining == 0L) return -1
                 if (at == available) {
+                    acquireBuffers()
                     val count = minOf(remaining, BLOCK_BYTES.toLong()).toInt()
                     val encoded = ByteBuffer.wrap(ciphertext, 0, count + TAG_BYTES)
                     while (encoded.hasRemaining()) {
@@ -88,6 +106,13 @@ internal class LunaCryptWriteBuffer(directory: File) : AutoCloseable {
                 remaining -= count
                 return count
             }
+
+            override fun close() {
+                if (closed) return
+                closed = true
+                // A queued import may sit idle between verification and the next read.
+                releaseBuffers()
+            }
         }
     }
 
@@ -98,12 +123,12 @@ internal class LunaCryptWriteBuffer(directory: File) : AutoCloseable {
 
     override fun close() {
         key.fill(0)
-        plaintext.fill(0)
-        ciphertext.fill(0)
+        releaseBuffers()
         channel.close()
     }
 
     private companion object {
+        val EMPTY = ByteArray(0)
         const val BLOCK_BYTES = 64 * 1024
         const val TAG_BYTES = 16
         val random = SecureRandom()

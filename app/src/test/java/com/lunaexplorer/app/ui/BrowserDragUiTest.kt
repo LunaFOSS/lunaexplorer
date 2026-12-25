@@ -1,8 +1,12 @@
 package com.lunaexplorer.app.ui
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipDescription
+import android.net.Uri
 import android.os.Looper
+import android.os.PersistableBundle
+import android.view.DragAndDropPermissions
 import android.view.DragEvent
 import android.view.View as AndroidView
 import android.view.ViewGroup
@@ -11,21 +15,150 @@ import androidx.compose.ui.test.*
 import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.*
+import com.lunaexplorer.app.storage.FakeShareProvider
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.time.Duration
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.shadows.ShadowActivity
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LunaApplication::class)
 class BrowserDragUiTest : RobolectricBrowserUiTest() {
+    @Implements(Activity::class)
+    class DropActivity : ShadowActivity() {
+        var granted = true
+        val grants = mutableListOf<DropGrant>()
+
+        @Implementation fun requestDragAndDropPermissions(event: DragEvent): DragAndDropPermissions? {
+            check(event.action == DragEvent.ACTION_DROP)
+            if (!granted) return null
+            return Shadow.newInstanceOf(DragAndDropPermissions::class.java).also {
+                grants.add(Shadow.extract<DropGrant>(it))
+            }
+        }
+    }
+
+    @Implements(DragAndDropPermissions::class)
+    class DropGrant {
+        var releases = 0
+        @Implementation fun release() { releases++ }
+    }
+
+    private fun externalDrop(clip: ClipData, point: Offset): Boolean {
+        assertTrue(sendDrag(DragEvent.ACTION_DRAG_STARTED, Offset.Zero, null, clip))
+        sendDrag(DragEvent.ACTION_DRAG_LOCATION, point, null, clip)
+        val accepted = sendDrag(DragEvent.ACTION_DROP, point, null, clip)
+        sendDrag(DragEvent.ACTION_DRAG_ENDED, Offset.Zero, null, clip)
+        return accepted
+    }
+
+    @Test
+    @Config(shadows = [DropActivity::class, DropGrant::class])
+    fun externalFilesDropIntoThePointedFolderAndReleasePermissionAfterReview() {
+        awaitListing()
+        val activity = Shadow.extract<DropActivity>(compose.activity)
+        val destination = File(fixture.directory, "alpha")
+        FakeShareProvider.reset()
+        Robolectric.buildContentProvider(FakeShareProvider::class.java).create(FakeShareProvider.AUTHORITY)
+        val files = listOf("one.txt", "two.txt")
+        val uris = files.map { Uri.parse("content://${FakeShareProvider.AUTHORITY}/$it") }
+        compose.runOnUiThread {
+            for ((uri, name) in uris.zip(files)) {
+                shadowOf(compose.activity.contentResolver).registerInputStreamSupplier(uri) {
+                    ByteArrayInputStream("data:$name".toByteArray())
+                }
+            }
+        }
+        val clip = ClipData.newRawUri("files", uris.first()).apply { addItem(ClipData.Item(uris.last())) }
+        assertTrue(externalDrop(clip, centreOf("alpha")))
+        awaitText("Save 2 files")
+        assertEquals(0, activity.grants.single().releases)
+        assertFalse(File(destination, files.first()).exists())
+        compose.onNode(hasText("Save") and hasAnyAncestor(isDialog())).performClick()
+        awaitCondition("The full batch is copied to the pointed folder", 30_000) {
+            files.all { File(destination, it).isFile } && fixture.graph.database.queue.value.any { it.status == "SUCCEEDED" }
+        }
+        for (name in files) assertEquals("data:$name", File(destination, name).readText())
+        assertEquals(1, activity.grants.single().releases)
+    }
+
+    @Test
+    @Config(shadows = [DropActivity::class, DropGrant::class])
+    fun droppingOverAFileTargetsItsFolderAndCancelReleasesTheGrant() {
+        awaitListing()
+        val activity = Shadow.extract<DropActivity>(compose.activity)
+        FakeShareProvider.reset()
+        Robolectric.buildContentProvider(FakeShareProvider::class.java).create(FakeShareProvider.AUTHORITY)
+        val uri = Uri.parse("content://${FakeShareProvider.AUTHORITY}/from-elsewhere.txt")
+        compose.runOnUiThread {
+            shadowOf(compose.activity.contentResolver).registerInputStreamSupplier(uri) { ByteArrayInputStream(byteArrayOf(1)) }
+        }
+        val clip = ClipData.newRawUri("file", uri)
+        assertTrue(externalDrop(clip, centreOf("beta.txt")))
+        awaitText("Save as")
+        compose.onNode(hasText("Cancel") and hasAnyAncestor(isDialog())).performClick()
+        compose.waitForIdle()
+        assertEquals(1, activity.grants.single().releases)
+        assertTrue(fixture.graph.database.queue.value.isEmpty())
+    }
+
+    @Test
+    @Config(shadows = [DropActivity::class, DropGrant::class])
+    fun droppingOnAnInactiveTabUsesThatExactFolder() {
+        awaitListing()
+        val model = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        val original = model.state.value.activeTabId
+        val folder = File(fixture.directory, "alpha")
+        compose.runOnUiThread { model.newTab(); model.goTo(folder.absolutePath) }
+        awaitCondition("Second tab loaded the target folder", 10_000) {
+            model.state.value.activeTabId != original && model.state.value.directoryPath == folder.absolutePath &&
+                model.state.value.dropHere != null
+        }
+        val target = requireNotNull(model.state.value.dropHere).ref
+        compose.runOnUiThread { model.selectTab(original) }
+        awaitText("beta.txt")
+        FakeShareProvider.reset()
+        Robolectric.buildContentProvider(FakeShareProvider::class.java).create(FakeShareProvider.AUTHORITY)
+        val uri = Uri.parse("content://${FakeShareProvider.AUTHORITY}/on-tab.txt")
+        assertTrue(externalDrop(ClipData.newRawUri("file", uri), centreOfTab("alpha")))
+        awaitText("Save as")
+        assertEquals(target, model.state.value.incomingDropDestination?.first?.ref)
+        assertEquals(original, model.state.value.activeTabId)
+        compose.onNode(hasText("Cancel") and hasAnyAncestor(isDialog())).performClick()
+    }
+
+    @Test
+    @Config(shadows = [DropActivity::class, DropGrant::class])
+    fun dropsWithoutPermissionAndMixedNonFileBatchesAreRejected() {
+        awaitListing()
+        val activity = Shadow.extract<DropActivity>(compose.activity)
+        val clip = ClipData.newRawUri("file", Uri.parse("content://${FakeShareProvider.AUTHORITY}/one.txt"))
+        val point = centreOf("alpha")
+        activity.granted = false
+        assertFalse(externalDrop(clip, point))
+        activity.granted = true
+        clip.description.extras = PersistableBundle().apply { putInt("jumboSelection-size", 3000) }
+        assertFalse(externalDrop(clip, point))
+        clip.description.extras = PersistableBundle()
+        clip.addItem(ClipData.Item(Uri.parse("file:///not-shared")))
+        assertFalse(externalDrop(clip, point))
+        assertTrue(activity.grants.isEmpty())
+        assertTrue(fixture.graph.database.queue.value.isEmpty())
+    }
 
     // Compose registers drag interests at drag start, before the rows of the opened tab exist.
     @Test
@@ -291,7 +424,8 @@ class BrowserDragUiTest : RobolectricBrowserUiTest() {
      * Builds a DragEvent by reflection and hands it to Compose's registered listener.
      * Robolectric provides neither a DragEvent factory nor WindowManager drag support.
      */
-    private fun sendDrag(action: Int, at: Offset, payload: Any?): Boolean {
+    private fun sendDrag(action: Int, at: Offset, payload: Any?,
+        clip: ClipData = ClipData.newPlainText("Luna", "drag")): Boolean {
         fun find(view: AndroidView): AndroidView? = when {
             view.javaClass.simpleName == "AndroidComposeView" -> view
             view is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { find(view.getChildAt(it)) }
@@ -314,8 +448,8 @@ class BrowserDragUiTest : RobolectricBrowserUiTest() {
                 type == Int::class.javaPrimitiveType -> 0
                 type == Boolean::class.javaPrimitiveType -> false
                 type == Any::class.java -> payload
-                type == ClipDescription::class.java -> ClipDescription("Luna", arrayOf("text/plain"))
-                type == ClipData::class.java -> ClipData.newPlainText("Luna", "drag")
+                type == ClipDescription::class.java -> clip.description
+                type == ClipData::class.java -> if (action == DragEvent.ACTION_DROP) clip else null
                 else -> null
             }
         }

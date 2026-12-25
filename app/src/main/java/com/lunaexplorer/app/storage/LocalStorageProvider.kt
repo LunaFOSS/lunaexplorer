@@ -39,13 +39,18 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 
+// Android's picker decides whether to enable Save from the listing, without asking for a stat.
+internal interface DocumentListing {
+    fun listDocuments(parent: NodeRef): Flow<List<Entry>>
+}
+
 class LocalStorageProvider(
     initialRoots: List<LocalRoot> = emptyList(),
     private val names: SystemNames? = null,
     private val probe: PathProbe = SystemProbe,
     private val openDirectory: (Path) -> DirectoryStream<Path> = Files::newDirectoryStream,
     override val id: String = "local",
-) : StorageProvider, PathAddressable, OverwriteDeletion {
+) : StorageProvider, PathAddressable, OverwriteDeletion, DocumentListing {
     override val features = setOf(Feature.STABLE_KEYS, Feature.SET_TIMES, Feature.RANGE_READ)
 
     @Volatile private var rootDefinitions: List<LocalRoot> = initialRoots
@@ -144,7 +149,11 @@ class LocalStorageProvider(
         else NodeRef(id, key(location.root, location.relative.substringBeforeLast('/', "")))
     }
 
-    override fun list(parent: NodeRef, complete: Boolean): Flow<List<Entry>> = flow {
+    override fun list(parent: NodeRef, complete: Boolean) = list(parent, complete, probeWrites = false)
+
+    override fun listDocuments(parent: NodeRef) = list(parent, complete = false, probeWrites = true)
+
+    private fun list(parent: NodeRef, complete: Boolean, probeWrites: Boolean): Flow<List<Entry>> = flow {
         mapped {
             val location = decode(parent)
             val root = rootDefinition(location.root)
@@ -156,7 +165,7 @@ class LocalStorageProvider(
             var produced = 0
             suspend fun add(child: Path) {
                 currentCoroutineContext().ensureActive()
-                batch.add(entryOrPlaceholder(root, child, writable, parentRelative))
+                batch.add(entryOrPlaceholder(root, child, writable, parentRelative, probeWrites))
                 produced++
                 if (batch.size == 128) { emit(batch); batch = ArrayList(128) }
             }
@@ -559,8 +568,9 @@ class LocalStorageProvider(
         path: Path,
         parentWritable: Boolean,
         parentRelative: String,
+        probeWrites: Boolean,
     ): Entry = try {
-        entry(root, path, parentWritable, parentRelative)
+        entry(root, path, parentWritable, parentRelative, probeWrites)
     } catch (error: CancellationException) {
         throw error
     } catch (_: Exception) {
@@ -580,6 +590,7 @@ class LocalStorageProvider(
         path: Path,
         parentWritable: Boolean? = null,
         parentRelative: String? = null,
+        probeWrites: Boolean = true,
     ): Entry {
         val linkAttributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
         val followed = root.followLinks && linkAttributes.isSymbolicLink
@@ -598,8 +609,7 @@ class LocalStorageProvider(
         val isRoot = parentRelative == null && path.toAbsolutePath().normalize() == basePath(root)
         val caps = mutableSetOf(Capability.HIDDEN)
         if (Files.isReadable(path)) caps += if (attrs.isDirectory) Capability.LIST else Capability.READ
-        // Listings (parentRelative != null) skip the per-child write probe; stat() reports the full set.
-        if (parentRelative == null && Files.isWritable(path)) {
+        if (probeWrites && Files.isWritable(path)) {
             if (attrs.isDirectory) {
                 caps += Capability.CREATE
                 if (attrs.fileKey() != null) caps.addAll(listOf(Capability.REPLACE, Capability.ATOMIC_REPLACE))

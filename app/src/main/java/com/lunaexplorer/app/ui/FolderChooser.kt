@@ -72,6 +72,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.model.Bookmark
 import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.model.Location
+import com.lunaexplorer.app.storage.NetworkDocumentRoot
 import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Capability
@@ -146,8 +147,9 @@ internal fun FolderDestinationChooser(viewModel: BrowserViewModel, showHidden: B
 
 @Composable
 internal fun ReadableFolderChooser(viewModel: BrowserViewModel, showHidden: Boolean, onDismiss: () -> Unit,
-    roots: List<StorageRoot>? = null, onChoose: (NodeRef, String) -> Unit) {
-    FolderChooserContent(viewModel, showHidden, onDismiss, pathsOnly = false, readableRoots = roots, onChooseReadable = onChoose)
+    roots: List<StorageRoot>? = null, serving: Boolean = false, onChoose: (NodeRef, String) -> Unit) {
+    FolderChooserContent(viewModel, showHidden, onDismiss, pathsOnly = false, readableRoots = roots,
+        serving = serving, onChooseReadable = onChoose)
 }
 
 @Composable
@@ -209,6 +211,7 @@ private fun FolderChooserContent(
     onToggleThumbnails: () -> Unit = {},
     onImport: (List<Entry>) -> Unit = {},
     readableRoots: List<StorageRoot>? = null,
+    serving: Boolean = false,
     onChooseReadable: ((NodeRef, String) -> Unit)? = null,
     onChooseReadableFile: ((Entry, String) -> Unit)? = null,
     localContainer: Boolean = false,
@@ -241,6 +244,8 @@ private fun FolderChooserContent(
     val filesOnly = choosingFile || onChooseReadableFile != null
     val unlocked by viewModel.unlockedFileVaults.collectAsState()
     val browser by viewModel.state.collectAsState()
+    val remoteFolder = here?.takeIf { serving && !viewModel.isLocalFolder(it) }
+    val canServe = remoteFolder == null || NetworkDocumentRoot.resolve(browser, remoteFolder) != null
     fun destinationAllowed(root: StorageRoot): Boolean = when {
         sourceVault != null -> root.ref.provider in unlocked && root.ref.provider != sourceVault
         deviceOnly -> root.kind != RootKind.NETWORK && !root.ref.isVaultEntry
@@ -305,6 +310,10 @@ private fun FolderChooserContent(
         try {
             if (here == null) {
                 val roots = when {
+                    serving -> viewModel.state.value.roots.filter {
+                        !it.hidden && (viewModel.isLocalFolder(it.ref) ||
+                            it.kind == RootKind.NETWORK && it.ref.provider in NetworkDocumentRoot.providers)
+                    }
                     readable -> (readableRoots ?: viewModel.state.value.roots).filter {
                         !it.hidden && (!it.ref.isVaultEntry || it.ref.provider in unlocked)
                     }
@@ -319,7 +328,7 @@ private fun FolderChooserContent(
                 }
                 rows = roots.map { Entry(it.ref, it.title, directory = true) }
             } else {
-                path = viewModel.files.shownPathOf(here)
+                path = if (remoteFolder != null) trail.joinToString("/") { it.second } else viewModel.files.shownPathOf(here)
                     ?: if (pathsOnly) null else trail.joinToString(" / ") { it.second }
                 if (localVault) vaultFolder = viewModel.inspectLocalVaultFolder(here)
                 val canCreateVaultFolder = !existingOnly && (vaultFolder == LocalVaultFolder.EMPTY || vaultFolder == LocalVaultFolder.NOT_EMPTY)
@@ -329,7 +338,8 @@ private fun FolderChooserContent(
                 rows = if (vaultFolder?.kind != null) emptyList()
                     else viewModel.files.chooserEntries(here, showHidden, includeFiles = importing || filesOnly)
                         .let { entries ->
-                            if (filesOnly) entries.filter { it.directory || !it.link && Capability.READ in it.capabilities }
+                            if (remoteFolder != null) entries.filterNot { it.link }
+                            else if (filesOnly) entries.filter { it.directory || !it.link && Capability.READ in it.capabilities }
                             else entries
                         }
             }
@@ -516,6 +526,9 @@ private fun FolderChooserContent(
                             Spacer(Modifier.width(16.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(entry.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (serving && here == null) NetworkKind.entries.find { it.id == ref.provider }?.let {
+                                    Text(it.title, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
                                 childVault?.let { Text(it.message, style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant) }
                             }
@@ -561,7 +574,7 @@ private fun FolderChooserContent(
                             Text(if (selected.isEmpty()) "Import" else "Import (${selected.size})")
                         }
                     } else FilledTonalButton(enabled = when {
-                        onChooseReadable != null -> here != null && rows != null && failure == null
+                        onChooseReadable != null -> here != null && path != null && rows != null && failure == null && canServe
                         vaultKind != null -> rows != null && failure == null && vaultFolder?.selectableFor(vaultKind, existingOnly) == true
                         pathsOnly -> path != null
                         else -> destination != null
@@ -575,7 +588,12 @@ private fun FolderChooserContent(
                                 val folder = if (localVault && here != null) Entry(here, trail.last().second, directory = true) else destination
                                 onChoose(folder, path)
                             }
-                        }) { Text("Choose this folder") }
+                        }) { Text(when {
+                            canServe -> "Choose this folder"
+                            remoteFolder?.provider == "smb" -> "Choose a share"
+                            remoteFolder?.provider == "b2" -> "Choose a bucket"
+                            else -> "Folder unavailable"
+                        }) }
                 }
                 Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }

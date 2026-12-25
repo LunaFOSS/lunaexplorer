@@ -107,6 +107,9 @@ class BrowserOperations internal constructor(
 
     fun clearClipboard() { _state.update { it.copy(clipboard = null) } }
 
+    internal fun isExtraction(clipboard: Clipboard): Boolean = !clipboard.move &&
+        (clipboard.extract != null || clipboard.entries.any { it.ref.provider == graph.insideArchives.id })
+
     /** [keep] retains a copied selection for another paste; a move always clears the clipboard. */
     fun paste(keep: Boolean = false) {
         val clipboard = _state.value.clipboard ?: return
@@ -143,9 +146,14 @@ class BrowserOperations internal constructor(
                 showMessage(error.message ?: "Could not prepare the files for copying")
                 return@launch
             }
+            val action = when {
+                clipboard.move -> "Move"
+                isExtraction(clipboard) -> "Extract"
+                else -> "Copy"
+            }
             submit(OperationRequest(type = if (clipboard.move) OperationType.MOVE else OperationType.COPY,
                 sources = sources, destination = destination, expectedSources = clipboard.expectedSources.filter { it.ref in sources }),
-                "${if (clipboard.move) "Move" else "Copy"} ${clipboard.entries.size} item(s) to ${_state.value.location?.title}",
+                "$action ${clipboard.entries.size} item(s) to ${_state.value.location?.title}",
                 allowImportOptions = sources == clipboard.entries.map { it.ref },
                 onQueued = { queued -> if (_state.value.clipboard === clipboard && (queued.type == OperationType.MOVE || !keep)) clearClipboard() })
         }

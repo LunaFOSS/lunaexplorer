@@ -91,16 +91,13 @@ open class MainActivity : FragmentActivity() {
 
     override fun onUserLeaveHint() {
         if (::pictureInPicture.isInitialized) pictureInPicture.leaving()
-        vaultOverview.leaving(true)
         vaultThumbnailForeground(false)
-        if (::screenLock.isInitialized) screenLock.leaving()
         super.onUserLeaveHint()
     }
 
     override fun onPause() {
         resumed = false
         vaultThumbnailForeground(false)
-        vaultOverview.leaving(true)
         super.onPause()
     }
 
@@ -108,7 +105,6 @@ open class MainActivity : FragmentActivity() {
         super.onResume()
         resumed = true
         vaultThumbnailForeground(topResumed)
-        vaultOverview.leaving(false)
     }
 
     @androidx.annotation.RequiresApi(29)
@@ -116,7 +112,6 @@ open class MainActivity : FragmentActivity() {
         topResumed = isTopResumedActivity
         if (!topResumed && ::pictureInPicture.isInitialized) pictureInPicture.leaving()
         vaultThumbnailForeground(resumed && topResumed)
-        vaultOverview.leaving(!isTopResumedActivity)
         if (::screenLock.isInitialized) screenLock.topResumed(isTopResumedActivity)
         super.onTopResumedActivityChanged(isTopResumedActivity)
     }
@@ -278,7 +273,7 @@ open class MainActivity : FragmentActivity() {
                     },
                     grantFolder = { path ->
                         try {
-                            folderPicker.launch(DeviceStorage.pickerIntent(path))
+                            folderPicker.launch(DeviceStorage.pickerIntent(this, path))
                         } catch (_: ActivityNotFoundException) {
                             vm.showMessage("This device does not provide Android's folder picker")
                         }
@@ -318,9 +313,10 @@ open class MainActivity : FragmentActivity() {
                         }
                     },
                     openSystemBrowser = { path ->
-                        if (!launchFirst(DeviceStorage.systemBrowseIntents(this, path)) { startActivity(it) }) {
+                        val intents = DeviceStorage.systemBrowseIntents(this, path, state.preferences.newSystemFilesWindow)
+                        if (!launchFirst(intents) { startActivity(it) }) {
                             try {
-                                folderPicker.launch(DeviceStorage.pickerIntent(path))
+                                folderPicker.launch(DeviceStorage.pickerIntent(this, path, forSystemBrowser = true))
                             } catch (_: ActivityNotFoundException) {
                                 vm.showMessage("No installed app can browse this folder")
                             }

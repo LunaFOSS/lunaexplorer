@@ -1,7 +1,9 @@
 package com.lunaexplorer.app.storage.shizuku
 
 import android.os.Build
+import com.lunaexplorer.app.storage.DocumentListing
 import com.lunaexplorer.app.storage.LocalStorageProvider
+import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.OverwriteDeletion
@@ -27,7 +29,7 @@ internal class AssistedLocalProvider(
     private val ownPackage: String,
     /** Null while the helper is switched off or not connected. */
     private val helper: () -> HelperFiles?,
-) : StorageProvider, PathAddressable, OverwriteDeletion {
+) : StorageProvider, PathAddressable, OverwriteDeletion, DocumentListing {
     override val id get() = direct.id
     override val features get() = direct.features
 
@@ -59,18 +61,32 @@ internal class AssistedLocalProvider(
         return if (assisting(parent) == null) direct.child(parent, name) else super<StorageProvider>.child(parent, name)
     }
 
-    override fun list(parent: NodeRef, complete: Boolean): Flow<List<Entry>> = flow {
+    override fun list(parent: NodeRef, complete: Boolean) = list(parent, complete, documents = false)
+
+    override fun listDocuments(parent: NodeRef) = list(parent, complete = false, documents = true)
+
+    private fun list(parent: NodeRef, complete: Boolean, documents: Boolean): Flow<List<Entry>> = flow {
+        // The picker needs a writable file descriptor, which helper-only paths cannot supply.
+        fun helperEntry(entry: Entry): Entry = if (documents) {
+            entry.copy(capabilities = entry.capabilities - Capability.CREATE - Capability.WRITE)
+        } else entry
+
         val assisted = assisting(parent)
-        if (assisted != null) { emitAll(assisted.list(parent, complete)); return@flow }
+        if (assisted != null) {
+            val children = assisted.list(parent, complete)
+            emitAll(if (documents) children.map { it.map(::helperEntry) } else children)
+            return@flow
+        }
+        val children = if (documents) direct.listDocuments(parent) else direct.list(parent, complete)
         val files = helper()
         val here = direct.locationOf(parent)
         // In a volume's Android folder, "data" and "obb" are described by whoever will open them.
-        if (files == null || here == null || !closed("$here/data")) { emitAll(direct.list(parent, complete)); return@flow }
-        emitAll(direct.list(parent, complete).map { batch ->
+        if (files == null || here == null || !closed("$here/data")) { emitAll(children); return@flow }
+        emitAll(children.map { batch ->
             batch.map { entry ->
                 if (!closed("$here/${entry.name}")) entry
                 // Android's own description stands if the helper cannot give one.
-                else try { files.stat(entry.ref) } catch (failed: StorageException) { entry }
+                else helperEntry(try { files.stat(entry.ref) } catch (failed: StorageException) { entry })
             }
         })
     }

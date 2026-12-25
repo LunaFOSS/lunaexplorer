@@ -1,6 +1,8 @@
 package com.lunaexplorer.app.storage.smb
 
 import com.lunaexplorer.app.debug.DebugLog
+import com.lunaexplorer.app.storage.DocumentStat
+import com.lunaexplorer.app.storage.NetworkDocumentRoot
 import com.lunaexplorer.app.storage.RemoteChannel
 import com.lunaexplorer.app.storage.RemoteInputStream
 import com.lunaexplorer.app.storage.RemoteReading
@@ -19,6 +21,8 @@ import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
@@ -28,13 +32,27 @@ import java.io.OutputStream
 import java.net.URLConnection
 import java.nio.channels.SeekableByteChannel
 
+internal fun smbDocumentRoot(accounts: List<SmbAccount>, ref: NodeRef): NetworkDocumentRoot? {
+    val parts = ref.key.split(':', limit = 3)
+    if (parts.size != 3 || parts[0].isEmpty() || !NetworkDocumentRoot.validPart("smb", parts[1])) return null
+    val account = accounts.singleOrNull { it.id == parts[0] } ?: return null
+    if (account.host.isBlank() || account.port !in 1..65535 || account.options.timeoutSeconds !in 1..600 ||
+        !account.wholeServer && account.share != parts[1]) return null
+    val prefix = "${account.id}:${parts[1]}:"
+    val endpoint = listOf(account.host, account.port.toString(), account.domain, account.username, account.guest.toString(),
+        account.options.dfs.toString())
+    return NetworkDocumentRoot.scoped(ref, endpoint, !account.guest && account.username.isNotEmpty()) {
+        if (it.key.startsWith(prefix)) it.key.substring(prefix.length) else null
+    }
+}
+
 // Root metadata comes from settings; credentials are resolved only when connecting.
 class SmbStorageProvider(
     private val accounts: () -> List<SmbAccount>,
     /** Null while the credential vault is locked. */
     private val withPassword: (SmbAccount) -> SmbAccount?,
     private val connector: SmbConnector = SmbjConnector(),
-) : StorageProvider, BudgetedReads {
+) : StorageProvider, BudgetedReads, DocumentStat {
     override val id = "smb"
     override val features = setOf(Feature.STABLE_KEYS, Feature.SET_TIMES, Feature.RANGE_READ, Feature.NETWORK)
 
@@ -72,6 +90,23 @@ class SmbStorageProvider(
         if (place.atServer) return serverEntry(place.account)
         return io(place, "stat") { share ->
             val item = share.stat(place.path) ?: fail(StorageError.NOT_FOUND, "Not found on ${place.account.name}")
+            entry(place, item)
+        }
+    }
+
+    override suspend fun documentStat(ref: NodeRef): Entry {
+        val place = place(ref)
+        val caller = currentCoroutineContext()
+        return io(place, "stat") { share ->
+            var end = place.path.indexOf('/')
+            while (end >= 0) {
+                caller.ensureActive()
+                val parent = share.statNoFollow(place.path.substring(0, end))
+                if (parent == null || !parent.directory || parent.link) fail(StorageError.NOT_FOUND, "Unavailable folder")
+                end = place.path.indexOf('/', end + 1)
+            }
+            caller.ensureActive()
+            val item = share.statNoFollow(place.path) ?: fail(StorageError.NOT_FOUND, "Not found on ${place.account.name}")
             entry(place, item)
         }
     }
@@ -281,6 +316,7 @@ class SmbStorageProvider(
             mimeType = if (item.directory) "application/octet-stream" else mimeFor(item.name),
             capabilities = capabilities,
             hidden = item.hidden || item.name.startsWith("."),
+            link = item.link,
             version = versionOf(item),
         )
     }

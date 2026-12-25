@@ -2,6 +2,7 @@ package com.lunaexplorer.app.data
 
 import com.lunaexplorer.app.model.*
 import com.lunaexplorer.app.storage.MediaCategory
+import com.lunaexplorer.app.storage.NetworkDocumentRoot
 import com.lunaexplorer.app.storage.VaultPasswordTransfer
 import com.lunaexplorer.app.storage.RememberedVault
 import com.lunaexplorer.app.storage.SavedRemoteVaultCredentials
@@ -349,32 +350,36 @@ internal fun servedFolders() = TransferUnit(
     claims = setOf("servedFolders"),
     read = { source ->
         source.preferences.servedFolders.takeIf { it.isNotEmpty() }?.let { folders ->
-            JsonArray(folders.map {
-                JsonObject(mapOf("path" to JsonPrimitive(it.path), "name" to JsonPrimitive(it.name)))
-            })
+            codec.encodeToJsonElement(ListSerializer(ServedFolder.serializer()), folders)
         }
     },
     items = { json, _ ->
         readServed(json).map {
-            TransferItem(it.path, it.name.ifBlank { it.path.trimEnd('/').substringAfterLast('/') },
-                it.path, missing = !transferPathCheck.exists(it.path))
+            val path = if (it.remote == null) it.path else ""
+            val access = if (it.readOnly) "Read only" else "Read and write"
+            TransferItem(it.identity, it.name.ifBlank { it.path.trimEnd('/').substringAfterLast('/') },
+                "${it.path} · $access", missing = path.isNotEmpty() && !transferPathCheck.exists(path), probe = path)
         }
     },
     write = { value, source ->
-        val incoming = readServed(value.json).filter { value.keeps(it.path) }
+        val incoming = readServed(value.json).filter { value.keeps(it.identity) }
         val existing = source.preferences.servedFolders
-        // Match on path: grants held by other apps are keyed by it.
-        val merged = existing.mergeImported(incoming) { it.path }
+        val merged = existing.mergeImported(incoming) { it.identity }
         TransferWrite.Applied(source.copy(
             preferences = source.preferences.copy(servedFolders = merged)))
     },
 )
 
+private val servedEndpoint = Regex("[a-f0-9]{64}")
+
 private fun readServed(json: JsonElement): List<ServedFolder> =
-    (json as? JsonArray).orEmpty().mapNotNull { row ->
-        val path = row.primitiveField("path")?.contentOrNull?.ifBlank { null } ?: return@mapNotNull null
-        ServedFolder(path, row.primitiveField("name")?.contentOrNull.orEmpty())
-    }
+    decode(json, ServedFolder.serializer()).mapNotNull { folder ->
+        if (folder.path.isBlank()) return@mapNotNull null
+        val remote = folder.remote ?: return@mapNotNull folder.takeIf { it.networkIdentity == null }
+        if (remote.provider !in NetworkDocumentRoot.providers || remote.key.isBlank() ||
+            !servedEndpoint.matches(folder.networkIdentity.orEmpty())) return@mapNotNull null
+        if (remote.provider == "webdav") folder.copy(readOnly = true) else folder
+    }.distinctBy { it.identity }
 
 internal fun smbAccounts() = TransferUnit(
     id = "network.smb", page = "Network", label = "SMB servers",

@@ -180,9 +180,12 @@ private val settingsIndex by lazy {
                 else -> title
             }
             val keywords = when (unit.id) {
+                "documents.folders" -> "serve network SMB CIFS Samba FTP FTPS SFTP WebDAV Backblaze B2 read only write permissions picker"
                 "network.vaultLocked" -> "biometrics fingerprint PIN network credentials"
                 "advanced.playbackWhileAppLocked" -> "app screen lock audio video music media vault"
                 "advanced.pipWhileAppLocked" -> "app screen lock PiP picture-in-picture video playback floating"
+                "advanced.inheritTabHistory" -> "navigation folder back forward copy keep browsing"
+                "advanced.newSystemFilesWindow" -> "navigation folder Android/data files app DocumentsUI separate task recents history"
                 "advanced.overwriteDeleteDefault" -> "overwrite then delete contents recycle bin vault imports extract everywhere"
                 "advanced.operationHistoryLimit" -> "operations queue retention keep completed entries reports custom"
                 "advanced.appScreenLockTimeoutSeconds" -> "app screen lock background authentication reenter delay hours minutes seconds"

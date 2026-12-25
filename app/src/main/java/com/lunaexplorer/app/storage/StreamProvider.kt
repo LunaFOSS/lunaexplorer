@@ -21,6 +21,7 @@ import android.system.OsConstants
 import android.util.Base64
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.debug.DebugLog
+import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageProvider
 import kotlinx.coroutines.CancellationException
@@ -116,18 +117,29 @@ class StreamProvider : ContentProvider() {
         private val size: Long,
         private val label: String = "",
         private val release: () -> Unit = {},
+        private val authorized: (() -> Boolean)? = null,
         private val reopen: () -> SeekableByteChannel?,
     ) : ProxyFileDescriptorCallback() {
         private var released = false
 
-        override fun onGetSize(): Long = size
+        override fun onGetSize(): Long {
+            checkAccess()
+            return size
+        }
+
+        private fun checkAccess() {
+            if (authorized != null && !runCatching(authorized).getOrDefault(false))
+                throw ErrnoException("read", OsConstants.EACCES)
+        }
 
         override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
             if (released) throw ErrnoException("read", OsConstants.EBADF)
+            checkAccess()
             if (offset >= this.size) return 0
-            return try {
+            val count = try {
                 readAt(offset, data, size)
             } catch (first: IOException) {
+                checkAccess()
                 // InterruptedIOException is a cancelled read; don't log it as a failure.
                 if (first !is InterruptedIOException) DebugLog.w(TAG, first) { "Read of $label at $offset failed; opening it again" }
                 runCatching { channel.close() }
@@ -139,6 +151,8 @@ class StreamProvider : ContentProvider() {
                     throw ErrnoException("read", OsConstants.EIO, again)
                 }
             }
+            checkAccess()
+            return count
         }
 
         // A short read would look like EOF to the reader, so fill the range or throw.
@@ -190,6 +204,8 @@ class StreamProvider : ContentProvider() {
             handler: Handler,
             caller: String,
             allowProxy: Boolean,
+            entry: Entry? = null,
+            authorized: (() -> Boolean)? = null,
             release: () -> Unit = {},
         ): ParcelFileDescriptor {
             val started = System.nanoTime()
@@ -197,7 +213,8 @@ class StreamProvider : ContentProvider() {
             val released = AtomicBoolean()
             val releaseOnce = { if (released.compareAndSet(false, true)) release() }
             try {
-                val entry = try { runBlocking { provider.stat(ref) } }
+                if (authorized?.invoke() == false) throw FileNotFoundException("Document access expired")
+                val entry = entry ?: try { runBlocking { provider.stat(ref) } }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (error: Exception) {
                     DebugLog.w(TAG, error) { "$caller could not open $label: ${error.message}" }
@@ -212,7 +229,7 @@ class StreamProvider : ContentProvider() {
                     catch (_: Exception) { null }
                 } else null
                 if (channel != null && size != null) {
-                    val proxy = Proxy(channel, size, label, release = releaseOnce) {
+                    val proxy = Proxy(channel, size, label, release = releaseOnce, authorized = authorized) {
                         runBlocking { provider.openChannel(ref) }
                     }
                     try {
@@ -227,17 +244,31 @@ class StreamProvider : ContentProvider() {
                 }
                 runCatching { channel?.close() }
                 DebugLog.i(TAG) { "$caller opened $label as a stream from its start" }
-                val (read, write) = ParcelFileDescriptor.createPipe().let { it[0] to it[1] }
+                val (read, write) = ParcelFileDescriptor.createReliablePipe()
                 streams.launch {
+                    val out = ParcelFileDescriptor.AutoCloseOutputStream(write)
                     try {
-                        ParcelFileDescriptor.AutoCloseOutputStream(write).use { out ->
-                            provider.openRead(ref).use { it.copyTo(out) }
+                        provider.openRead(ref).use { input ->
+                            if (authorized == null) input.copyTo(out)
+                            else {
+                                val buffer = ByteArray(64 * 1024)
+                                while (authorized()) {
+                                    val count = input.read(buffer)
+                                    if (count < 0) return@use
+                                    if (!authorized()) break
+                                    out.write(buffer, 0, count)
+                                }
+                                throw IOException("Document access expired")
+                            }
                         }
                     } catch (cancelled: CancellationException) {
+                        runCatching { write.closeWithError("Read cancelled") }
                         throw cancelled
                     } catch (_: Exception) {
+                        runCatching { write.closeWithError("Read failed") }
                         ensureActive()
                     } finally {
+                        runCatching { out.close() }
                         releaseOnce()
                     }
                 }

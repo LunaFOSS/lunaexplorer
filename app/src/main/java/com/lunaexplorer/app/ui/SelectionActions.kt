@@ -26,6 +26,7 @@ import kotlinx.coroutines.ensureActive
 
 internal class SelectionActionDialogs {
     var movingToVault by mutableStateOf(false)
+    var vaultDrag by mutableStateOf<List<Entry>?>(null)
     var mergingPdfs by mutableStateOf<List<Entry>?>(null)
 }
 
@@ -40,7 +41,7 @@ internal enum class SelectionActionGroup(val label: String) {
 
 internal val ExplorerAction.selectionGroup: SelectionActionGroup get() = when (this) {
     OPEN, GO_TO_LOCATION, TERMINAL_HERE -> SelectionActionGroup.LOCATION
-    COPY, COPY_ARCHIVE_MEMBERS, MOVE, MOVE_TO_VAULT, SHARE, COPY_TO_CLIPBOARD, SHARE_WITHOUT_METADATA ->
+    COPY, COPY_ARCHIVE_MEMBERS, MOVE, MOVE_TO_VAULT, SHARE, DRAG_OUTSIDE_VAULT, COPY_TO_CLIPBOARD, SHARE_WITHOUT_METADATA ->
         SelectionActionGroup.TRANSFER
     LOOK_INSIDE, EXTRACT_MEMBERS, EXTRACT_ARCHIVE, ADD_TO_ARCHIVE -> SelectionActionGroup.ARCHIVES
     MERGE_PDFS -> SelectionActionGroup.DOCUMENTS
@@ -177,6 +178,9 @@ internal fun selectionActionItems(
                 action(id) { dialogs.movingToVault = true }
             } else null
             SHARE -> action(id, selection.canShare) { viewModel.shareEntries(entries) }
+            DRAG_OUTSIDE_VAULT -> if (selection.canShare && entries.any { it.ref.isVaultEntry }) {
+                action(id) { dialogs.vaultDrag = entries }
+            } else null
             COPY_TO_CLIPBOARD -> if (clipboardCandidate && canCopyToClipboard) {
                 action(id) {
                     viewModel.files.copyToClipboard(entries)

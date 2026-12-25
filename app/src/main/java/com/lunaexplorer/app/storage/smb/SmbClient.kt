@@ -25,6 +25,7 @@ interface SmbShare : Closeable {
     fun list(path: String): List<SmbItem>
     /** Null if the item does not exist. */
     fun stat(path: String): SmbItem?
+    fun statNoFollow(path: String): SmbItem? = stat(path)
     fun mkdir(path: String)
     /** Fails if the name exists. */
     fun createFile(path: String)
@@ -51,6 +52,7 @@ data class SmbItem(
     val modified: Long,
     val readOnly: Boolean,
     val hidden: Boolean,
+    val link: Boolean = false,
 )
 
 data class SmbSessionSummary(val dialect: String, val encrypted: Boolean, val signed: Boolean)

@@ -277,6 +277,10 @@ object SettingsRegistry {
             { it.playbackWhileAppLocked }, { p, v -> p.copy(playbackWhileAppLocked = v) }))
         add(flag("advanced.pipWhileAppLocked", "Advanced", "Allow picture in picture while Luna is locked",
             { it.pipWhileAppLocked }, { p, v -> p.copy(pipWhileAppLocked = v) }))
+        add(flag("advanced.inheritTabHistory", "Advanced", "New tabs inherit history",
+            { it.inheritTabHistory }, { p, v -> p.copy(inheritTabHistory = v) }))
+        add(flag("advanced.newSystemFilesWindow", "Advanced", "Open system Files in a new window",
+            { it.newSystemFilesWindow }, { p, v -> p.copy(newSystemFilesWindow = v) }))
         add(choice("advanced.overwriteDeleteDefault", "Advanced", "Overwrite before deleting by default", OverwriteDeleteDefault.entries,
             { it.overwriteDeleteDefault }, { p, v -> p.copy(overwriteDeleteDefault = v) }))
         add(unit("advanced.operationHistoryLimit", "Advanced", "Operation history limit",

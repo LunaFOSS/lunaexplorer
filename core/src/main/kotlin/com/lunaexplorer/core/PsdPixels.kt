@@ -9,9 +9,20 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+/** A deterministic rendering limit. Re-reading the same region would repeat the work. */
+class PsdRenderLimitException(message: String) : IOException(message)
+
 internal data class PsdRenderArea(val left: Int, val top: Int, val right: Int, val bottom: Int, val sampling: Int) {
     val width: Int get() = sampleCount(right - left, sampling)
     val height: Int get() = sampleCount(bottom - top, sampling)
+
+    // Partition in output pixels so the first sample stays anchored to the original request.
+    fun crop(x: Int, y: Int, columns: Int, rows: Int) = PsdRenderArea(
+        left + x * sampling, top + y * sampling,
+        if (x + columns == width) right else left + (x + columns) * sampling,
+        if (y + rows == height) bottom else top + (y + rows) * sampling,
+        sampling,
+    )
 }
 
 internal fun PsdHeader.savedColorChannels(paletteSize: Int): Int = when (mode) {
@@ -188,24 +199,76 @@ internal class PsdLayerPreview private constructor(
     private val drawWork: Long,
 ) {
     private val pixelsPerSample = depth + 3
+    private val preview = SampledLayers()
     val canRenderFullResolution: Boolean
         get() = header.width.toLong() * header.height * pixelsPerSample <= MAX_PREVIEW_BUFFERS &&
             drawWork <= MAX_PREVIEW_DRAW_PIXELS
 
     fun render(layers: List<PsdLayer>, sample: Int, checkCancelled: () -> Unit): PsdImage {
-        var sampling = maxOf(sample, ceil(sqrt(drawWork / MAX_PREVIEW_DRAW_PIXELS)).toInt())
+        val byId = layers.associateBy { it.id }
+        fun visibleWork(nodes: List<PreviewLayer>): Long = nodes.sumOf { node ->
+            val layer = byId.getValue(node.record.layer.id)
+            if (!layer.visible || layer.opacity == 0) 0L else node.work + visibleWork(node.children)
+        }
+        var sampling = maxOf(sample, ceil(sqrt(visibleWork(roots) / MAX_PREVIEW_DRAW_PIXELS)).toInt())
         while (sampleCount(header.width, sampling).toLong() * sampleCount(header.height, sampling) *
             pixelsPerSample > MAX_PREVIEW_BUFFERS) sampling++
         val area = PsdRenderArea(0, 0, header.width, header.height, sampling)
-        return LayerPreviewRenderer(bytes, header, area, layers, checkCancelled).render(roots)
+        return LayerPreviewRenderer(bytes, header, area, layers, checkCancelled, sampled = preview).render(roots)
     }
 
     fun renderRegion(layers: List<PsdLayer>, area: PsdRenderArea, checkCancelled: () -> Unit,
-        reorder: Boolean = false): PsdImage? {
-        val pixels = area.width.toLong() * area.height
-        if (pixels * pixelsPerSample > MAX_PREVIEW_BUFFERS) return null
-        return LayerPreviewRenderer(bytes, header, area, layers, checkCancelled,
-            workRemaining = MAX_PREVIEW_DRAW_PIXELS.toLong(), reorder = reorder).render(roots)
+        reorder: Boolean = false, strips: PsdStripCache? = null): PsdImage? {
+        // The PNG writer already requests bounded strips and owns their decoder state.
+        if (strips != null) {
+            if (area.width.toLong() * area.height * pixelsPerSample > MAX_PREVIEW_BUFFERS) return null
+            return LayerPreviewRenderer(bytes, header, area, layers, checkCancelled,
+                reorder = reorder, strips = strips).render(roots)
+        }
+
+        val limit = regionPixelLimit(layers, area)
+        val width = area.width
+        val height = area.height
+        val columns = minOf(width, limit)
+        val rows = limit / columns
+        val budget = LayerDecodeBudget()
+        PsdStripCache(reuseRows = rows < height).use { cache ->
+            fun render(part: PsdRenderArea) = LayerPreviewRenderer(bytes, header, part, layers, checkCancelled,
+                workRemaining = MAX_PREVIEW_DRAW_PIXELS.toLong(), reorder = reorder, strips = cache,
+                decodeBudget = budget).render(roots)
+            if (columns == width && rows >= height) return render(area)
+
+            val output = IntArray(width * height)
+            for (x in 0 until width step columns) for (y in 0 until height step rows) {
+                checkCancelled()
+                val part = area.crop(x, y, minOf(columns, width - x), minOf(rows, height - y))
+                val pixels = render(part).argb
+                if (columns == width) pixels.copyInto(output, y * width)
+                else for (row in 0 until part.height) {
+                    pixels.copyInto(output, (y + row) * width + x, row * part.width, (row + 1) * part.width)
+                }
+            }
+            return PsdImage(width, height, output)
+        }
+    }
+
+    // Bound each strip by the worst overlap of visible layers in this region. A group's own
+    // bounds can be empty even when it contains pixels, so always visit visible groups.
+    private fun regionPixelLimit(layers: List<PsdLayer>, area: PsdRenderArea): Int {
+        val byId = layers.associateBy(PsdLayer::id)
+        fun passes(nodes: List<PreviewLayer>): Int = nodes.sumOf { node ->
+            val record = node.record
+            val layer = byId.getValue(record.layer.id)
+            when {
+                !layer.visible || layer.opacity == 0 -> 0
+                record.layer.folderInitiallyOpen != null -> 1 + passes(node.children)
+                node.channels.isEmpty() || record.left >= area.right || record.right <= area.left ||
+                    record.top >= area.bottom || record.bottom <= area.top -> 0
+                else -> node.rasterPasses
+            }
+        }
+        return minOf(MAX_REGION_STRIP_PIXELS, MAX_PREVIEW_BUFFERS / pixelsPerSample,
+            MAX_PREVIEW_DRAW_PIXELS.toLong() / maxOf(1, passes(roots))).toInt()
     }
 
     companion object {
@@ -214,7 +277,6 @@ internal class PsdLayerPreview private constructor(
             val roots = mutableListOf<PreviewLayer>()
             val groups = mutableMapOf<Int?, Pair<MutableList<PreviewLayer>, Int>>(null to (roots to 0))
             var depth = 0
-            var work = 0L
             var drawWork = 0L
             for (record in records.asReversed()) {
                 checkCancelled()
@@ -223,17 +285,15 @@ internal class PsdLayerPreview private constructor(
                 val group = record.layer.folderInitiallyOpen != null
                 val channels = if (group) emptyList() else record.previewChannels(bytes, header)
                 val mask = record.previewMask(bytes, header)
-                work += channels.sumOf { it.previewWork(bytes, record.width, record.height, header.depth) }
-                if (mask != null) work += mask.channel.previewWork(bytes, mask.width, mask.height, header.depth)
-                if (work > MAX_PREVIEW_WORK) return null
-                if (group) drawWork += header.width.toLong() * header.height
+                val work = if (group) header.width.toLong() * header.height
                 else if (channels.isNotEmpty()) {
                     val width = (minOf(record.right, header.width) - maxOf(record.left, 0)).coerceAtLeast(0)
                     val height = (minOf(record.bottom, header.height) - maxOf(record.top, 0)).coerceAtLeast(0)
-                    drawWork += width.toLong() * height * (channels.size + if (mask == null) 1 else 2)
-                }
+                    width.toLong() * height * (channels.size + if (mask == null) 1 else 2)
+                } else 0L
+                drawWork += work
                 val children = mutableListOf<PreviewLayer>()
-                siblings.add(PreviewLayer(record, channels, mask, children))
+                siblings.add(PreviewLayer(record, channels, mask, children, work))
                 if (group) {
                     val groupDepth = parentDepth + 1
                     if (groupDepth > 15) return null
@@ -263,7 +323,10 @@ private class PreviewLayer(
     val channels: List<PsdChannel>,
     val mask: PreviewMask?,
     val children: List<PreviewLayer>,
-)
+    val work: Long = 0,
+) {
+    val rasterPasses = channels.size + if (mask == null) 1 else 2
+}
 
 private data class PreviewMask(val channel: PsdChannel, val top: Int, val left: Int, val bottom: Int, val right: Int,
     val background: Int, val inverted: Boolean) {
@@ -278,7 +341,9 @@ private fun PsdRecord.previewChannels(bytes: PsdSource, header: PsdHeader): List
     val colors = channels.filter { it.id in -1 until count }
     val ids = colors.map { it.id }.toSet()
     if (ids.size != colors.size || (0 until count).any { it !in ids }) return emptyList()
-    return colors.takeIf { it.all { channel -> channel.canPreview(bytes, width, height, header) } }.orEmpty()
+    if (!colors.all { it.canPreview(bytes, width, height, header) }) return emptyList()
+    // Read transparency first even when the writer stored it after the color channels.
+    return colors.sortedBy { it.id }
 }
 
 private fun PsdRecord.previewMask(bytes: PsdSource, header: PsdHeader): PreviewMask? {
@@ -314,9 +379,6 @@ private fun PsdChannel.canPreview(bytes: PsdSource, width: Int, height: Int, hea
         else -> false
     }
 }
-
-private fun PsdChannel.previewWork(bytes: PsdSource, width: Int, height: Int, depth: Int): Long =
-    if (ushort(bytes, data.start) in 2..3) width.toLong() * height * (depth / 8) else height.toLong() * 16
 
 internal fun renderPsdLayerThumbnail(bytes: PsdSource, header: PsdHeader, record: PsdRecord, maxDimension: Int,
     checkCancelled: () -> Unit): PsdImage? {
@@ -381,6 +443,46 @@ private data class PreviewRect(val left: Int, val top: Int, val right: Int, val 
     val height get() = bottom - top
 }
 
+private class LayerPixels(val colors: IntArray, val mask: ByteArray?) {
+    companion object {
+        val transparent = LayerPixels(IntArray(0), null)
+    }
+}
+
+// Only whole-canvas overviews use this cache. Zoom tiles and exports always read the source.
+private class SampledLayers {
+    private val limit = minOf(24L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 8)
+    private var used = 0L
+    private var sampling = 0
+    private val layers = HashMap<Int, LayerPixels>()
+
+    @Synchronized fun get(id: Int, sample: Int): LayerPixels? = if (sample == sampling) layers[id] else null
+
+    @Synchronized fun put(id: Int, sample: Int, pixels: LayerPixels) {
+        if (sampling != sample) {
+            sampling = sample
+            used = 0L
+            layers.clear()
+        }
+        val cost = pixels.colors.size * 4L + (pixels.mask?.size ?: 0)
+        // Keep a stable subset when a scan of the stack would evict every previous entry.
+        if (used + cost <= limit && id !in layers) {
+            layers[id] = pixels
+            used += cost
+        }
+    }
+}
+
+// One budget spans the entire request, including any repeated ZIP decompression between strips.
+private class LayerDecodeBudget {
+    private var remaining = MAX_INFLATED_BYTES
+
+    fun charge(bytes: Long) {
+        remaining -= bytes
+        if (remaining < 0) throw PsdRenderLimitException("PSD layers are too large to decode")
+    }
+}
+
 private class LayerPreviewRenderer(
     private val bytes: PsdSource,
     private val header: PsdHeader,
@@ -389,6 +491,9 @@ private class LayerPreviewRenderer(
     private val checkCancelled: () -> Unit,
     private var workRemaining: Long = Long.MAX_VALUE,
     reorder: Boolean = false,
+    private val sampled: SampledLayers? = null,
+    private val strips: PsdStripCache? = null,
+    private val decodeBudget: LayerDecodeBudget = LayerDecodeBudget(),
 ) {
     private val byId = layers.associateBy(PsdLayer::id)
     private val order = if (reorder) layers.withIndex().associate { it.value.id to it.index } else null
@@ -396,6 +501,8 @@ private class LayerPreviewRenderer(
     private val width = area.width
     private val height = area.height
     private val canvas = PreviewRect(0, 0, width, height)
+    private val groups = strips?.groups ?: ArrayList<IntArray>()
+    private var groupDepth = 0
 
     fun render(roots: List<PreviewLayer>): PsdImage {
         val pixels = IntArray(width * height)
@@ -431,7 +538,7 @@ private class LayerPreviewRenderer(
                 charge(canvas, 1)
                 drawGroup(node, layer.opacity, target, clip, coverage)
             } else {
-                val raster = readRaster(node, layer) ?: continue
+                val raster = readRaster(node, layer, isolate) ?: continue
                 if (isolate) rasterBase = raster else drawRaster(raster, target, clip, coverage)
             }
         }
@@ -440,22 +547,44 @@ private class LayerPreviewRenderer(
 
     private class Raster(val pixels: IntArray, val area: PreviewRect, val blend: Int, val opacity: Int, val mask: ByteArray?)
 
-    private fun readRaster(node: PreviewLayer, layer: PsdLayer): Raster? {
+    private fun readRaster(node: PreviewLayer, layer: PsdLayer, isolate: Boolean = false): Raster? {
         if (node.channels.isEmpty()) return null
         val record = node.record
         val area = rect(record.left, record.top, record.right, record.bottom) ?: return null
-        charge(area, node.channels.size + if (node.mask == null) 1 else 2)
-        val initial = if (node.channels.any { it.id == -1 }) 0 else 0xff000000.toInt()
-        val pixels = IntArray(area.width * area.height) { initial }
+        charge(area, node.rasterPasses)
+        val data = sampled?.get(layer.id, sample) ?: decodeRaster(node, area, isolate).also {
+            sampled?.put(layer.id, sample, it)
+        }
+        if (data === LayerPixels.transparent) return null
+        // Clipped layers paint directly into the base. Cached pixels must stay unmodified.
+        val pixels = if (isolate && sampled != null) data.colors.copyOf() else data.colors
+        return Raster(pixels, area, layer.blendMode?.code ?: record.blend, alphaProduct(layer.opacity, record.fillOpacity), data.mask)
+    }
+
+    private fun decodeRaster(node: PreviewLayer, area: PreviewRect, isolate: Boolean): LayerPixels {
+        val record = node.record
+        val count = area.width * area.height
+        val pixels = strips?.scratch(count, isolate) ?: IntArray(count)
+        val alpha = node.channels.first().takeIf { it.id == -1 }
+        if (alpha != null) {
+            var visible = false
+            readPixels(alpha, area, record.left, record.top, record.width, record.height, alpha = true) { i, value ->
+                pixels[i] = value shl 24
+                if (value != 0) visible = true
+            }
+            if (!visible) return LayerPixels.transparent
+        } else pixels.fill(0xff000000.toInt(), 0, count)
+        val mask = maskPixels(node.mask, area)
+        if (mask != null && mask.all { it.toInt() == 0 }) return LayerPixels.transparent
         for (channel in node.channels) {
-            val shift = if (channel.id == -1) 24 else 16 - channel.id * 8
+            if (channel.id == -1) continue
+            val shift = 16 - channel.id * 8
             val gray = header.mode == 1 && channel.id == 0
-            readPixels(channel, area, record.left, record.top, record.width, record.height, channel.id == -1) { i, value ->
+            readPixels(channel, area, record.left, record.top, record.width, record.height, alpha = false) { i, value ->
                 pixels[i] = pixels[i] or if (gray) value * 0x010101 else value shl shift
             }
         }
-        return Raster(pixels, area, layer.blendMode?.code ?: record.blend, alphaProduct(layer.opacity, record.fillOpacity),
-            maskPixels(node.mask, area))
+        return LayerPixels(pixels, mask)
     }
 
     private fun drawRaster(raster: Raster, target: IntArray, clip: ByteArray? = null, coverage: ByteArray? = null) =
@@ -493,7 +622,7 @@ private class LayerPreviewRenderer(
 
     private fun charge(area: PreviewRect, passes: Int) {
         workRemaining -= area.width.toLong() * area.height * passes
-        if (workRemaining < 0) throw IOException("PSD layer region is too complex to preview")
+        if (workRemaining < 0) throw PsdRenderLimitException("PSD layer region is too complex to preview")
     }
 
     private fun hasVisibleClip(nodes: List<PreviewLayer>, above: Int): Boolean {
@@ -513,8 +642,15 @@ private class LayerPreviewRenderer(
             draw(node.children, target)
             return
         }
-        val pixels = if (passthrough) target.copyOf() else IntArray(target.size)
+        val pixels = when {
+            groupDepth == groups.size -> IntArray(target.size).also { groups.add(it) }
+            groups[groupDepth].size != target.size -> IntArray(target.size).also { groups[groupDepth] = it }
+            else -> groups[groupDepth].also { if (!passthrough) it.fill(0) }
+        }
+        if (passthrough) target.copyInto(pixels)
+        groupDepth++
         draw(node.children, pixels)
+        groupDepth--
         drawPixels(pixels, canvas, target, node.record.blend, opacity, maskPixels(node.mask, canvas), clip, coverage, passthrough)
     }
 
@@ -526,13 +662,19 @@ private class LayerPreviewRenderer(
         return if (x0 < x1 && y0 < y1) PreviewRect(x0, y0, x1, y1) else null
     }
 
-    private fun readPixels(channel: PsdChannel, area: PreviewRect, left: Int, top: Int, columns: Int, rows: Int,
-        alpha: Boolean, pixel: (Int, Int) -> Unit) {
+    private inline fun readPixels(channel: PsdChannel, area: PreviewRect, left: Int, top: Int, columns: Int, rows: Int,
+        alpha: Boolean, crossinline pixel: (Int, Int) -> Unit) {
         val sourceArea = PsdRenderArea(this.area.left + area.left * sample - left,
             this.area.top + area.top * sample - top, this.area.left + (area.right - 1) * sample - left + 1,
             this.area.top + (area.bottom - 1) * sample - top + 1, sample)
-        PsdRows(bytes, channel.data, header.version, columns, rows, header.depth, 1)
-            .read(sourceArea, 1, checkCancelled) { _, y, row, firstX ->
+        val cached = strips?.hasReader(channel.data) == true
+        val reader = strips?.reader(bytes, channel.data, header, columns, rows)
+            ?: PsdRows(bytes, channel.data, header.version, columns, rows, header.depth, 1)
+        if (reader.compression in 2..3) {
+            val decoded = strips?.skippedRows(channel.data, sourceArea.top) ?: 0
+            decodeBudget.charge(columns.toLong() * (sourceArea.bottom - decoded) * (header.depth / 8))
+        } else if (!cached) decodeBudget.charge(rows.toLong() * 16)
+        reader.read(sourceArea, 1, checkCancelled, strips) { _, y, row, firstX ->
             var index = (y - sourceArea.top) / sample * area.width
             for (x in area.left until area.right) {
                 val xInRow = this.area.left + x * sample - left - firstX
@@ -567,8 +709,12 @@ private class LayerPreviewRenderer(
                 if (clip != null) alpha = alphaProduct(alpha, byte(clip, dst))
                 val color = pixels[src]
                 if (coverage != null) coverage[dst] = alphaProduct(color ushr 24, alpha).toByte()
-                target[dst] = if (passthrough) mixPixels(color, target[dst], alpha)
-                    else compositeOver(color, target[dst], alpha, blend)
+                when {
+                    passthrough -> target[dst] = mixPixels(color, target[dst], alpha)
+                    color ushr 24 == 0 || alpha == 0 -> Unit
+                    color ushr 24 == 255 && alpha == 255 && blend == NORMAL_MODE -> target[dst] = color
+                    else -> target[dst] = compositeOver(color, target[dst], alpha, blend)
+                }
                 src++
                 dst++
             }
@@ -591,8 +737,8 @@ private fun mixPixels(source: Int, target: Int, share: Int): Int {
 
 private const val PASS_THROUGH_MODE = 0x70617373
 private const val MAX_PREVIEW_BUFFERS = 12_000_000L
+private const val MAX_REGION_STRIP_PIXELS = 512L * 1024
 private const val MAX_PREVIEW_DRAW_PIXELS = 64_000_000.0
-private const val MAX_PREVIEW_WORK = 384L * 1024 * 1024
 private val RASTER_CACHE_TAGS = setOf(0x54795368, 0x74795368, 0x536f4c64, 0x536f4c45, 0x506c4c64, 0x706c4c64)
 
 internal fun writePsdComposite(writer: DataOutputStream, image: PsdImage, checkCancelled: () -> Unit) {
@@ -628,17 +774,17 @@ internal class PsdRows(
     private val dataStart = range.start + 2
     private var rleOffsets: IntArray? = null
 
-    fun read(area: PsdRenderArea, planes: Int, checkCancelled: () -> Unit,
+    fun read(area: PsdRenderArea, planes: Int, checkCancelled: () -> Unit, strips: PsdStripCache? = null,
         row: (plane: Int, y: Int, bytes: ByteArray, firstX: Int) -> Unit) {
         require(area.left in 0 until area.right && area.right <= width &&
             area.top in 0 until area.bottom && area.bottom <= height && planes in 1..channels)
+        val firstX = if (depth == 1) area.left and -8 else area.left
+        val xOffset = firstX * depth / 8
+        val lastX = area.left + (area.width - 1) * area.sampling
+        val length = ((lastX - firstX + 1) * depth + 7) / 8
         when (compression) {
             0 -> {
                 if (rowBytes.toLong() * rows > range.end - dataStart) throw IOException("Truncated PSD pixels")
-                val firstX = if (depth == 1) area.left and -8 else area.left
-                val xOffset = firstX * depth / 8
-                val lastX = area.left + (area.width - 1) * area.sampling
-                val length = ((lastX - firstX + 1) * depth + 7) / 8
                 val buffer = ByteArray(length)
                 for (plane in 0 until planes) for (y in area.top until area.bottom step area.sampling) {
                     checkCancelled()
@@ -649,29 +795,48 @@ internal class PsdRows(
             }
             1 -> {
                 val offsets = offsets(planes, checkCancelled)
-                val unpacked = ByteArray(rowBytes)
-                for (plane in 0 until planes) for (y in area.top until area.bottom step area.sampling) {
-                    checkCancelled()
-                    val index = plane * height + y
-                    unpackPsdRow(PsdInput(source, offsets[index], offsets[index + 1]), unpacked, checkCancelled)
-                    row(plane, y, unpacked, 0)
+                val unpacked = ByteArray(length)
+                val packed = PsdPackedRows(source, checkCancelled, strips?.packedBuffer ?: ByteArray(0))
+                val readAhead = source.packedReadAhead
+                for (plane in 0 until planes) {
+                    val last = plane * height + area.top + (area.height - 1) * area.sampling
+                    val planeEnd = offsets[last + 1]
+                    for (y in area.top until area.bottom step area.sampling) {
+                        checkCancelled()
+                        val index = plane * height + y
+                        val start = offsets[index]
+                        val limit = when {
+                            area.sampling == 1 -> planeEnd
+                            readAhead > 0 && index < last && offsets[index + area.sampling + 1] - start <= readAhead ->
+                                start + minOf(readAhead, planeEnd - start)
+                            else -> offsets[index + 1]
+                        }
+                        packed.unpack(start, offsets[index + 1], limit, rowBytes, xOffset, unpacked)
+                        row(plane, y, unpacked, firstX)
+                    }
                 }
             }
             2, 3 -> {
                 val lastRow = (planes - 1) * height + area.bottom
-                if (rowBytes.toLong() * lastRow > MAX_INFLATED_BYTES) throw IOException("PSD image is too large to decode")
+                if (rowBytes.toLong() * lastRow > MAX_INFLATED_BYTES) throw PsdRenderLimitException("PSD image is too large to decode")
                 val unpacked = ByteArray(rowBytes)
-                inflatedInput().use { inflated ->
-                    for (index in 0 until lastRow) {
+                val saved = strips?.resume(range, area.top)
+                val input = saved?.input ?: inflatedInput()
+                var retained = false
+                try {
+                    for (index in (saved?.next ?: 0) until lastRow) {
                         checkCancelled()
                         val plane = index / height
                         val y = index % height
-                        inflated.readFully(unpacked)
+                        input.readFully(unpacked)
                         if (y in area.top until area.bottom && (y - area.top) % area.sampling == 0) {
                             if (compression == 3) undoPsdPrediction(unpacked, depth)
                             row(plane, y, unpacked, 0)
                         }
                     }
+                    if (lastRow < height && strips != null) retained = strips.retain(range, input, lastRow)
+                } finally {
+                    if (!retained) input.close()
                 }
             }
             else -> throw IOException("Unsupported PSD compression")
@@ -696,22 +861,28 @@ internal class PsdRows(
     }
 
     private fun inflatedInput(): DataInputStream =
-        DataInputStream(InflaterInputStream(source.stream(dataStart, range.end - dataStart).buffered(64 * 1024)))
+        DataInputStream(InflaterInputStream(source.stream(dataStart, range.end - dataStart).buffered(8192)))
 
     @Synchronized private fun offsets(planes: Int, checkCancelled: () -> Unit): IntArray {
         val count = planes * height
         rleOffsets?.let { if (it.size > count) return it }
         val entrySize = if (version == 2) 4 else 2
         val table = PsdInput(source, dataStart, range.end).range(rows * entrySize)
-        val sizes = PsdInput(source, table.start, table.end)
+        val sizes = ByteArray(minOf(PACKED_BUFFER_SIZE, count * entrySize))
         val offsets = IntArray(count + 1)
         var end = table.end
-        for (index in 0 until count) {
-            if (index % 256 == 0) checkCancelled()
-            val length = if (version == 2) sizes.length() else sizes.u16()
-            if (length > range.end - end) throw IOException("Truncated PSD pixels")
-            offsets[index] = end
-            end += length
+        var index = 0
+        while (index < count) {
+            checkCancelled()
+            val length = minOf(sizes.size, (count - index) * entrySize)
+            source.read(table.start + index * entrySize, sizes, 0, length)
+            for (at in 0 until length step entrySize) {
+                if (index % 256 == 0) checkCancelled()
+                val size = if (version == 2) (ushort(sizes, at) shl 16) or ushort(sizes, at + 2) else ushort(sizes, at)
+                if (size !in 0..(range.end - end)) throw IOException("Truncated PSD pixels")
+                offsets[index++] = end
+                end += size
+            }
         }
         offsets[count] = end
         rleOffsets = offsets
@@ -719,27 +890,58 @@ internal class PsdRows(
     }
 }
 
-private fun unpackPsdRow(input: PsdInput, output: ByteArray, checkCancelled: () -> Unit) {
-    var at = 0
-    var lastCheck = input.position
-    while (input.remaining > 0) {
-        if (input.position - lastCheck >= 64 * 1024) {
-            checkCancelled()
-            lastCheck = input.position
-        }
-        val header = input.u8().toByte().toInt()
-        if (header == -128) continue
-        val count = if (header >= 0) header + 1 else 1 - header
-        if (count > output.size - at) throw IOException("Invalid PSD compressed row")
-        if (header >= 0) {
-            val literals = input.range(count)
-            input.bytes.read(literals.start, output, at, count)
-        } else {
-            output.fill(input.u8().toByte(), at, at + count)
-        }
-        at += count
+internal const val PACKED_BUFFER_SIZE = 64 * 1024
+
+private class PsdPackedRows(private val source: PsdSource, private val checkCancelled: () -> Unit,
+    private var buffer: ByteArray) {
+    private var start = 0
+    private var end = 0
+
+    private fun fill(position: Int, limit: Int) {
+        checkCancelled()
+        val length = minOf(PACKED_BUFFER_SIZE, limit - position)
+        if (length > buffer.size) buffer = ByteArray(maxOf(length, minOf(PACKED_BUFFER_SIZE, buffer.size * 2)))
+        source.read(position, buffer, 0, length)
+        start = position
+        end = position + length
     }
-    if (at != output.size) throw IOException("Truncated PSD compressed row")
+
+    // A block may span several rows, but a PackBits packet must end inside its own row.
+    fun unpack(first: Int, rowEnd: Int, limit: Int, rowBytes: Int, xOffset: Int, output: ByteArray) {
+        var position = first
+        var at = 0
+        val xEnd = xOffset + output.size
+        while (position < rowEnd) {
+            if (position >= end) fill(position, limit)
+            val header = buffer[position++ - start].toInt()
+            if (header == -128) continue
+            val count = if (header >= 0) header + 1 else 1 - header
+            val encoded = if (header >= 0) count else 1
+            if (count > rowBytes - at) throw IOException("Invalid PSD compressed row")
+            if (encoded > rowEnd - position) throw IOException("Truncated PSD compressed row")
+            if (at < xEnd && at + count > xOffset) {
+                val from = maxOf(at, xOffset)
+                val to = minOf(at + count, xEnd)
+                if (header >= 0) {
+                    var input = position + (from - at)
+                    var dest = from - xOffset
+                    while (dest < to - xOffset) {
+                        if (input >= end) fill(input, limit)
+                        val chunk = minOf(to - xOffset - dest, end - input)
+                        buffer.copyInto(output, dest, input - start, input - start + chunk)
+                        input += chunk
+                        dest += chunk
+                    }
+                } else {
+                    if (position >= end) fill(position, limit)
+                    output.fill(buffer[position - start], from - xOffset, to - xOffset)
+                }
+            }
+            position += encoded
+            at += count
+        }
+        if (at != rowBytes) throw IOException("Truncated PSD compressed row")
+    }
 }
 
 private fun undoPsdPrediction(row: ByteArray, depth: Int) {

@@ -364,12 +364,21 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
         insertOperation(request, title)
         publish()
     }
-    private fun insertOperation(request: OperationRequest, title: String) {
+    internal suspend fun recordDocumentFailure(request: OperationRequest, title: String, detail: String) = io {
+        // Scheduling can fail after enqueue has committed. Leave the durable request alone in that case.
+        if (readableDatabase.rawQuery("SELECT 1 FROM operations WHERE id=?", arrayOf(request.id)).use { it.moveToFirst() }) return@io
+        insertOperation(request, title, detail)
+        pruneOperationHistory()
+        publish()
+    }
+    private fun insertOperation(request: OperationRequest, title: String, failure: String? = null) {
         val vault = request.involvesVault
         if (vault) check(request.vaultProviders.none { it in closedVaults }) { "Vault closed" }
         writableDatabase.insertOrThrow("operations", null, ContentValues().apply {
             put("id", request.id); put("created", System.currentTimeMillis()); put("payload", if (vault) VAULT_JOB + (if (request.overwriteSource) "overwrite/" else "") + request.id else json.encodeToString(request))
-            put("title", if (vault) "Vault operation" else title); put("status", "QUEUED")
+            put("title", if (vault) "Vault operation" else title)
+            put("status", if (failure == null) "QUEUED" else "FAILED")
+            if (failure != null) put("detail", failure)
             put("procedure_id", request.procedureId)
         })
         if (vault) vaultRequests[request.id] = request

@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
@@ -21,7 +22,12 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.lunaexplorer.core.PsdRenderLimitException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -29,6 +35,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.io.IOException
 import androidx.compose.ui.graphics.Color as ComposeColor
 
 @RunWith(RobolectricTestRunner::class)
@@ -36,6 +43,158 @@ import androidx.compose.ui.graphics.Color as ComposeColor
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ZoomImageTilesUiTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun loadsTheMiddleOfALargeViewportBeforeItsEdges() {
+        val reads = mutableListOf<Int>()
+        val detail = ZoomImageDetail(IntSize(1536, 32)) { area, _ ->
+            reads += area.left
+            edgeBitmap(area.left, area.width, area.height).asImageBitmap()
+        }
+        val overview = BitmapPainter(Bitmap.createBitmap(32, 1, Bitmap.Config.ARGB_8888).asImageBitmap())
+        compose.setContent {
+            val view = ZoomImageViewport(Rect(-448f, 0f, 1088f, 32f), IntSize(640, 32))
+            Box(Modifier.size(640.dp, 32.dp)) { ZoomImageSurface(overview, "Tiled", detail, view) }
+        }
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.runOnIdle {
+            assertEquals(3, reads.size)
+            assertEquals(511, reads.first())
+        }
+    }
+
+    @Test fun retriesOnlyTheFailedTileAndRetainsSuccessfulDetail() {
+        val attempts = IntArray(2)
+        val failures = mutableListOf<ZoomImageFailure>()
+        val detail = ZoomImageDetail(IntSize(1024, 32), onFailure = { if (it != null) failures.add(it) }) { area, _ ->
+            val index = if (area.left == 0) 0 else 1
+            attempts[index]++
+            if (index == 1 && attempts[index] == 1) throw IOException("Transient read failure")
+            edgeBitmap(area.left, area.width, area.height).asImageBitmap()
+        }
+        showTiles(detail) { -448f }
+
+        compose.mainClock.advanceTimeBy(1_000)
+        val result = compose.onNodeWithContentDescription("Tiled").captureToImage().asAndroidBitmap()
+        assertEquals(Color.BLACK, result.getPixel(result.width / 4, result.height / 2))
+        assertEquals(Color.WHITE, result.getPixel(result.width * 3 / 4, result.height / 2))
+        assertEquals(listOf(1, 2), attempts.toList())
+        assertTrue(failures.isEmpty())
+    }
+
+    @Test fun reportsOnlyVisibleFailuresAndDoesNotRetryIndefinitely() {
+        var attempts = 0
+        var failure: ZoomImageFailure? = null
+        val left = mutableStateOf(-448f)
+        val detail = ZoomImageDetail(IntSize(1024, 32), onFailure = { failure = it }) { area, _ ->
+            if (area.left == 0) {
+                attempts++
+                if (attempts <= 2) throw IOException("Read failure")
+            }
+            edgeBitmap(area.left, area.width, area.height).asImageBitmap()
+        }
+        showTiles(detail) { left.value }
+        compose.mainClock.advanceTimeBy(2_000)
+        compose.runOnIdle {
+            assertEquals(2, attempts)
+            assertEquals(ZoomImageFailure.UNAVAILABLE, failure)
+            left.value = -700f
+        }
+        compose.runOnIdle {
+            assertNull(failure)
+            left.value = 0f
+        }
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.runOnIdle {
+            assertEquals(3, attempts)
+            assertNull(failure)
+        }
+    }
+
+    @Test fun renderLimitIsNotRetriedAndOtherTilesStillRender() {
+        val attempts = IntArray(2)
+        var failure: ZoomImageFailure? = null
+        val detail = ZoomImageDetail(IntSize(1024, 32), onFailure = { failure = it },
+            isRenderLimit = { it is PsdRenderLimitException }) { area, _ ->
+            val index = if (area.left == 0) 0 else 1
+            attempts[index]++
+            if (index == 0) throw PsdRenderLimitException("Render limit")
+            edgeBitmap(area.left, area.width, area.height).asImageBitmap()
+        }
+        showTiles(detail) { -448f }
+        compose.mainClock.advanceTimeBy(1_000)
+        val result = compose.onNodeWithContentDescription("Tiled").captureToImage().asAndroidBitmap()
+        assertEquals(Color.RED, result.getPixel(result.width / 4, result.height / 2))
+        assertEquals(Color.WHITE, result.getPixel(result.width * 3 / 4, result.height / 2))
+        assertEquals(ZoomImageFailure.LIMIT, failure)
+        assertEquals(listOf(1, 1), attempts.toList())
+    }
+
+    @Test fun memoryFailureKeepsVisibleTilesWithoutRetryingUnderPressure() {
+        val attempts = IntArray(2)
+        var failure: ZoomImageFailure? = null
+        val left = mutableStateOf(-448f)
+        val detail = ZoomImageDetail(IntSize(1024, 32), onFailure = { failure = it }) { area, _ ->
+            val index = if (area.left == 0) 0 else 1
+            attempts[index]++
+            if (index == 1) throw OutOfMemoryError("No bitmap space")
+            edgeBitmap(area.left, area.width, area.height).asImageBitmap()
+        }
+        showTiles(detail) { left.value }
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.runOnIdle {
+            assertEquals(ZoomImageFailure.MEMORY, failure)
+            left.value = 0f
+        }
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(1_000)
+        compose.runOnIdle {
+            assertNull(failure)
+            assertEquals(listOf(1, 1), attempts.toList())
+        }
+    }
+
+    @Test fun staleReadFailureAfterPanningCannotReplaceTheNewStatus() {
+        val started = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        var loadedNextTile = false
+        val failures = mutableListOf<ZoomImageFailure>()
+        val left = mutableStateOf(0f)
+        val detail = ZoomImageDetail(IntSize(1024, 32), onFailure = { if (it != null) failures.add(it) }) { area, _ ->
+            if (area.left == 0) {
+                started.complete(Unit)
+                withContext(NonCancellable) { resume.await() }
+                throw OutOfMemoryError("Stale read")
+            }
+            loadedNextTile = true
+            edgeBitmap(area.left, area.width, area.height).asImageBitmap()
+        }
+        showTiles(detail) { left.value }
+        try {
+            compose.mainClock.advanceTimeBy(1_000)
+            compose.runOnIdle {
+                assertTrue(started.isCompleted)
+                left.value = -700f
+            }
+            compose.waitForIdle()
+            compose.mainClock.advanceTimeBy(1_000)
+            compose.runOnIdle { assertTrue(loadedNextTile) }
+        } finally {
+            resume.complete(Unit)
+        }
+        compose.mainClock.advanceTimeByFrame()
+        compose.runOnIdle { assertTrue(failures.isEmpty()) }
+    }
+
+    private fun showTiles(detail: ZoomImageDetail, left: () -> Float) {
+        val overview = BitmapPainter(Bitmap.createBitmap(32, 1, Bitmap.Config.ARGB_8888)
+            .apply { eraseColor(Color.RED) }.asImageBitmap())
+        compose.setContent {
+            val x = left()
+            val viewport = ZoomImageViewport(Rect(x, 0f, x + 1024, 32f), IntSize(128, 32))
+            Box(Modifier.size(128.dp, 32.dp)) { ZoomImageSurface(overview, "Tiled", detail, viewport) }
+        }
+    }
 
     @Test fun zoomReplacesOverviewPixelsEvenWhereTheDetailIsTransparent() {
         compose.setContent {

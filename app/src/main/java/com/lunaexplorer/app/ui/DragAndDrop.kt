@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Point
 import android.graphics.Typeface
 import android.text.TextPaint
+import android.view.DragEvent
 import android.view.HapticFeedbackConstants
 import android.view.View
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
@@ -64,23 +65,21 @@ import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.isVaultEntry
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 
-/** Drag payload, carried as the drag's localState. The ClipData holds only a label. */
-internal class LunaDrag(val entries: List<Entry>)
+internal class LunaDrag(val entries: List<Entry>) {
+    var preparation: Job? = null
+}
 
-private fun DragAndDropEvent.lunaEntries(): List<Entry>? =
-    (toAndroidDragEvent().localState as? LunaDrag)?.entries?.takeIf { it.isNotEmpty() }
+internal const val FILE_DRAG_LABEL = "Luna files"
 
 private val DRAG_TRIGGER = 6.dp
 
 /** Test seam: the platform drag needs a WindowManager, so gesture tests replace it. */
 internal typealias DragLift = (View, ClipData, View.DragShadowBuilder, LunaDrag) -> Unit
 
-internal val platformDrag: DragLift = { view, clip, shadow, payload ->
-    // No DRAG_FLAG_GLOBAL: the drag stays inside the app.
-    view.startDragAndDrop(clip, shadow, payload, View.DRAG_FLAG_OPAQUE)
-}
+internal val platformDrag: DragLift = ::startFileDrag
 
 internal var liftDrag: DragLift = platformDrag
 
@@ -90,7 +89,7 @@ internal class DragPickup(val entries: List<Entry>, sourceVisual: DragVisual) {
     private val privateDrag = entries.any { it.ref.isVaultEntry }
     val visual = if (privateDrag) DragVisual(null, null, false) else sourceVisual
     val clipLabel = when {
-        privateDrag -> "Vault items"
+        privateDrag -> FILE_DRAG_LABEL
         entries.size == 1 -> entries.first().name
         else -> "${entries.size} items"
     }
@@ -137,22 +136,26 @@ internal fun Modifier.lunaDragSource(
 
         val anchor = held.position
         val travel = DRAG_TRIGGER.toPx()
+        val payload = LunaDrag(picked.entries)
         var dragging = false
         // Consume the rest of the press even if no drag starts, so the release doesn't click. A platform
         // drag cancels this pointer stream.
-        do {
-            val event = awaitPointerEvent()
-            event.changes.forEach { it.consume() }
-            val moved = event.changes.firstOrNull { it.id == down.id }
-            if (!dragging && picked.entries.isNotEmpty() && moved != null &&
-                (moved.position - anchor).getDistance() >= travel
-            ) {
-                dragging = true
-                liftDrag(view, ClipData.newPlainText("Luna", picked.clipLabel),
-                    DragTile(view, scale, direction, picked.visual, picked.entries.size, colours),
-                    LunaDrag(picked.entries))
-            }
-        } while (event.changes.any { it.pressed })
+        try {
+            do {
+                val event = awaitPointerEvent()
+                event.changes.forEach { it.consume() }
+                val moved = event.changes.firstOrNull { it.id == down.id }
+                if (!dragging && picked.entries.isNotEmpty() && moved != null &&
+                    (moved.position - anchor).getDistance() >= travel
+                ) {
+                    dragging = true
+                    liftDrag(view, ClipData.newPlainText("Luna", picked.clipLabel),
+                        DragTile(view, scale, direction, picked.visual, picked.entries.size, colours), payload)
+                }
+            } while (event.changes.any { it.pressed })
+        } finally {
+            payload.preparation?.cancel()
+        }
     }
 }
 
@@ -246,14 +249,24 @@ internal class DragTile(
     }
 }
 
-internal fun Modifier.lunaDropTarget(target: DragAndDropTarget): Modifier =
-    dragAndDropTarget(shouldStartDragAndDrop = { it.lunaEntries() != null }, target = target)
+@Composable
+internal fun Modifier.lunaDropTarget(target: DragAndDropTarget): Modifier {
+    val lock = LocalAppScreenLock.current
+    return dragAndDropTarget(shouldStartDragAndDrop = {
+        val event = it.toAndroidDragEvent()
+        lock?.canAccess != false && when (val local = event.localState) {
+            is LunaDrag -> local.entries.isNotEmpty()
+            null -> event.clipDescription != null
+            else -> false
+        }
+    }, target = target)
+}
 
 /** Remembered once, callbacks read through rememberUpdatedState: a new target instance mid-drag loses the drag. */
 @Composable
 internal fun rememberDropTarget(
     onHover: (Boolean) -> Unit,
-    onDrop: (List<Entry>) -> Unit,
+    onDrop: (DragEvent) -> Boolean,
 ): DragAndDropTarget {
     val hover = rememberUpdatedState(onHover)
     val drop = rememberUpdatedState(onDrop)
@@ -264,9 +277,7 @@ internal fun rememberDropTarget(
             override fun onEnded(event: DragAndDropEvent) { hover.value(false) }
             override fun onDrop(event: DragAndDropEvent): Boolean {
                 hover.value(false)
-                val entries = event.lunaEntries() ?: return false
-                drop.value(entries)
-                return true
+                return drop.value(event.toAndroidDragEvent())
             }
         }
     }
@@ -274,21 +285,22 @@ internal fun rememberDropTarget(
 
 @Composable
 internal fun rememberAreaDropTarget(
-    onHover: (Offset?) -> Unit,
-    onDrop: (List<Entry>, Offset) -> Boolean,
+    onHover: (Offset?, Boolean) -> Unit,
+    onDrop: (DragEvent, Offset) -> Boolean,
 ): DragAndDropTarget {
     val hover = rememberUpdatedState(onHover)
     val drop = rememberUpdatedState(onDrop)
     return remember {
         object : DragAndDropTarget {
-            override fun onMoved(event: DragAndDropEvent) { hover.value(event.rootPosition()) }
-            override fun onEntered(event: DragAndDropEvent) { hover.value(event.rootPosition()) }
-            override fun onExited(event: DragAndDropEvent) { hover.value(null) }
-            override fun onEnded(event: DragAndDropEvent) { hover.value(null) }
+            override fun onMoved(event: DragAndDropEvent) {
+                hover.value(event.rootPosition(), event.toAndroidDragEvent().localState == null)
+            }
+            override fun onEntered(event: DragAndDropEvent) = onMoved(event)
+            override fun onExited(event: DragAndDropEvent) { hover.value(null, false) }
+            override fun onEnded(event: DragAndDropEvent) { hover.value(null, false) }
             override fun onDrop(event: DragAndDropEvent): Boolean {
-                hover.value(null)
-                val entries = event.lunaEntries() ?: return false
-                return drop.value(entries, event.rootPosition())
+                hover.value(null, false)
+                return drop.value(event.toAndroidDragEvent(), event.rootPosition())
             }
         }
     }

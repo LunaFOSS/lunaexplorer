@@ -12,6 +12,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -33,9 +34,11 @@ import com.lunaexplorer.app.model.SubtitleAppearance
 import com.lunaexplorer.app.model.VideoExitBehavior
 import com.lunaexplorer.app.model.canFavoriteForSaving
 import com.lunaexplorer.app.storage.LunaDocumentsProvider
+import com.lunaexplorer.app.storage.NetworkDocumentRoot
 import com.lunaexplorer.app.storage.ViewerAdvertising
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 
 @Composable
 internal fun StorageAccessSettings(state: BrowserState, viewModel: BrowserViewModel, actions: LunaActions) {
@@ -102,48 +105,54 @@ private val START_SCREENS = listOf(Screen.HOME, Screen.BROWSER, Screen.STORAGE, 
     Screen.PROCEDURES)
 
 @Composable
-internal fun DocumentProviderSettings(preferences: Preferences, viewModel: BrowserViewModel, onChange: (Preferences) -> Unit) {
-    // Editors are inline: a text field in an AlertDialog inside the settings Dialog never goes idle.
-    var renaming by rememberSaveable { mutableStateOf<String?>(null) }
+internal fun DocumentProviderSettings(state: BrowserState, viewModel: BrowserViewModel, onChange: (Preferences) -> Unit) {
+    var editing by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
+    val preferences = state.preferences
+    val folders = preferences.servedFolders
 
     SwitchRow("Serve folders to other apps", preferences.documentsProvider) {
         onChange(preferences.copy(documentsProvider = it))
     }
-    preferences.servedFolders.forEach { served ->
-        ServedFolderRow(served, onOpen = {
-            adding = false
-            renaming = if (renaming == served.path) null else served.path
-        }) {
-            if (renaming == served.path) renaming = null
-            onChange(preferences.copy(servedFolders = preferences.servedFolders - served))
+    folders.forEach { served ->
+        val unavailable = remember(served, state.smbAccounts, state.transferAccounts, state.b2Accounts, state.webDavAccounts) {
+            val root = served.remote?.let { NetworkDocumentRoot.resolve(state, it) }
+            served.remote != null && (root == null || served.networkIdentity != root.identity)
         }
-        if (renaming == served.path) {
-            // Roots are identified by path, so a rename keeps the grants other apps already hold.
-            NameServedFolder(served, onCancel = { renaming = null }) { renamed ->
-                renaming = null
-                onChange(preferences.copy(servedFolders = preferences.servedFolders.map {
-                    if (it.path == served.path) it.copy(name = renamed) else it
-                }))
+        ServedFolderRow(served, unavailable, onOpen = {
+            adding = false
+            editing = if (editing == served.identity) null else served.identity
+        }) {
+            if (editing == served.identity) editing = null
+            onChange(preferences.copy(servedFolders = folders - served))
+        }
+        if (editing == served.identity) {
+            ServedFolderEditor(viewModel, preferences.showHidden, served, onCancel = { editing = null }) { changed ->
+                editing = null
+                onChange(preferences.copy(servedFolders = folders.map { if (it == served) changed else it }))
             }
         }
     }
     Spacer(Modifier.height(6.dp))
     if (!adding) {
-        OutlinedButton(onClick = { adding = true; renaming = null }, modifier = Modifier.settingsSearchAnchor("Add a folder")) { Text("Add a folder") }
+        OutlinedButton(onClick = { adding = true; editing = null }, modifier = Modifier.settingsSearchAnchor("Add a folder")) { Text("Add a folder") }
     } else {
-        AddServedFolder(viewModel, preferences.showHidden, onCancel = { adding = false }) { folder, name ->
+        ServedFolderEditor(viewModel, preferences.showHidden, onCancel = { adding = false }) { added ->
             adding = false
-            // No trimming: the path is stored exactly as typed.
-            if (folder.isNotBlank() && preferences.servedFolders.none { it.path == folder }) {
-                onChange(preferences.copy(servedFolders = preferences.servedFolders + ServedFolder(folder, name)))
+            val prior = folders.find { it.identity == added.identity }
+            val next = when {
+                prior == null -> folders + added
+                added.remote != null && prior.networkIdentity != added.networkIdentity ->
+                    folders.map { if (it == prior) added else it }
+                else -> return@ServedFolderEditor
             }
+            onChange(preferences.copy(servedFolders = next))
         }
     }
 }
 
 @Composable
-private fun ServedFolderRow(served: ServedFolder, onOpen: () -> Unit, onRemove: () -> Unit) {
+private fun ServedFolderRow(served: ServedFolder, unavailable: Boolean, onOpen: () -> Unit, onRemove: () -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
         .combinedClickable(onClick = onOpen, role = Role.Button),
         verticalAlignment = Alignment.CenterVertically) {
@@ -152,54 +161,71 @@ private fun ServedFolderRow(served: ServedFolder, onOpen: () -> Unit, onRemove: 
                 style = MaterialTheme.typography.bodyLarge)
             Text(served.path, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (unavailable) {
+                Text("Connection changed or removed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            } else if (served.remote != null || served.readOnly) {
+                val type = NetworkKind.entries.find { it.id == served.remote?.provider }
+                val access = if (served.readOnly) "Read only" else "Read and write"
+                Text(listOfNotNull(type?.title, access).joinToString(" · "), style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary)
+            }
         }
         ToolIcon(Icons.Outlined.Close, "Remove ${served.path}", onClick = onRemove)
     }
 }
 
-@Composable
-private fun NameServedFolder(served: ServedFolder, onCancel: () -> Unit, onDone: (String) -> Unit) {
-    var name by rememberSaveable(served.path) { mutableStateOf(served.name) }
-    OutlinedTextField(
-        value = name, onValueChange = { name = it },
-        label = { Text("Name") },
-        placeholder = { Text(LunaDocumentsProvider.titleOf(served.path)) },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Name for ${served.path}" },
-    )
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        TextButton(onClick = { onDone(name) }) { Text("Save") }
-        TextButton(onClick = onCancel) { Text("Cancel") }
-    }
-}
+private val servedFolderSaver = Saver<ServedFolder, String>(
+    save = { Json.encodeToString(ServedFolder.serializer(), it) },
+    restore = { Json.decodeFromString(ServedFolder.serializer(), it) },
+)
 
 @Composable
-private fun AddServedFolder(viewModel: BrowserViewModel, showHidden: Boolean, onCancel: () -> Unit, onAdd: (String, String) -> Unit) {
-    var folder by rememberSaveable { mutableStateOf("") }
-    var name by rememberSaveable { mutableStateOf("") }
-    var choosing by remember { mutableStateOf(false) }
-    val common by produceState(emptyList<Pair<String, String>>()) { value = viewModel.files.commonFolders() }
-    OutlinedTextField(
-        value = folder, onValueChange = { folder = it },
-        label = { Text("Folder") }, singleLine = true,
-        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Served folder" },
-    )
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        // A full window of its own, and without a text field: those never go idle in a dialog nested in this one.
-        AssistChip(onClick = { choosing = true }, label = { Text("Browse") },
-            leadingIcon = { Icon(Icons.Outlined.FolderOpen, null, Modifier.size(18.dp)) })
-        common.forEach { (title, path) -> SuggestionChip(onClick = { folder = path }, label = { Text(title) }) }
+private fun ServedFolderEditor(viewModel: BrowserViewModel, showHidden: Boolean, initial: ServedFolder? = null,
+    onCancel: () -> Unit, onDone: (ServedFolder) -> Unit) {
+    var draft by rememberSaveable(initial?.identity, stateSaver = servedFolderSaver) {
+        mutableStateOf(initial ?: ServedFolder(""))
     }
-    if (choosing) FolderChooser(viewModel, showHidden, onDismiss = { choosing = false }) { chosen -> folder = chosen; choosing = false }
+    if (initial == null) {
+        var choosing by remember { mutableStateOf(false) }
+        val common by produceState(emptyList<Pair<String, String>>()) { value = viewModel.files.commonFolders() }
+        fun local(path: String) {
+            draft = ServedFolder(path, draft.name, readOnly = draft.remote == null && draft.readOnly)
+        }
+        OutlinedTextField(
+            value = draft.path, onValueChange = ::local, readOnly = draft.remote != null,
+            label = { Text("Folder") }, singleLine = true,
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Served folder" },
+            trailingIcon = if (draft.remote == null) null else ({
+                ToolIcon(Icons.Outlined.Close, "Clear network folder") { local("") }
+            }),
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            AssistChip(onClick = { choosing = true }, label = { Text("Browse") },
+                leadingIcon = { Icon(Icons.Outlined.FolderOpen, null, Modifier.size(18.dp)) })
+            common.forEach { (title, path) -> SuggestionChip(onClick = { local(path) }, label = { Text(title) }) }
+        }
+        if (choosing) ReadableFolderChooser(viewModel, showHidden, onDismiss = { choosing = false }, serving = true) { ref, path ->
+            if (viewModel.isLocalFolder(ref)) local(path)
+            else NetworkDocumentRoot.resolve(viewModel.state.value, ref)?.let {
+                draft = ServedFolder(path, draft.name, ref, networkIdentity = it.identity)
+            }
+            choosing = false
+        }
+    }
     OutlinedTextField(
-        value = name, onValueChange = { name = it },
-        label = { Text("Name") },
-        placeholder = { Text(LunaDocumentsProvider.titleOf(folder)) },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Served folder name" },
+        value = draft.name, onValueChange = { draft = draft.copy(name = it) }, singleLine = true,
+        label = { Text("Name") }, placeholder = { Text(LunaDocumentsProvider.titleOf(draft.path)) },
+        modifier = Modifier.fillMaxWidth().semantics {
+            contentDescription = if (initial == null) "Served folder name" else "Name for ${initial.path}"
+        },
     )
+    if (draft.remote?.provider == NetworkKind.WEBDAV.id) {
+        Text("WebDAV · Read only", style = MaterialTheme.typography.bodyMedium)
+    } else {
+        SwitchRow("Read only", draft.readOnly) { draft = draft.copy(readOnly = it) }
+    }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { onAdd(folder, name) }, enabled = folder.isNotBlank()) { Text("Add") }
+        TextButton(onClick = { onDone(draft) }, enabled = draft.path.isNotBlank()) { Text(if (initial == null) "Add" else "Save") }
         TextButton(onClick = onCancel) { Text("Cancel") }
     }
 }
@@ -308,6 +334,14 @@ internal fun AdvancedSettings(
     Spacer(Modifier.height(8.dp))
     SwitchRow("Allow picture in picture while Luna is locked", preferences.pipWhileAppLocked) {
         onChange(preferences.copy(pipWhileAppLocked = it))
+    }
+    SettingsSectionHeading("Navigation")
+    SwitchRow("New tabs inherit history", preferences.inheritTabHistory) {
+        onChange(preferences.copy(inheritTabHistory = it))
+    }
+    Spacer(Modifier.height(8.dp))
+    SwitchRow("Open system Files in a new window", preferences.newSystemFilesWindow) {
+        onChange(preferences.copy(newSystemFilesWindow = it))
     }
     SettingsSectionHeading("Operations")
     OperationHistoryLimit(preferences.operationHistoryLimit) { limit ->

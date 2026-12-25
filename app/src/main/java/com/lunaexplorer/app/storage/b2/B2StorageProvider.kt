@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.storage.b2
 
 import com.lunaexplorer.app.debug.DebugLog
+import com.lunaexplorer.app.storage.NetworkDocumentRoot
 import com.lunaexplorer.app.storage.RemoteChannel
 import com.lunaexplorer.app.storage.RemoteReading
 import com.lunaexplorer.app.storage.openRemoteHandle
@@ -51,6 +52,18 @@ import java.net.URLConnection
 import java.nio.channels.SeekableByteChannel
 import java.util.concurrent.ConcurrentHashMap
 
+internal fun b2DocumentRoot(accounts: List<B2Account>, ref: NodeRef): NetworkDocumentRoot? {
+    val parts = ref.key.split(':', limit = 3)
+    if (parts.size != 3 || parts[0].isEmpty() || !NetworkDocumentRoot.validPart("b2", parts[1])) return null
+    val account = accounts.singleOrNull { it.id == parts[0] } ?: return null
+    if (account.keyId.isBlank() || account.options.timeoutSeconds !in 1..600 || account.options.partMegabytes !in 5..5000 ||
+        !account.wholeAccount && account.bucket != parts[1]) return null
+    val prefix = "${account.id}:${parts[1]}:"
+    return NetworkDocumentRoot.scoped(ref, listOf(account.keyId), needsCredentials = true) {
+        if (it.key.startsWith(prefix)) it.key.substring(prefix.length) else null
+    }
+}
+
 // Empty folders use zero-byte markers because B2 stores only objects and name prefixes.
 class B2StorageProvider(
     private val accounts: () -> List<B2Account>,
@@ -71,6 +84,11 @@ class B2StorageProvider(
     private val sweepPage = (pageSize * 10).coerceAtMost(LARGEST_PAGE)
     /** Ref key to the id of the empty version [create] uploaded, which the first write then removes. */
     private val placeholders = ConcurrentHashMap<String, String>()
+
+    // Android's createDocument publishes a real empty file. A later save is a separate version.
+    internal fun finishDocumentCreation(ref: NodeRef) {
+        placeholders.remove(ref.key)
+    }
 
     override fun supportsVersionHistory(ref: NodeRef, directory: Boolean): Boolean =
         runCatching { place(ref) }.getOrNull()?.let { place ->

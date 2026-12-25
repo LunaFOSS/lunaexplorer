@@ -123,6 +123,9 @@ class PsdVisibilityPreviewTest {
         val expected = 0x800000ff.toInt()
         assertArrayEquals(intArrayOf(expected, 0), document.render(hidden)!!.argb)
         assertArrayEquals(intArrayOf(expected), document.renderRegion(0, 0, 1, 1, hidden)!!.argb)
+        val base = hidden.map { if (it.name.startsWith("Clip")) it.copy(visible = false) else it }
+        assertArrayEquals(intArrayOf(0x8000ff00.toInt(), 0), document.render(base)!!.argb)
+        document.withRenderedRows(hidden, {}) { rows -> assertArrayEquals(intArrayOf(expected, 0), rows(0, 1)) }
     }
 
     @Test fun `temporary visibility respects soft light and component blending`() {

@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.storage.transfer
 
+import com.lunaexplorer.app.storage.NetworkDocumentRoot
 import com.lunaexplorer.app.storage.RemoteFailure
 import com.lunaexplorer.app.storage.RemoteReader
 import com.lunaexplorer.app.storage.ShellAddressable
@@ -37,6 +38,18 @@ import java.nio.channels.NonWritableChannelException
 import java.nio.channels.SeekableByteChannel
 import java.util.UUID
 import kotlin.coroutines.CoroutineContext
+
+internal fun transferDocumentRoot(accounts: List<TransferAccount>, ref: NodeRef): NetworkDocumentRoot? {
+    val id = ref.key.substringBefore(':')
+    val account = accounts.singleOrNull { it.id == id && it.protocol.providerId == ref.provider } ?: return null
+    if (account.validationError() != null) return null
+    val prefix = "$id:"
+    val endpoint = listOf(account.host, account.port.toString(), account.rootPath, account.username,
+        account.anonymous.toString(), account.security.name, account.hostKeyFingerprint)
+    return NetworkDocumentRoot.scoped(ref, endpoint, account.protocol != TransferProtocol.FTP || !account.anonymous) {
+        if (it.key.startsWith(prefix)) it.key.substring(prefix.length) else null
+    }
+}
 
 class TransferStorageProvider(
     override val id: String,

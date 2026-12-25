@@ -60,6 +60,39 @@ class VaultOverviewTest {
     }
 
     @Config(shadows = [WindowFocus::class])
+    @Test fun `temporary focus loss keeps an unlocked ordinary folder visible but still covers sensitive content`() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup()
+        val window = activity.get().window
+        val overview = VaultOverview(activity.get())
+        val main = shadowOf(Looper.getMainLooper())
+        fun covered() = ShadowDialog.getLatestDialog()?.isShowing == true
+        try {
+            val focus = Shadow.extract<WindowFocus>(window.decorView.windowId)
+            focus.focused = true
+            overview.browser(false)
+            overview.appLock(enabled = true, locked = false)
+            main.idle()
+            focus.focused = false
+            overview.windowFocusChanged(false)
+            main.idle()
+            assertFalse(covered())
+            assertFalse(window.attributes.flags and LayoutParams.FLAG_SECURE != 0)
+            overview.addDialog()
+            assertTrue(covered())
+            overview.removeDialog()
+            assertFalse(covered())
+            overview.leaving(true)
+            assertTrue(covered())
+            overview.appLock(enabled = true, locked = true)
+            overview.leaving(false)
+            assertTrue(covered())
+        } finally {
+            overview.close()
+            activity.pause().stop().destroy()
+        }
+    }
+
+    @Config(shadows = [WindowFocus::class])
     @Test fun `a protected folder stays visible while its menu takes focus`() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup()
         val window = activity.get().window

@@ -67,11 +67,19 @@ class ArchiveExtractBarTest {
 
     @Test fun `extract is on the bar itself, not behind More`() {
         memberSelected()
-        compose.setContent { SelectedFilesBar() }
+        val actions = LunaActions(grantFolder = {}, shareFiles = { null }, openWith = { _, _, _ -> },
+            shareReport = {}, requestFullAccess = {}, openSystemBrowser = {})
+        compose.setContent { LunaApp(viewModel, actions) }
 
         compose.onNodeWithText("Extract").assertExists()
         compose.onNodeWithText("Extract").performClick()
-        compose.waitForIdle()
+        compose.onNodeWithText("Extract here").assertExists()
+        assertTrue(state.message.orEmpty().contains("Extract here"))
+        compose.onNodeWithText("Paste, keep").assertDoesNotExist()
+        compose.runOnIdle { viewModel.back() }
+        compose.waitUntil(10_000) { compose.waitForIdle(); state.canPasteHere && !state.loading }
+        compose.onNodeWithText("Extract, keep").assertIsEnabled().performClick()
+        assertTrue(harness.awaitUntil { state.operations.any { it.title.startsWith("Extract ") } })
         assertEquals(listOf("payload.txt"), state.clipboard?.entries?.map { it.name })
     }
 

@@ -2,6 +2,7 @@ package com.lunaexplorer.app.model
 
 import com.lunaexplorer.app.storage.MediaCategory
 import com.lunaexplorer.app.storage.ViewerAdvertising
+import com.lunaexplorer.core.NodeRef
 import kotlinx.serialization.Serializable
 
 enum class SortOrder(val label: String) {
@@ -101,9 +102,17 @@ enum class Accent(val label: String) {
     CUSTOM("Custom"),
 }
 
-// The path identifies the root so renaming it preserves external grants; a blank name uses the folder name.
+// For a network folder the path is a display label only.
 @Serializable
-data class ServedFolder(val path: String, val name: String = "")
+data class ServedFolder(
+    val path: String,
+    val name: String = "",
+    val remote: NodeRef? = null,
+    val readOnly: Boolean = remote != null,
+    val networkIdentity: String? = null,
+) {
+    internal val identity: String get() = remote?.let { "remote:${it.provider}:${it.key}" } ?: path
+}
 
 @Serializable
 data class Preferences(
@@ -184,6 +193,8 @@ data class Preferences(
     val sidebarTools: List<HomeTool> = HomeTool.sidebarDefaults,
     val sidebarCategories: List<MediaCategory> = MediaCategory.entries,
     val sidebarRecentCount: Int = 4,
+    val inheritTabHistory: Boolean = true,
+    val newSystemFilesWindow: Boolean = false,
     val requestEmojiFontOnStartup: Boolean = false,
     val explorerMenus: ExplorerMenus = ExplorerMenus(),
 ) {

@@ -6,6 +6,7 @@ import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
@@ -67,6 +68,7 @@ internal class AppScreenLock(private val activity: FragmentActivity, private val
     private var unlocked = false
     private var topResumed = true
     private var inPip = activity.isInPictureInPictureMode
+    private val unlockFromPane = { update(fromPane = true) }
     private var pipReturn: Application.ActivityLifecycleCallbacks? = null
     val returningFromPip: Boolean get() = pipReturn != null
     val unlockingPip: Boolean get() = returningFromPip && requested
@@ -87,6 +89,16 @@ internal class AppScreenLock(private val activity: FragmentActivity, private val
             Bundle().apply { putBoolean("requested", requested) }
         }
         activity.lifecycle.addObserver(this)
+        activity.addOnUserLeaveHintListener {
+            // In split screen, interacting with the other pane can also trigger a leave hint.
+            if (!activity.isInMultiWindowMode) {
+                overview.leaving(true)
+                leaving()
+            }
+        }
+        activity.addOnMultiWindowModeChangedListener {
+            if (it.isInMultiWindowMode) showSplitPane()
+        }
         activity.addOnPictureInPictureModeChangedListener { mode ->
             val wasInPip = inPip
             inPip = mode.isInPictureInPictureMode
@@ -139,9 +151,33 @@ internal class AppScreenLock(private val activity: FragmentActivity, private val
         return AutoCloseable { accessObservers.remove(observer) }
     }
 
-    override fun onResume(owner: LifecycleOwner) = update()
+    // Split screen can start a paused pane or resize a resumed activity without resuming it again.
+    private fun showSplitPane() {
+        val state = activity.lifecycle.currentState
+        if (!state.isAtLeast(Lifecycle.State.STARTED) || inPip || activity.isInPictureInPictureMode) return
+        overview.inactive(!topResumed || !state.isAtLeast(Lifecycle.State.RESUMED))
+        overview.leaving(false)
+        update()
+    }
+
+    override fun onStart(owner: LifecycleOwner) {
+        if (activity.isInMultiWindowMode) showSplitPane()
+    }
+
+    override fun onResume(owner: LifecycleOwner) {
+        overview.inactive(!topResumed)
+        overview.leaving(false)
+        update()
+    }
+
+    override fun onPause(owner: LifecycleOwner) {
+        overview.inactive(true)
+        // Older Android versions lack setRecentsScreenshotEnabled, so cover before the snapshot.
+        if (Build.VERSION.SDK_INT < 33 && !activity.isInMultiWindowMode) overview.leaving(true)
+    }
 
     override fun onStop(owner: LifecycleOwner) {
+        overview.leaving(true)
         if (!requested) endPipReturn()
         leaving()
     }
@@ -157,16 +193,28 @@ internal class AppScreenLock(private val activity: FragmentActivity, private val
 
     fun topResumed(active: Boolean) {
         topResumed = active
-        if (active) update() else leaving()
+        val resumed = activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        overview.inactive(!active || !resumed)
+        if (active) {
+            if (resumed) overview.leaving(false)
+            update()
+        }
     }
 
-    private fun update(launchUnlock: Boolean = true) {
+    private fun update(launchUnlock: Boolean = true, fromPane: Boolean = false) {
         val settings = settings ?: return
-        val interactive = launchUnlock && topResumed && activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-            !activity.isFinishing && !inPip && !activity.isInPictureInPictureMode
-        if (settings.enabled && !unlocked && interactive && !requested) unlocked = grace.resume(settings.timeoutSeconds)
+        val state = activity.lifecycle.currentState
+        val visible = launchUnlock && state.isAtLeast(Lifecycle.State.STARTED) && !activity.isFinishing &&
+            !inPip && !activity.isInPictureInPictureMode
+        val split = visible && activity.isInMultiWindowMode
+        val interactive = visible && topResumed && state.isAtLeast(Lifecycle.State.RESUMED)
+        // A visible pane may reuse a valid timeout without launching a prompt over the other app.
+        if (settings.enabled && !unlocked && !requested && (interactive || split)) {
+            unlocked = grace.resume(settings.timeoutSeconds)
+        }
         val locked = settings.enabled && !unlocked
-        overview.appLock(settings.enabled, locked && hasOpened)
+        val action = unlockFromPane.takeIf { locked && split && !requested }
+        overview.appLock(settings.enabled, locked && (hasOpened || split), action)
         val access = !locked
         if (canAccess != access) {
             canAccess = access
@@ -174,7 +222,7 @@ internal class AppScreenLock(private val activity: FragmentActivity, private val
             accessObservers.toList().forEach { it() }
         }
         if (!locked) hasOpened = true
-        if (locked && interactive && !requested) {
+        if (locked && !requested && (interactive || fromPane && split)) {
             requested = true
             launcher.launch(Intent(activity, AppUnlockActivity::class.java))
         }

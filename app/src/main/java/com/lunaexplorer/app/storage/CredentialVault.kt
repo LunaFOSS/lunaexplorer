@@ -46,6 +46,8 @@ class CredentialVault(private val file: File, private val keys: VaultKeys) {
     private val _secrets = MutableStateFlow<Secrets?>(null)
     val secrets: StateFlow<Secrets?> = _secrets
     val open: Boolean get() = _secrets.value != null
+    @Volatile internal var session = Any()
+        private set
 
     fun canLock(): Boolean = keys.canLock()
 
@@ -60,7 +62,10 @@ class CredentialVault(private val file: File, private val keys: VaultKeys) {
         return read
     }
 
-    fun close() { _secrets.value = null }
+    fun close() {
+        _secrets.value = null
+        session = Any()
+    }
 
     fun save(secrets: Secrets, locked: Boolean) {
         file.parentFile?.mkdirs()
@@ -79,7 +84,7 @@ class CredentialVault(private val file: File, private val keys: VaultKeys) {
     fun discard() {
         file.delete()
         keys.discardLockedKey()
-        _secrets.value = null
+        close()
     }
 
     private fun encode(secrets: Secrets, locked: Boolean): ByteArray {

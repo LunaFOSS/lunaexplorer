@@ -53,7 +53,8 @@ internal fun IncomingSaveDialog(entries: List<Entry>, viewModel: BrowserViewMode
     val favorites = remember(state.bookmarks, state.homeBookmarks) { state.saveFavorites() }
     SaveFilesToFolderDialog(viewModel, names, showHidden, skipVaultTransferWarning, onDismiss = viewModel::dismissIncomingSave,
         failureMessage = if (single == null) "The shared files could not be saved" else "The shared file could not be saved",
-        originalName = single?.name, saveFavorites = favorites) { folder, chosenNames, confirmed ->
+        originalName = single?.name, saveFavorites = favorites, initialDestination = state.incomingDropDestination,
+        fixedDestination = state.incomingDropDestination != null) { folder, chosenNames, confirmed ->
         val id = viewModel.saveIncoming(entries, folder, chosenNames, vaultConfirmed = confirmed)
         id.takeIf { single == null }
     }
@@ -89,11 +90,12 @@ internal fun SaveToFolderDialog(
     sourceRefs: List<NodeRef> = emptyList(),
     sourceFolder: NodeRef? = null,
     overwrite: DestinationOverwrite? = null,
+    savingIndicator: @Composable (() -> Unit)? = null,
     onSave: suspend (NodeRef, String, Boolean) -> String?,
 ) {
     SaveFilesToFolderDialog(viewModel, listOf(suggestedName), showHidden, skipVaultTransferWarning, onDismiss, failureMessage,
         originalName, sourceVault, initialDestination, sourceRefs = sourceRefs, sourceFolder = sourceFolder,
-        overwrite = overwrite) { folder, names, confirmed -> onSave(folder, names.single(), confirmed) }
+        overwrite = overwrite, savingIndicator = savingIndicator) { folder, names, confirmed -> onSave(folder, names.single(), confirmed) }
 }
 
 @Composable
@@ -112,6 +114,8 @@ internal fun SaveFilesToFolderDialog(
     sourceFolder: NodeRef? = null,
     overwrite: DestinationOverwrite? = null,
     sourceVaults: Set<String> = setOfNotNull(sourceVault),
+    fixedDestination: Boolean = false,
+    savingIndicator: @Composable (() -> Unit)? = null,
     onSave: suspend (NodeRef, List<String>, Boolean) -> String?,
 ) {
     var destination by remember { mutableStateOf(initialDestination) }
@@ -216,7 +220,8 @@ internal fun SaveFilesToFolderDialog(
                 if (original != null) {
                     Text(original.entry.name)
                 } else {
-                    TextButton(onClick = changeDestination, enabled = !busy) { Text(chosen.second) }
+                    if (fixedDestination) Text(chosen.second)
+                    else TextButton(onClick = changeDestination, enabled = !busy) { Text(chosen.second) }
                     val field: @Composable (Int) -> Unit = { index ->
                         val nameError = nameErrors[index]
                         OutlinedTextField(value = names[index], onValueChange = { value ->
@@ -229,7 +234,9 @@ internal fun SaveFilesToFolderDialog(
                 }
                 if (warn && destinationVault == null) Text("The destination will receive decrypted files.")
                 if (warn && !busy) SwitchRow("Skip transfer warnings this session", skip) { skip = it }
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (busy) {
+                    if (savingIndicator != null) savingIndicator() else LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },

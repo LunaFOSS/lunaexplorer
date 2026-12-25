@@ -201,6 +201,15 @@ class B2StorageProviderTest {
         assertEquals("The empty placeholder from create must not linger", 1, backend.versionsOf("media", "draft.txt").size)
     }
 
+    @Test fun `an empty published document remains a version when edited later`() = runBlocking {
+        val created = provider.create(root, "empty.txt", directory = false)
+        provider.finishDocumentCreation(created.ref)
+        provider.openWrite(created.ref).use { it.write("edited".toByteArray()) }
+
+        assertEquals("edited", backend.text("media", "empty.txt"))
+        assertEquals(2, backend.versionsOf("media", "empty.txt").size)
+    }
+
     @Test fun `replacing through commit keeps what it covered as an older version`() = runBlocking {
         backend.put("media", "final.txt", "original")
         val seen = provider.stat(at("final.txt"))

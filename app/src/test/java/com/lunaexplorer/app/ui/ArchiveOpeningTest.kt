@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.ui
 
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.storage.smb.FakeSmbConnector
 import com.lunaexplorer.app.storage.smb.SmbAccount
 import com.lunaexplorer.core.Entry
@@ -83,6 +84,26 @@ class ArchiveOpeningTest {
         assertEquals(where, state.location?.ref)
         assertNull(state.openingArchive)
         assertEquals("Giving up is not reported as a failure", message, state.message)
+    }
+
+    @Test fun `a new external file supersedes an archive that has not finished opening`() {
+        assertTrue(harness.awaitUntil { state.ready })
+        val previous = state.location
+        val note = java.io.File(harness.directory, "note.txt").apply { writeText("Hello") }
+        val archive = photos()
+        val (entered, gate) = gated()
+        viewModel.browseArchive(archive)
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            viewModel.openExternal(android.net.Uri.fromFile(note), "text/plain")
+            assertTrue(harness.awaitUntil { (state.overlay as? Overlay.Viewer)?.entry?.name == note.name })
+            assertNull(state.openingArchive)
+        } finally {
+            gate.countDown()
+        }
+        assertTrue(harness.awaitUntil { connector.share.readersOpen == 0 })
+        harness.idle()
+        assertEquals(previous, state.location)
     }
 
     @Test fun `an archive opening in one tab is given up on when another tab is opened`() {

@@ -32,6 +32,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -46,6 +47,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadow.api.Shadow
 import java.io.File
 import java.io.FileNotFoundException
+import java.nio.file.Files
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LunaApplication::class)
@@ -89,6 +91,7 @@ class LunaDocumentsProviderTest {
         LunaDocumentsProvider.graphOverride = null
         controller.shutdown()
         runCatching { graph.debugLog.close() }
+        graph.database.close()
     }
 
     private fun idOf(file: File, graph: AppGraph = this.graph): String =
@@ -173,6 +176,45 @@ class LunaDocumentsProviderTest {
         assertTrue(rows.getValue("photos").flags and Document.FLAG_SUPPORTS_DELETE != 0)
     }
 
+    @Test fun `a picker can save a JSON export in Download reached through the served volume`() {
+        val volume = requireNotNull(shared.parentFile)
+        val download = File(volume, "Download").apply { mkdir() }
+        runBlocking {
+            graph.database.saveSession(BrowserState(preferences = Preferences(documentsProvider = true,
+                servedFolders = listOf(ServedFolder(volume.absolutePath)))))
+        }
+        LunaDocumentsProvider.rootsChanged(context)
+        val volumeId = roots().use { c ->
+            assertTrue(c.moveToFirst())
+            c.getString(c.getColumnIndexOrThrow(Root.COLUMN_DOCUMENT_ID))
+        }
+        val folder = children(volumeId).getValue("Download")
+        assertTrue(folder.flags and Document.FLAG_DIR_SUPPORTS_CREATE != 0)
+        val name = "LunaPlayer-settings.json"
+        val uri = requireNotNull(DocumentsContract.createDocument(resolver, documentUri(folder.id), "application/json", name))
+        val json = """{"volume":5}"""
+        requireNotNull(resolver.openOutputStream(uri, "wt")).use { it.write(json.toByteArray()) }
+        assertEquals(json, File(download, name).readText())
+        val file = children(folder.id).getValue(name)
+        assertTrue(file.flags and Document.FLAG_SUPPORTS_WRITE != 0)
+        assertEquals(DocumentsContract.getDocumentId(uri), file.id)
+    }
+
+    @Test fun `a writable parent does not make read-only children writable in the picker`() {
+        val folder = File(shared, "photos")
+        val file = File(shared, "notes.txt")
+        try {
+            assumeTrue(folder.setWritable(false) && file.setWritable(false))
+            assumeTrue(!Files.isWritable(folder.toPath()) && !Files.isWritable(file.toPath()))
+            val rows = children(idOf(shared))
+            assertEquals(0, rows.getValue("photos").flags and Document.FLAG_DIR_SUPPORTS_CREATE)
+            assertEquals(0, rows.getValue("notes.txt").flags and Document.FLAG_SUPPORTS_WRITE)
+        } finally {
+            folder.setWritable(true)
+            file.setWritable(true)
+        }
+    }
+
     @Test fun `a cancelled document open reports platform cancellation without changing the file`() {
         val file = File(shared, "notes.txt")
         val cancelled = CancellationSignal()
@@ -248,6 +290,8 @@ class LunaDocumentsProviderTest {
             assertEquals("A write is served by the file's own path, and this one has none to give",
                 0, flags(File(saves, "save.dat")) and Document.FLAG_SUPPORTS_WRITE)
             assertEquals(0, flags(saves) and Document.FLAG_DIR_SUPPORTS_CREATE)
+            val listed = children(idOf(saves, assisted)).getValue("save.dat")
+            assertEquals(0, listed.flags and Document.FLAG_SUPPORTS_WRITE)
             val storage = Shadow.extract<CapturedStreamProxy>(context.getSystemService(StorageManager::class.java))
             provider.openDocument(idOf(File(saves, "save.dat"), assisted), "r", null).use { descriptor ->
                 assertNull("Luna must not consume a proxy it serves itself", storage.callback)
@@ -281,6 +325,26 @@ class LunaDocumentsProviderTest {
         ParcelFileDescriptor.AutoCloseOutputStream(provider.openDocument(id, "wt", null)).use { it.write("hi".toByteArray()) }
         assertEquals("hi", File(shared, "notes.txt").readText())
         assertThrows(FileNotFoundException::class.java) { provider.openDocument(idOf(File(shared, "photos")), "r", null) }
+    }
+
+    @Test fun `a read-only local subfolder keeps its restrictions inside a writable root`() {
+        val photos = File(shared, "photos")
+        val image = File(photos, "one.jpg")
+        runBlocking {
+            graph.database.saveSession(BrowserState(preferences = Preferences(documentsProvider = true,
+                servedFolders = listOf(ServedFolder(shared.absolutePath), ServedFolder(photos.absolutePath, readOnly = true)))))
+        }
+        LunaDocumentsProvider.rootsChanged(context)
+        val listed = children(idOf(shared))
+        assertEquals(0, listed.getValue("photos").flags)
+        assertTrue(listed.getValue("notes.txt").flags and Document.FLAG_SUPPORTS_WRITE != 0)
+        assertEquals(0, children(idOf(photos)).getValue("one.jpg").flags)
+        assertThrows(UnsupportedOperationException::class.java) { provider.createDocument(idOf(photos), "text/plain", "new") }
+        assertThrows(UnsupportedOperationException::class.java) { provider.renameDocument(idOf(image), "two.jpg") }
+        assertThrows(UnsupportedOperationException::class.java) { provider.deleteDocument(idOf(image)) }
+        assertThrows(UnsupportedOperationException::class.java) { provider.openDocument(idOf(image), "rw", null) }
+        assertThrows(IllegalArgumentException::class.java) { provider.openDocument(idOf(image), "rt", null) }
+        assertEquals(3, image.length())
     }
 
     @Test fun `create makes a file or a folder and tells watchers of the parent`() {

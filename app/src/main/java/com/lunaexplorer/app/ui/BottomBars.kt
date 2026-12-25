@@ -338,6 +338,14 @@ internal fun SelectionBar(
         }
     }
     dialogs.mergingPdfs?.let { PdfMergeDialog(it, viewModel) { dialogs.mergingPdfs = null } }
+    dialogs.vaultDrag?.let { requested ->
+        val unlocked by viewModel.unlockedFileVaults.collectAsState()
+        val allowed = selection.canShare && entries == requested && LocalAppScreenLock.current?.canAccess == true &&
+            requested.all { !it.ref.isVaultEntry || it.ref.provider in unlocked }
+        if (allowed) {
+            VaultFileDragDialog(requested) { dialogs.vaultDrag = null }
+        } else LaunchedEffect(requested) { dialogs.vaultDrag = null }
+    }
 }
 
 @Composable
@@ -371,7 +379,7 @@ internal fun ClipboardBar(clipboard: Clipboard, state: BrowserState, viewModel: 
     Surface(color = MaterialTheme.colorScheme.primaryContainer, tonalElevation = 3.dp) {
         Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            val unpacking = clipboard.extract != null || viewModel.carryingArchiveMembers()
+            val unpacking = viewModel.operations.isExtraction(clipboard)
             Icon(when {
                 unpacking -> Icons.Outlined.Unarchive
                 clipboard.move -> Icons.AutoMirrored.Outlined.DriveFileMove
@@ -396,11 +404,11 @@ internal fun ClipboardBar(clipboard: Clipboard, state: BrowserState, viewModel: 
             if (!clipboard.move && clipboard.extract == null) {
                 TextButton(onClick = {
                     viewModel.requireArchivePassword(clipboard.entries) { viewModel.operations.paste(keep = true) }
-                }, enabled = canPaste) { Text("Paste, keep") }
+                }, enabled = canPaste) { Text(if (unpacking) "Extract, keep" else "Paste, keep") }
             }
             TextButton(onClick = {
                 viewModel.requireArchivePassword(clipboard.entries) { viewModel.operations.paste() }
-            }, enabled = canPaste) { Text(if (unpacking) "Extract here" else "Paste here") }
+            }, enabled = canPaste) { Text(if (unpacking) EXTRACT_HERE else "Paste here") }
             ToolIcon(Icons.Outlined.Close, "Cancel", onClick = viewModel.operations::clearClipboard)
         }
     }

@@ -373,6 +373,7 @@ private fun PathMenuGroups(groups: List<List<PathMenuAction>>, configured: List<
 @Composable
 internal fun TabsBar(state: BrowserState, viewModel: BrowserViewModel, pickingFiles: Boolean = false) {
     val screenshots = LocalVaultScreenshots.current
+    val drops = rememberBrowserDrops(viewModel)
     Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f).fastHorizontalScroll(rememberScrollState())) {
@@ -385,8 +386,9 @@ internal fun TabsBar(state: BrowserState, viewModel: BrowserViewModel, pickingFi
                     }
                     val droppable = !pickingFiles && tab.screen == Screen.BROWSER && tab.virtualFolderId == null
                     var hovered by remember(tab.id) { mutableStateOf(false) }
-                    val target = rememberDropTarget(onHover = { hovered = it }) { items ->
-                        viewModel.dropOnto(items, tab.location.ref, tab.location.title)
+                    val target = rememberDropTarget(onHover = { hovered = it }) { event ->
+                        if (event.localState == null && viewModel.tabShowsResults(tab.id)) false
+                        else drops.drop(event, tab.location.ref, tab.location.title)
                     }
                     SpringLoad(hovered && !active) { viewModel.selectTab(tab.id) }
                     Surface(onClick = { viewModel.selectTab(tab.id) },

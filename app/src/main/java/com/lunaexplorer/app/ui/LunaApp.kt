@@ -481,7 +481,7 @@ private fun LunaScaffold(
         Overlay.Extract -> if (viewModel.insideArchive()) {
             LaunchedEffect(Unit) {
                 viewModel.operations.copySelection(move = false)
-                viewModel.showMessage("Open the folder to extract into, then Paste here")
+                viewModel.showMessage(EXTRACT_DESTINATION_HINT)
                 dismiss()
             }
         } else state.selectedEntries.singleOrNull()?.let { archive ->
@@ -495,7 +495,7 @@ private fun LunaScaffold(
                 if (here) viewModel.operations.extractArchive(archive, plan)
                 else {
                     viewModel.operations.carryExtract(archive, plan)
-                    viewModel.showMessage("Open the folder to extract into, then Extract here")
+                    viewModel.showMessage(EXTRACT_DESTINATION_HINT)
                 }
                 dismiss()
             }
@@ -567,28 +567,36 @@ private fun LunaScaffold(
         is Overlay.ShareWithoutMetadata -> ShareWithoutMetadataDialog(overlay.entries, viewModel, dismiss)
         is Overlay.FileConversion -> FileConversionDialog(overlay.entry, overlay.reduce, viewModel, dismiss)
         is Overlay.VersionHistory -> VersionHistoryDialog(overlay, state, viewModel, dismiss)
-        is Overlay.Viewer -> ViewerScreen(overlay.entry, overlay.kind, viewModel, overlay.initialPage, dismiss)
-        is Overlay.Package -> PackageSheet(overlay.entry, viewModel,
-            onInstall = { show(Overlay.Install(overlay.entry)) },
-            onBrowse = { dismiss(); viewModel.browseArchive(overlay.entry) },
-            onManifest = { show(Overlay.Manifest(overlay.entry)) },
-            onProperties = { show(Overlay.Properties(listOf(overlay.entry))) },
-            onOpenWith = { show(Overlay.Opening(overlay.entry)) },
-            onDismiss = dismiss)
+        is Overlay.Viewer -> key(overlay.externalLaunch) {
+            ViewerScreen(overlay.entry, overlay.kind, viewModel, overlay.initialPage, dismiss)
+        }
+        is Overlay.Package -> key(overlay.externalLaunch) {
+            PackageSheet(overlay.entry, viewModel,
+                onInstall = { show(Overlay.Install(overlay.entry)) },
+                onBrowse = { dismiss(); viewModel.browseArchive(overlay.entry) },
+                onManifest = { show(Overlay.Manifest(overlay.entry)) },
+                onProperties = { show(Overlay.Properties(listOf(overlay.entry))) },
+                onOpenWith = { show(Overlay.Opening(overlay.entry, overlay.externalLaunch)) },
+                onDismiss = dismiss)
+        }
         is Overlay.Install -> InstallDialog(overlay.entry, viewModel, dismiss)
         is Overlay.Manifest -> ManifestScreen(overlay.entry, viewModel, dismiss)
-        is Overlay.Opening -> OpenSheet(
-            overlay.entry, viewModel,
-            onInternal = { kind ->
-                if (kind == ViewerKind.NONE) { dismiss(); viewModel.browseArchive(overlay.entry) }
-                else viewModel.requireArchivePassword(overlay.entry) { show(Overlay.Viewer(overlay.entry, kind)) }
-            },
-            onExternal = { candidate, mime ->
-                dismiss()
-                viewModel.requireArchivePassword(overlay.entry) { actions.openWith(overlay.entry, candidate, mime) }
-            },
-            onDismiss = dismiss,
-        )
+        is Overlay.Opening -> key(overlay.externalLaunch) {
+            OpenSheet(
+                overlay.entry, viewModel,
+                onInternal = { kind ->
+                    if (kind == ViewerKind.NONE) { dismiss(); viewModel.browseArchive(overlay.entry) }
+                    else viewModel.requireArchivePassword(overlay.entry) {
+                        show(Overlay.Viewer(overlay.entry, kind, externalLaunch = overlay.externalLaunch))
+                    }
+                },
+                onExternal = { candidate, mime ->
+                    dismiss()
+                    viewModel.requireArchivePassword(overlay.entry) { actions.openWith(overlay.entry, candidate, mime) }
+                },
+                onDismiss = dismiss,
+            )
+        }
         is Overlay.ArchivePassword -> ArchivePasswordDialog(overlay.title, overlay.error, overlay.verifying,
             onUnlock = viewModel::unlockArchive, onDismiss = viewModel::dismissArchivePassword)
     }

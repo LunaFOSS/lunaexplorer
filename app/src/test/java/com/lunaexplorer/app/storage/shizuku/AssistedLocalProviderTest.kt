@@ -3,6 +3,7 @@ package com.lunaexplorer.app.storage.shizuku
 import com.lunaexplorer.app.storage.LocalRoot
 import com.lunaexplorer.app.storage.LocalStorageProvider
 import com.lunaexplorer.app.storage.PathProbe
+import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.RootKind
 import com.lunaexplorer.core.StorageError
@@ -58,6 +59,13 @@ class AssistedLocalProviderTest {
         File(temporary.root, "Android/media").mkdirs()
         File(temporary.root, "Download").mkdirs()
         File(temporary.root, "Download/notes.txt").writeText("notes")
+    }
+
+    @Test fun `the picker offers creation in Android media but not helper-only siblings`() = runBlocking {
+        val children = provider.listDocuments(at("Android")).toList().flatten().associateBy { it.name }
+        assertTrue(Capability.CREATE in children.getValue("media").capabilities)
+        assertFalse(Capability.CREATE in children.getValue("data").capabilities)
+        assertFalse(Capability.CREATE in children.getValue("obb").capabilities)
     }
 
     @Test fun `only what Android closes to apps goes to the helper`() = runBlocking {

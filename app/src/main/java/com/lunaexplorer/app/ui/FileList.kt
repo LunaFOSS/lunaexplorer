@@ -5,6 +5,8 @@ package com.lunaexplorer.app.ui
 import com.lunaexplorer.app.storage.shizuku.HelperState
 import androidx.compose.ui.platform.LocalContext
 import android.content.Context
+import android.view.DragEvent
+import androidx.compose.foundation.border
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -67,6 +69,7 @@ internal fun BrowserContent(
     onPick: (Entry) -> Unit = {},
 ) {
     val picker = actions.filePicker
+    val drops = rememberBrowserDrops(viewModel)
     val tabScrollState = rememberSaveableStateHolder()
     val archives = LocalArchives.current
     val virtual = state.view as? View.VirtualFolder
@@ -136,27 +139,26 @@ internal fun BrowserContent(
         val row = index?.let { Sections.entryIndexAt(state.rowSections, it) } ?: return null
         return state.entries.getOrNull(row)
     }
-    fun targetAt(position: Offset): Entry? {
+    fun targetAt(position: Offset, external: Boolean): Entry? {
         val row = rowAt(position)
         return when {
-            row == null -> state.dropHere
-            row.directory -> row
+            row?.directory == true -> row
+            row == null || external -> state.dropHere
             else -> null
         }
     }
     val areaTarget = rememberAreaDropTarget(
-        onHover = { position -> areaHover.value = position?.let { targetAt(it) } },
-        onDrop = { items, position ->
-            val into = targetAt(position)
-            if (into != null) viewModel.dropOnto(items, into.ref, into.name)
-            into != null
+        onHover = { position, external -> areaHover.value = position?.let { targetAt(it, external) } },
+        onDrop = { event, position ->
+            targetAt(position, event.localState == null)?.let { drops.drop(event, it.ref, it.name) } ?: false
         },
     )
     val hereHovered = areaHover.value != null && areaHover.value?.ref == state.dropHere?.ref
 
     // Background stays present (transparent when idle) so the modifier chain doesn't change mid-drag.
     Box(Modifier.fillMaxSize().then(if (picker == null) Modifier.lunaDropTarget(areaTarget) else Modifier)
-        .background(if (hereHovered) MaterialTheme.colorScheme.tertiaryContainer else Color.Transparent)) {
+        .background(if (hereHovered) MaterialTheme.colorScheme.tertiaryContainer else Color.Transparent)
+        .then(if (hereHovered) Modifier.border(2.dp, MaterialTheme.colorScheme.tertiary) else Modifier)) {
         when {
             !state.ready -> EmptyState(Icons.Outlined.NightlightRound, "Opening", null)
             state.location == null && virtual == null -> EmptyState(Icons.Outlined.FolderOpen, "No storage available",
@@ -251,8 +253,8 @@ internal fun BrowserContent(
                                         onClick = { openEntry(entry) },
                                         onSelect = selectionFor(entry),
                                         onDrag = if (picker == null) ({ viewModel.beginDrag(entry) }) else null,
-                                        onDrop = if (picker == null && entry.directory) ({ items: List<Entry> ->
-                                            viewModel.dropOnto(items, entry.ref, entry.name)
+                                        onDrop = if (picker == null && entry.directory) ({ event: DragEvent ->
+                                            drops.drop(event, entry.ref, entry.name)
                                         }) else null)
                                 }
                                 if (runs.isEmpty()) {
@@ -284,8 +286,8 @@ internal fun BrowserContent(
                                         onClick = { openEntry(entry) },
                                         onSelect = selectionFor(entry),
                                         onDrag = if (picker == null) ({ viewModel.beginDrag(entry) }) else null,
-                                        onDrop = if (picker == null && entry.directory) ({ items: List<Entry> ->
-                                            viewModel.dropOnto(items, entry.ref, entry.name)
+                                        onDrop = if (picker == null && entry.directory) ({ event: DragEvent ->
+                                            drops.drop(event, entry.ref, entry.name)
                                         }) else null)
                                 }
                                 if (runs.isEmpty()) {
@@ -358,7 +360,7 @@ private fun FileRow(
     onClick: () -> Unit,
     onSelect: (() -> Unit)?,
     onDrag: (() -> List<Entry>)?,
-    onDrop: ((List<Entry>) -> Unit)?,
+    onDrop: ((DragEvent) -> Boolean)?,
     hoveredByArea: Boolean,
     match: VirtualFolderMatch?,
     onMatch: (() -> Unit)?,
@@ -378,7 +380,7 @@ private fun FileRow(
     val visual = rememberUpdatedState(remember(thumbnail, appIcon, glyph, tint) { dragVisual(thumbnail, appIcon, glyph, tint) })
     var ownHover by remember(entry.ref) { mutableStateOf(false) }
     val hovered = ownHover || hoveredByArea
-    val target = rememberDropTarget(onHover = { ownHover = it }) { onDrop?.invoke(it) }
+    val target = rememberDropTarget(onHover = { ownHover = it }) { onDrop?.invoke(it) ?: false }
     val view = LocalView.current
     val scale = LocalDensity.current.density
     val direction = LocalLayoutDirection.current
@@ -459,7 +461,7 @@ private fun FileTile(
     onClick: () -> Unit,
     onSelect: (() -> Unit)?,
     onDrag: (() -> List<Entry>)?,
-    onDrop: ((List<Entry>) -> Unit)?,
+    onDrop: ((DragEvent) -> Boolean)?,
     hoveredByArea: Boolean,
     match: VirtualFolderMatch?,
     onMatch: (() -> Unit)?,
@@ -476,7 +478,7 @@ private fun FileTile(
     val visual = rememberUpdatedState(remember(thumbnail, appIcon, glyph, tint) { dragVisual(thumbnail, appIcon, glyph, tint) })
     var ownHover by remember(entry.ref) { mutableStateOf(false) }
     val hovered = ownHover || hoveredByArea
-    val target = rememberDropTarget(onHover = { ownHover = it }) { onDrop?.invoke(it) }
+    val target = rememberDropTarget(onHover = { ownHover = it }) { onDrop?.invoke(it) ?: false }
     val view = LocalView.current
     val scale = LocalDensity.current.density
     val direction = LocalLayoutDirection.current

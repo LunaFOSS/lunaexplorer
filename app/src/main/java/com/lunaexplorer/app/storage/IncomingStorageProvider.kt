@@ -224,14 +224,18 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         enqueue: suspend (NodeRef) -> Unit, open: suspend () -> InputStream) =
         withInputFile(prefix, mime, pending, enqueue) { file -> prepareVerifiedInput(file, size, open) }
 
-    private suspend fun prepareVerifiedInput(file: File, size: Long?, open: suspend () -> InputStream) {
+    private suspend fun prepareVerifiedInput(file: File, size: Long?, open: suspend () -> InputStream) =
+        prepareVerifiedInput(size, open, file::outputStream, file::length) { file.inputStream() }
+
+    internal suspend fun prepareVerifiedInput(size: Long?, open: suspend () -> InputStream,
+        write: () -> OutputStream, length: () -> Long, read: suspend () -> InputStream) {
         val expected = MessageDigest.getInstance("SHA-256")
         open().use { input ->
-            file.outputStream().use { output -> input.digestTo(expected, output) }
+            write().use { output -> input.digestTo(expected, output) }
         }
-        check(size == null || file.length() == size) { "The shared file changed size" }
+        check(size == null || length() == size) { "The shared file changed size" }
         val actual = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { it.digestTo(actual, null) }
+        read().use { it.digestTo(actual, null) }
         check(actual.digest().contentEquals(expected.digest())) { "The saved input could not be verified" }
     }
 
@@ -281,6 +285,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
             }
             continuation.resume(Unit)
         } catch (error: Exception) { continuation.resumeWith(Result.failure(error)) }
+        finally { buffer.fill(0) }
     }
 
     internal suspend fun discardFinishedCopies(pending: suspend () -> Set<NodeRef>) = withContext(Dispatchers.IO) {

@@ -9,6 +9,7 @@ import androidx.work.WorkerParameters
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.model.OperationProgress
+import com.lunaexplorer.app.storage.LunaDocumentsProvider
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.withLock
@@ -55,6 +56,7 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                 supervisorScope {
                     val job = async(start = CoroutineStart.LAZY) {
                         if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
+                        if (request.documentRootId != null) LunaDocumentsProvider.verifyQueuedWrite(graph, request)
                         var lastCancelCheck = 0L
                         val emit: suspend (OperationEvent) -> Unit = { event ->
                             // Cleanup journal writes must still run after cancellation.
@@ -178,6 +180,7 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                 finish(request, if (completedMutation) "PARTIAL" else "FAILED", detail, tracker.updates.value)
             } finally {
                 graph.queue.running.remove(request.id)
+                if (request.documentRootId != null) LunaDocumentsProvider.writeFinished(applicationContext, request)
                 if (graph.database.queue.value.none { it.id == request.id && it.status == "CONFLICT" }) {
                     graph.queue.forgetSecret(request.id)
                 }
@@ -187,7 +190,7 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                     graph.virtualFolderChanges.trySend(changed.toSet())
                 }
                 if (request.sources.any { it.provider in setOf(
-                    graph.incoming.id, graph.vaultSubtitleInputs.id, graph.vaultImageInputs.id, graph.vaultChecksumInputs.id,
+                    graph.incoming.id, graph.vaultIncomingInputs.id, graph.vaultSubtitleInputs.id, graph.vaultImageInputs.id, graph.vaultChecksumInputs.id,
                     graph.settingsExportInputs.id,
                 ) }) {
                     withContext(NonCancellable) { graph.queue.discardFinishedInputs() }

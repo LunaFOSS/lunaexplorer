@@ -30,6 +30,8 @@ import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.core.ZipEncryption
 
 val LocalArchives = staticCompositionLocalOf<ArchiveEngine?> { null }
+internal const val EXTRACT_HERE = "Extract here"
+internal const val EXTRACT_DESTINATION_HINT = "Open the destination folder, then tap $EXTRACT_HERE"
 
 @Composable
 fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, onCreate: (String, ArchiveOptions, Boolean) -> Unit) {
@@ -214,7 +216,7 @@ fun ExtractDialog(archive: Entry, onDismiss: () -> Unit, canExtractHere: Boolean
                     Text("Choose folder")
                 }
                 if (canExtractHere) TextButton(onClick = { extract(here = true) }, enabled = ready) {
-                    Text("Extract here")
+                    Text(EXTRACT_HERE)
                 }
             }
         },

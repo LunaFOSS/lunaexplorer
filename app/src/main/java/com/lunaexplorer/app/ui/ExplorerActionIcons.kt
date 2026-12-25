@@ -39,6 +39,7 @@ internal val ExplorerAction.actionIcon: ImageVector get() = when (this) {
     EXTRACT_MEMBERS, EXTRACT_ARCHIVE -> Icons.Outlined.Unarchive
     MOVE, MOVE_TO_VAULT -> Icons.AutoMirrored.Outlined.DriveFileMove
     SHARE, SHARE_WITHOUT_METADATA -> Icons.Outlined.Share
+    DRAG_OUTSIDE_VAULT -> Icons.Outlined.TouchApp
     RENAME, EDIT_METADATA -> Icons.Outlined.Edit
     DELETE -> Icons.Outlined.DeleteOutline
     GO_TO_LOCATION -> Icons.Outlined.MyLocation

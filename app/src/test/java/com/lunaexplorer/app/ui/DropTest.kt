@@ -69,6 +69,16 @@ class DropTest {
         assertEquals(setOf(file.ref, folder.ref), state.selected)
     }
 
+    @Test fun `a missing vault row cannot send the rest of the selection outside Luna`() {
+        val (_, file) = listed()
+        val missing = file.copy(ref = file.ref.copy(provider = "vault-closed"))
+        viewModel.toggleSelection(file.ref)
+        assertTrue(viewModel.beginDrag(missing).isEmpty())
+        assertEquals(setOf(file.ref), state.selected)
+        viewModel.toggleSelection(missing.ref)
+        assertTrue(viewModel.beginDrag(file).isEmpty())
+    }
+
     @Test fun `a folder dropped onto itself is refused rather than queued`() {
         val (folder, _) = listed()
         viewModel.dropOnto(listOf(folder), folder.ref, folder.name)

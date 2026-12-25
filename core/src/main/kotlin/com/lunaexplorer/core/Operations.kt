@@ -72,6 +72,7 @@ data class OperationRequest(
     val folderCopyTargets: List<FolderCopyTarget> = emptyList(),
     val emptyFolderRoot: NodeRef? = null,
     val emptyFolderDepth: ProcedureDepth = ProcedureDepth.ALL_LEVELS,
+    val documentRootId: String? = null,
 )
 
 val OperationRequest.involvesVault: Boolean

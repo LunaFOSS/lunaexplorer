@@ -51,6 +51,7 @@ import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.PsdBlendMode
 import com.lunaexplorer.core.PsdDocument
 import com.lunaexplorer.core.PsdLayer
+import com.lunaexplorer.core.PsdRenderLimitException
 import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -342,7 +343,7 @@ internal fun PsdViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
                                 focus.clearFocus()
                                 draft.finishRename()
                                 fullScreen = !fullScreen
-                            }, Modifier.weight(1f))
+                            }, Modifier.weight(1f), loadingDetail = pngExport == null && !choosingDestination)
                         failure != null -> Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                             Text(requireNotNull(failure), Modifier.padding(24.dp))
                         }
@@ -392,16 +393,22 @@ internal fun PsdViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
             val png = pngExport
             if (png != null && opened != null) {
                 val suffix = if (png.approximate) "-preview.png" else ".png"
+                var progress by remember(png) { mutableIntStateOf(-1) }
                 SaveToFolderDialog(viewModel, entry.name.substringBeforeLast('.', entry.name) + suffix,
                     browser.preferences.showHidden, browser.session.skipVaultTransferWarning,
                     onDismiss = { pngExport = null }, failureMessage = "The PNG could not be exported", sourceVault = vaultId,
-                    sourceRefs = listOf(entry.ref)) {
-                        folder, name, confirmed ->
+                    sourceRefs = listOf(entry.ref), savingIndicator = {
+                        if (progress in 0..99) {
+                            Text("Rendering PNG · $progress%", style = MaterialTheme.typography.bodySmall)
+                            LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+                        } else LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }) { folder, name, confirmed ->
+                    progress = -1
                     if (png.layers == opened.document.layers) opened.prepareComposite()
                     try {
                         viewModel.files.saveEditedPhoto(entry, folder, name, "image/png", confirmed) { output, checkCancelled ->
                             opened.verifyUnchanged()
-                            writePsdPng(opened.document, png.layers, png.approximate, output, checkCancelled)
+                            writePsdPng(opened.document, png.layers, png.approximate, output, checkCancelled) { progress = it }
                             opened.verifyUnchanged()
                         }
                     } catch (_: OutOfMemoryError) {
@@ -452,36 +459,27 @@ private fun rememberPsdPreview(document: PsdDocument?, layers: List<PsdLayer>?):
 @Composable
 private fun PsdCanvas(session: PsdViewerSession, draft: PsdDraft, name: String, showLayers: Boolean,
     state: PsdPreviewState, visualLayers: List<PsdLayer>, soloLayer: Int?, canSolo: (Int) -> Boolean,
-    onSolo: (Int?) -> Unit, mode: String?, fullScreen: Boolean, onToggleFullScreen: () -> Unit, modifier: Modifier) {
+    onSolo: (Int?) -> Unit, mode: String?, fullScreen: Boolean, onToggleFullScreen: () -> Unit, modifier: Modifier,
+    loadingDetail: Boolean) {
     val document = session.document
     val panelState = rememberPsdLayersPanelState(document)
     var panelFraction by remember(document) { mutableFloatStateOf(0.55f) }
 
     val shown = state.overview
     val failure = state.failure
-    var detailUnavailable by remember(shown?.layers) { mutableStateOf(false) }
-    val detail = remember(document, shown?.layers, shown?.thumbnail) {
-        val displayedLayers = shown?.takeUnless { it.thumbnail }?.layers ?: return@remember null
-        ZoomImageDetail(IntSize(document.width, document.height)) { area, sample ->
-            val tile = try {
-                if (displayedLayers == document.layers) session.prepareComposite()
-                withContext(Dispatchers.IO) {
-                    val context = currentCoroutineContext()
-                    document.renderRegion(area.left, area.top, area.width, area.height, displayedLayers, sample, context::ensureActive)
-                        ?.let { image -> Bitmap.createBitmap(image.argb, image.width, image.height, Bitmap.Config.ARGB_8888).asImageBitmap() }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                currentCoroutineContext().ensureActive()
-                null
-            } catch (error: OutOfMemoryError) {
-                currentCoroutineContext().ensureActive()
-                detailUnavailable = true
-                throw error
+    val refreshing = shown?.layers != visualLayers && failure == null
+    val displayedLayers = shown?.takeIf { loadingDetail && !refreshing && !it.thumbnail }?.layers
+    var detailFailure by remember(session, displayedLayers) { mutableStateOf<ZoomImageFailure?>(null) }
+    val detail = remember(session, displayedLayers) {
+        if (displayedLayers == null) return@remember null
+        ZoomImageDetail(IntSize(document.width, document.height), onFailure = { detailFailure = it },
+            isRenderLimit = { it is PsdRenderLimitException }) { area, sample ->
+            if (displayedLayers == document.layers) session.prepareComposite()
+            withContext(Dispatchers.IO) {
+                val context = currentCoroutineContext()
+                document.renderRegion(area.left, area.top, area.width, area.height, displayedLayers, sample, context::ensureActive)
+                    ?.let { image -> Bitmap.createBitmap(image.argb, image.width, image.height, Bitmap.Config.ARGB_8888).asImageBitmap() }
             }
-            if (tile == null) detailUnavailable = true
-            tile
         }
     }
     val preview = remember(document) {
@@ -489,14 +487,16 @@ private fun PsdCanvas(session: PsdViewerSession, draft: PsdDraft, name: String, 
     }
     val previewStatus = failure ?: when {
         shown?.thumbnail == true -> "Embedded thumbnail"
-        detailUnavailable -> "Full-resolution preview unavailable"
+        detailFailure == ZoomImageFailure.MEMORY -> "Not enough memory for full resolution"
+        detailFailure == ZoomImageFailure.LIMIT -> "Full-resolution preview exceeds render limits"
+        detailFailure == ZoomImageFailure.UNAVAILABLE -> "Full-resolution preview unavailable"
         shown?.approximate == true && mode != "Layer preview" -> "Layer preview"
         else -> null
     }
     val drawPreview: @Composable (Modifier) -> Unit = { space ->
         preview {
-            PsdPreviewPane(name, document, shown, detail, previewStatus, fullScreen, onToggleFullScreen,
-                refreshing = shown?.layers != visualLayers && failure == null, modifier = space)
+            PsdPreviewPane(name, document, shown, detail, previewStatus,
+                fullScreen, onToggleFullScreen, refreshing, space)
         }
     }
     val panel: @Composable (Modifier) -> Unit = { space ->
