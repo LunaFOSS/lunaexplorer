@@ -198,10 +198,16 @@ enum class StorageHttpMethod { GET, HEAD, PUT, DELETE, PROPFIND, MKCOL, MOVE, LO
 sealed interface StorageFailureDetail {
     data class Http(val method: StorageHttpMethod, val status: Int) : StorageFailureDetail
     data object MissingStrongETag : StorageFailureDetail
+    data object UncertainVaultCommit : StorageFailureDetail
     /** May be included in a vault report. Never attach item or server data. */
     enum class Delete : StorageFailureDetail {
         CHANGED, NOT_EMPTY, UNEXPECTED_CONTENT, UNEXPECTED_WRAPPER, BUSY, LOCK_CHANGED, REPLACED, LINK, INCOMPLETE
     }
+}
+
+/** The backing file is shared by all member reads and rewrites. Return null when unavailable. */
+interface ContainerStorage : StorageProvider {
+    fun sourceOf(ref: NodeRef): NodeRef?
 }
 
 /** Validate the listed item in the same provider session as its removal. */
@@ -209,7 +215,15 @@ interface CheckedDeletion : StorageProvider {
     suspend fun statForDeletion(ref: NodeRef): Entry = stat(ref)
     fun listForDeletion(parent: Entry): Flow<List<Entry>> = list(parent.ref, complete = true)
     suspend fun deleteChecked(entry: Entry)
+    /** Cleanup may remove only the temporary data created by this request. */
+    suspend fun deleteStaged(entry: Entry) = deleteChecked(entry)
     suspend fun withDeletionScope(action: suspend () -> Unit) = action()
+}
+
+// The generation must cover every descendant. Compare it again inside the same transaction as removal.
+interface AtomicTreeDeletion : CheckedDeletion {
+    suspend fun deletionGeneration(): Long
+    suspend fun deleteTreesChecked(roots: List<Entry>, generation: Long)
 }
 
 fun Entry.requireSameForDeletion(current: Entry) {
@@ -245,6 +259,10 @@ typealias RetainedObjects = suspend (NodeRef, String) -> Unit
  */
 interface StorageProvider {
     val id: String
+    /** Pure lookup. Unknown storage stays serial. Never expose the result in diagnostics or history. */
+    fun concurrency(ref: NodeRef): StorageConcurrency? = null
+    /** Called at queue admission only. May check local aliases but must never wait on a server. */
+    fun schedulingLocation(ref: NodeRef, location: StorageConcurrency): StorageConcurrency? = location
     val features: Set<Feature> get() = emptySet()
     /** Whether two names collide in this provider, e.g. case-insensitively. */
     fun namesEqual(first: String, second: String): Boolean = first == second
@@ -346,7 +364,8 @@ class ProviderRegistry(providers: List<StorageProvider>) {
     private val registered = CopyOnWriteArrayList(providers)
     private val reservedBackings = mutableSetOf<File>()
     val all: List<StorageProvider> get() = registered.toList()
-    fun provider(ref: NodeRef): StorageProvider = registered.firstOrNull { it.id == ref.provider }
+    internal fun find(ref: NodeRef) = registered.firstOrNull { it.id == ref.provider }
+    fun provider(ref: NodeRef): StorageProvider = find(ref)
         ?: throw StorageException(StorageError.DISCONNECTED, "Storage provider '${ref.provider}' is unavailable")
 
     fun register(provider: StorageProvider) {

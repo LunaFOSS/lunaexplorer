@@ -152,7 +152,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         }
         val pending = if (isVault) vaultCache.begin(key) else null
         return try {
-            withContext(if (local) localPictures else decoding) {
+            val decoded = withContext(if (local) localPictures else decoding) {
                 if (isVault && isVaultUnlocked?.invoke(vaultId) == false) return@withContext null
                 if (!isVault) cache.get(key, sizePx)?.let { return@withContext it }
                 // decode() blocks this thread; cancellation reaches it through the signal.
@@ -176,15 +176,12 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
                 }
                 // A null caused by cancellation must not be cached as a failure.
                 caller.ensureActive()
-                if (isVault) {
-                    if (isVaultUnlocked?.invoke(vaultId) == false) return@withContext null
-                    if (pending != null && bitmap != null) vaultCache.put(key, sizePx, pending, bitmap)
-                    return@withContext bitmap
-                }
+                if (isVault) return@withContext bitmap
                 if (bitmap == null) return@withContext null.also { rememberFailure(failureKey) }
                 cache.put(key, sizePx, bitmap)
                 bitmap
             }
+            if (pending == null || decoded == null) decoded else vaultCache.deliver(key, sizePx, pending, decoded)
         } finally {
             if (picture != null) {
                 loadingPictures.remove(key, picture)
@@ -702,19 +699,23 @@ private class VaultThumbnailCache(private val isUnlocked: ((String) -> Boolean)?
     private var foreground = false
     private var budget = 0
     private val bitmaps = ThumbnailCache(1)
-    private val pending = mutableMapOf<Any, String>()
+    class Load(val provider: String, var retain: Boolean)
+    private val pending = mutableSetOf<Load>()
 
     @Synchronized fun setBudget(bytes: Int) {
         val limit = bytes.coerceIn(0, 64 * 1024 * 1024)
         if (budget == limit) return
         budget = limit
-        pending.clear()
+        pending.forEach { it.retain = false }
         if (limit == 0) bitmaps.evictAll() else bitmaps.resize(limit)
     }
 
     @Synchronized fun setForeground(value: Boolean) {
         foreground = value
-        if (!value) clear(null)
+        if (!value) {
+            pending.forEach { it.retain = false }
+            bitmaps.evictAll()
+        }
     }
 
     @Synchronized fun clear(vaultIds: Set<String>?) {
@@ -722,22 +723,25 @@ private class VaultThumbnailCache(private val isUnlocked: ((String) -> Boolean)?
             pending.clear()
             bitmaps.evictAll()
         } else {
-            pending.values.removeAll(vaultIds)
+            pending.removeAll { it.provider in vaultIds }
             bitmaps.snapshot().keys.filter { it.ref.provider in vaultIds }.forEach(bitmaps::remove)
         }
     }
 
     @Synchronized fun get(key: ThumbnailKey, sizePx: Int): Bitmap? = if (canRetain(key)) bitmaps.get(key, sizePx) else null
 
-    // Only a decode started with retention enabled may fill the current cache.
-    @Synchronized fun begin(key: ThumbnailKey): Any? =
-        if (canRetain(key)) Any().also { pending[it] = key.ref.provider } else null
+    // Even a decode that may never enter the cache must not reach the UI after
+    // its mount was locked and a vault with the same ID reopened.
+    @Synchronized fun begin(key: ThumbnailKey): Load =
+        Load(key.ref.provider, canRetain(key)).also { pending.add(it) }
 
-    @Synchronized fun put(key: ThumbnailKey, sizePx: Int, load: Any, bitmap: Bitmap) {
-        if (pending.remove(load) != null && canRetain(key)) bitmaps.put(key, sizePx, bitmap)
+    @Synchronized fun deliver(key: ThumbnailKey, sizePx: Int, load: Load, bitmap: Bitmap): Bitmap? {
+        if (!pending.remove(load) || isUnlocked?.invoke(load.provider) == false) return null
+        if (load.retain && canRetain(key)) bitmaps.put(key, sizePx, bitmap)
+        return bitmap
     }
 
-    @Synchronized fun finish(load: Any) {
+    @Synchronized fun finish(load: Load) {
         pending.remove(load)
     }
 

@@ -119,9 +119,11 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         delete = { operations.deleteEntries(it, _state.value.recycleBin) }, message = ::showMessage)
 
     internal suspend fun compareFolders(left: NodeRef, right: NodeRef, includeHidden: Boolean,
-        verifyContents: Boolean): FolderComparisonResult = if (left.isVaultEntry || right.isVaultEntry) {
-        DebugLog.duringVaultOperation { folderComparison.compare(left, right, includeHidden, verifyContents) }
-    } else folderComparison.compare(left, right, includeHidden, verifyContents)
+        verifyContents: Boolean): FolderComparisonResult = files.parallelReads {
+        if (left.isVaultEntry || right.isVaultEntry) {
+            DebugLog.duringVaultOperation { folderComparison.compare(left, right, includeHidden, verifyContents) }
+        } else folderComparison.compare(left, right, includeHidden, verifyContents)
+    }
 
     internal fun supportsVersionHistory(entry: Entry): Boolean =
         versionHistoryProvider(entry.ref)?.supportsVersionHistory(entry.ref, entry.directory) == true
@@ -1035,8 +1037,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         val protected = config.copy(folders = config.folders.map { folder ->
             folder.copy(vaultDependencies = (folder.vaultRefs + oldById[folder.id]?.vaultRefs.orEmpty()).toSet())
         })
-        val unlocked = graph.fileVaults.unlocked.value
-        val available = protected.withoutVaultDefinitions { it.isVaultEntry && it.provider !in unlocked }
+        val available = protected.withoutVaultDefinitions { it.isVaultEntry && !graph.fileVaults.allowsAccess(it.provider) }
         val safe = available.copy(sources = available.sources.map { source ->
             if (isVirtualSourceNetwork(source.ref)) source.copy(fullText = false, ocr = false, periodic = false) else source
         })
@@ -1807,12 +1808,12 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         val job = viewModelScope.launch {
             try {
                 require(uris.all { it.scheme == "content" && !it.authority.isNullOrEmpty() }) { "Choose files to save" }
-                check(!destination.isVaultEntry || destination.provider in graph.fileVaults.unlocked.value) { "Vault locked" }
+                check(!destination.isVaultEntry || graph.fileVaults.allowsAccess(destination.provider)) { "Vault locked" }
                 val folder = requireNotNull(files.folderForSaving(destination)) { "This folder is read-only" }
                 val label = files.shownPathOf(destination) ?: folder.name
                 val entries = incomingEntries(uris, null)
                 ensureActive()
-                check(!destination.isVaultEntry || destination.provider in graph.fileVaults.unlocked.value) { "Vault locked" }
+                check(!destination.isVaultEntry || graph.fileVaults.allowsAccess(destination.provider)) { "Vault locked" }
                 if (incomingDrop === drop) {
                     _state.update { it.copy(saveIncoming = entries, incomingDropDestination = folder to label) }
                 }
@@ -1882,7 +1883,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         val enqueue: suspend (List<ExpectedOperationSource>) -> Unit = { staged ->
             currentCoroutineContext().ensureActive()
             check(drop == null || incomingDrop === drop) { "Drop cancelled" }
-            check(vault == null || vault in graph.fileVaults.unlocked.value) { "Vault locked" }
+            check(vault == null || graph.fileVaults.allowsAccess(vault)) { "Vault locked" }
             try {
                 graph.queue.enqueue(request.copy(sources = staged.map { it.ref }, expectedSources = staged), title)
             } catch (cancelled: CancellationException) {
@@ -1893,9 +1894,12 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
             }
         }
         if (vault != null) {
-            graph.vaultIncomingInputs.withQueuedCopies(sources, vault, graph.database::pendingSources, verify, enqueue)
+            val prefs = _state.value.preferences
+            graph.vaultIncomingInputs.withQueuedCopies(sources, vault, graph.database::pendingSources, verify,
+                minOf(2, prefs.localTransfers, prefs.vaultTransfers), enqueue)
         } else {
-            graph.incoming.withQueuedCopies(sources, graph.database::pendingSources, verify, enqueue)
+            graph.incoming.withQueuedCopies(sources, graph.database::pendingSources, verify,
+                minOf(2, _state.value.preferences.localTransfers), enqueue)
         }
         drop?.release()
         return request.id
@@ -2238,7 +2242,9 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
             }
             val results = mutableListOf<Entry>()
             var issues = 0
-            graph.search.search(root, filter, annotations).collect { event ->
+            channelFlow {
+                files.parallelReads { graph.search.search(root, filter, annotations).collect { send(it) } }
+            }.collect { event ->
                 ensureActive()
                 when (event) {
                     is SearchEvent.Batch -> {

@@ -13,6 +13,7 @@ import com.backblaze.b2.client.webApiClients.B2WebApiClient
 import com.backblaze.b2.json.B2Json
 import com.backblaze.b2.json.B2JsonException
 import com.backblaze.b2.json.B2JsonOptions
+import com.lunaexplorer.core.OperationControl
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -26,6 +27,7 @@ import java.net.URL
 import java.net.UnknownHostException
 import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CancellationException
 import javax.net.ssl.SSLException
 
 // The SDK transport needs Apache HttpClient; this Android transport keeps credential-bearing URLs out of errors.
@@ -34,8 +36,27 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
     /** Plain HTTP is accepted only for a loopback master, which is how tests reach a fake server. */
     private val plainOrigin: String? = masterUrl?.let(::parsed)
         ?.takeIf { it.protocol == "http" && it.host in LOOPBACK }?.let(::origin)
-    private val live = ConcurrentHashMap<HttpURLConnection, Thread>()
+    private class Active(val thread: Thread, val registration: AutoCloseable?)
+    private val live = ConcurrentHashMap<HttpURLConnection, Active>()
+    private val transfer = ThreadLocal<OperationControl>()
     @Volatile private var closed = false
+
+    // The SDK uses its own threads. Scope their requests to this transfer, leaving session-wide
+    // authorization, commit and cleanup calls free to finish independently.
+    fun <T> transferring(control: OperationControl?, block: () -> T): T {
+        if (control == null) return block()
+        val previous = transfer.get()
+        transfer.set(control)
+        try {
+            return block()
+        } finally {
+            if (previous == null) transfer.remove() else transfer.set(previous)
+        }
+    }
+
+    private fun OperationControl?.checkTransfer() {
+        if (this?.cancelled == true) throw CancellationException("B2 transfer cancelled")
+    }
 
     /** A 2xx response. Closing [body] before its end drops the connection instead of draining it. */
     class Reply(val status: Int, val headers: B2Headers, val body: InputStream)
@@ -72,18 +93,20 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
     }
 
     fun get(url: String, headers: B2Headers?): Reply {
+        val control = transfer.get() ?: OperationControl.current
         val connection = exchange("GET", url, headers, null, 0, null)
         return try {
-            Reply(connection.responseCode, headersOf(connection), Body(connection, connection.inputStream, url))
+            Reply(connection.responseCode, headersOf(connection), Body(connection, connection.inputStream, url, control))
         } catch (error: IOException) {
             drop(connection)
+            control.checkTransfer()
             throw broken(error, url)
         }
     }
 
     /** Breaks the requests [thread] is blocked in. An interrupt does not end a socket read or write. */
     fun abort(thread: Thread) {
-        live.forEach { (connection, owner) -> if (owner === thread) drop(connection) }
+        live.forEach { (connection, owner) -> if (owner.thread === thread) drop(connection) }
     }
 
     override fun close() {
@@ -99,6 +122,7 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
             connection.inputStream.use { it.readBytes() }.toString(Charsets.UTF_8)
         } catch (error: IOException) {
             drop(connection)
+            transfer.get().checkTransfer()
             throw broken(error, url)
         }
         finish(connection)
@@ -120,8 +144,11 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
         } catch (error: IOException) {
             throw neverSent(error, url)
         }
-        live[connection] = Thread.currentThread()
+        val control = transfer.get() ?: OperationControl.current?.takeIf { method == "GET" }
+        val registration = control?.onCancelIo { drop(connection) }
+        live[connection] = Active(Thread.currentThread(), registration)
         try {
+            control.checkTransfer()
             connection.requestMethod = method
             connection.connectTimeout = timeoutMillis
             connection.readTimeout = timeoutMillis
@@ -145,8 +172,9 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
                 connection.setFixedLengthStreamingMode(length)
             }
             try { connection.connect() } catch (error: IOException) { throw neverSent(error, url) }
+            control.checkTransfer()
             if (closed) throw B2LocalException("closed", "The connection to B2 was closed")
-            if (body != null) send(body, connection, url)
+            if (body != null) send(body, connection, url, control)
             val status = try {
                 connection.responseCode
             } catch (refused: HttpRetryException) {
@@ -159,14 +187,16 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
             throw refusal(connection, status)
         } catch (error: Exception) {
             drop(connection)
+            control.checkTransfer()
             throw error
         }
     }
 
-    private fun send(body: InputStream, connection: HttpURLConnection, url: String) {
+    private fun send(body: InputStream, connection: HttpURLConnection, url: String, control: OperationControl?) {
         val out = try { connection.outputStream } catch (error: IOException) { throw broken(error, url) }
         val buffer = ByteArray(64 * 1024)
         while (true) {
+            control.checkTransfer()
             val got = try { body.read(buffer) } catch (error: IOException) {
                 throw B2LocalException("read_failed", "The data to send could not be read: ${error.message}", error)
             }
@@ -212,12 +242,14 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
     }
 
     private fun finish(connection: HttpURLConnection) {
-        live.remove(connection)
+        val active = live.remove(connection) ?: return
+        active.registration?.close()
         runCatching { connection.inputStream.close() }
     }
 
     private fun drop(connection: HttpURLConnection) {
-        live.remove(connection)
+        val active = live.remove(connection) ?: return
+        active.registration?.close()
         runCatching { connection.disconnect() }
     }
 
@@ -263,6 +295,7 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
         private val connection: HttpURLConnection,
         private val stream: InputStream,
         private val url: String,
+        private val control: OperationControl?,
     ) : InputStream() {
         private var ended = false
         private var done = false
@@ -273,9 +306,11 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
         }
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
+            control.checkTransfer()
             val got = try { stream.read(b, off, len) } catch (error: IOException) {
                 val failure = broken(error, url)
                 close()
+                control.checkTransfer()
                 throw IOException(failure.message, failure)
             }
             if (got < 0) ended = true

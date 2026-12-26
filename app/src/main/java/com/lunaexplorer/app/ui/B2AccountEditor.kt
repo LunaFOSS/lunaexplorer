@@ -16,8 +16,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.app.storage.b2.B2Account
 import kotlinx.coroutines.launch
 
@@ -60,9 +58,9 @@ internal fun B2AccountEditor(
     // null writes nothing to the vault: an empty field on an existing account keeps the stored key.
     val keyToKeep: String? = key.trim().ifEmpty { null }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    FullScreenDialog(onDismissRequest = onDismiss) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     ToolIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", onClick = onDismiss)
                     Text(if (isNew) "Add a B2 account" else account.name, Modifier.padding(start = 8.dp),
@@ -142,7 +140,6 @@ internal fun B2AccountEditor(
                     }) { Text("Save") }
                     if (!isNew) TextButton(onClick = { confirmRemove = true }) { Text("Remove") }
                 }
-                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
         }
     }

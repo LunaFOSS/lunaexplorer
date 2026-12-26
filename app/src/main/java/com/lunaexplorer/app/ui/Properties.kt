@@ -22,8 +22,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.storage.FileFacts
 import com.lunaexplorer.app.storage.formatDevice
@@ -77,11 +75,11 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
         return
     }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false,
-        securePolicy = if (entries.any { screenshots.blocks(it.ref) }) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit),
+    FullScreenDialog(onDismissRequest = onDismiss,
+        securePolicy = if (entries.any { screenshots.blocks(it.ref) }) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit,
         content = vaultDialogContent(vaultContent) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onDismiss) { Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back") }
                     Column(Modifier.weight(1f).padding(start = 4.dp)) {
@@ -129,7 +127,6 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
                     }
                     Spacer(Modifier.height(40.dp))
                 }
-                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
         }
     })

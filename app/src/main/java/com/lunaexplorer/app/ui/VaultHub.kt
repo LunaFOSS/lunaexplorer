@@ -13,7 +13,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
@@ -137,10 +136,10 @@ internal fun VaultHubDialog(viewModel: BrowserViewModel, management: Overlay.Man
         }
         return
     }
-    Dialog(onDismissRequest = back, properties = DialogProperties(usePlatformDefaultWidth = false,
-        securePolicy = SecureFlagPolicy.SecureOn), content = vaultDialogContent(true) {
+    FullScreenDialog(onDismissRequest = back, securePolicy = SecureFlagPolicy.SecureOn,
+        content = vaultDialogContent(true) {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 val editor = editing
                 ToolBar(when {
                     editor != null -> "Edit vault"

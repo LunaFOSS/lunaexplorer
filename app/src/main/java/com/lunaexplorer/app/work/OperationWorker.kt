@@ -13,11 +13,15 @@ import com.lunaexplorer.app.model.OperationProgress
 import com.lunaexplorer.app.storage.LunaDocumentsProvider
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.withLock
 
 private fun StorageFailureDetail.reportText(): String = when (this) {
     is StorageFailureDetail.Http -> "${method.name} HTTP $status"
     StorageFailureDetail.MissingStrongETag -> "Strong ETag unavailable"
+    StorageFailureDetail.UncertainVaultCommit -> "Save unconfirmed. Lock and reopen the vault before retrying."
     is StorageFailureDetail.Delete -> when (this) {
         StorageFailureDetail.Delete.CHANGED -> "Item changed"
         StorageFailureDetail.Delete.NOT_EMPTY -> "Folder not empty"
@@ -54,171 +58,237 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
             graph.database.deferQueued("Waiting for Android to allow background execution: ${error.message ?: error.javaClass.simpleName}")
             return@withLock Result.retry()
         }
-        while (currentCoroutineContext().isActive) {
-            val queued = graph.database.claimNext() ?: break
-            // Transfers already queued before the preference existed retain their original checks.
-            val request = if (queued.verify != null) queued else queued.copy(verify = when (queued.type) {
-                OperationType.CREATE_ARCHIVE, OperationType.EXTRACT_ARCHIVE -> queued.deleteAfterArchive || queued.involvesVault
-                OperationType.COPY, OperationType.MOVE, OperationType.RENAME, OperationType.PROCEDURE -> true
-                else -> false
-            })
-            val vault = request.involvesVault
-            val tracker = OperationProgressTracker(request)
-            var completedMutation = false
-            var annotationUpdateFailed = false
-            var stepType: OperationType? = null
-            var stepDestination: NodeRef? = null
-            var procedureResult: ProcedureExecutionResult? = null
-            val changed = mutableSetOf<NodeRef>()
-            try {
-                supervisorScope {
-                    val job = async(start = CoroutineStart.LAZY) {
-                        if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
-                        if (request.documentRootId != null) LunaDocumentsProvider.verifyQueuedWrite(graph, request)
-                        var lastCancelCheck = 0L
-                        val journal = OperationJournal(request, graph.database::journal)
-                        val emit: suspend (OperationEvent) -> Unit = { event ->
-                            // Cleanup journal writes must still run after cancellation.
-                            if (event is OperationEvent.Progress) {
-                                val now = System.nanoTime()
-                                if (lastCancelCheck == 0L || now - lastCancelCheck >= 100_000_000L) {
-                                    lastCancelCheck = now
-                                    if (graph.database.isCancelled(event.requestId)) throw CancellationException("Cancelled by user")
-                                }
-                            }
-                            tracker.record(event)
-                            journal.record(event)
-                            if (event is OperationEvent.SourceChanged) {
-                                completedMutation = true
-                                try {
-                                    graph.annotations.sourceChanged(event)
-                                } catch (cancelled: CancellationException) { throw cancelled }
-                                catch (_: Exception) {
-                                    currentCoroutineContext().ensureActive()
-                                    annotationUpdateFailed = true
-                                }
-                            }
-                            if (event is OperationEvent.ItemFinished && (event.outcome.status == ItemStatus.SUCCESS || event.outcome.destination != null)) {
-                                val type = stepType ?: request.type
-                                val source = event.outcome.source.takeIf { type in setOf(OperationType.MOVE, OperationType.DELETE, OperationType.RENAME) || request.deleteAfterArchive }
-                                for (ref in listOfNotNull(source, event.outcome.destination, stepDestination ?: request.destination)) {
-                                    if (ref.provider !in graph.virtualSourceProviders) continue
-                                    changed.add(ref)
-                                    if (!graph.virtualIndex.requiresExplicitRefresh(ref)) {
-                                        try { graph.providers.provider(ref).parentOf(ref)?.let(changed::add) }
-                                        catch (cancelled: CancellationException) { throw cancelled }
-                                        catch (_: Exception) { currentCoroutineContext().ensureActive() }
-                                    }
-                                }
-                            }
-                            if (event is OperationEvent.ItemFinished && event.outcome.status == ItemStatus.SUCCESS) completedMutation = true
-                            if (event is OperationEvent.ItemFinished && stepType in setOf(OperationType.MOVE, OperationType.DELETE, OperationType.RENAME)) {
-                                graph.database.reconcileTrash(request.id, listOf(event.outcome))
-                            }
-                            if (event is OperationEvent.ItemFinished && request.deleteAfterArchive &&
-                                event.outcome.status == ItemStatus.SUCCESS && event.outcome.source != null &&
-                                event.outcome.destination == null) {
-                                graph.database.reconcileTrash(request.id, listOf(event.outcome))
-                            }
-                        }
-                        if (request.type == OperationType.PROCEDURE) {
-                            ProcedureExecution(ProcedurePlanner(graph.providers, graph.annotations, graph.procedures), graph.engine).run(request,
-                                onStep = { number, step ->
-                                    if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
-                                    tracker.step(number)
-                                    stepType = step.type.takeIf { step.control == null }
-                                    stepDestination = null
-                                    val title = step.reportTitle()
-                                    graph.database.journal(request.id,
-                                        "Step $number/${request.steps.size}: $title", emptyList())
-                                }, onEvent = emit, onOperation = { stepDestination = it.destination }, onStepFinished = { number, step, result ->
-                                    val title = step.reportTitle()
-                                    val detail = "Step $number/${request.steps.size}: $title — " +
-                                        result.status.name.lowercase() +
-                                        if (result.status == ProcedureStepStatus.SKIPPED) " (condition not met)"
-                                        else " · ${result.outputCount} items"
-                                    graph.database.journal(request.id, detail, emptyList(), detail)
-                                }).also { procedureResult = it }.operation
-                        } else try {
-                            if (vault) DebugLog.duringVaultOperation { graph.engine.run(request, graph.queue.secretFor(request.id), emit) }
-                            else graph.engine.run(request, graph.queue.secretFor(request.id), emit)
-                        } finally { journal.flush() }
-                    }
-                    graph.queue.running[request.id] = job
-                    val reporting = launch {
-                        // Sample the latest state even if the next provider call blocks.
-                        delay(150)
-                        tracker.updates.collect { progress ->
-                            try {
-                                if (graph.database.progress(request.id, progress)) notifications.update(progress)
-                            } catch (cancelled: CancellationException) { throw cancelled }
-                            catch (_: Exception) {
-                                // A missed display update must not interrupt a journalled file operation.
-                                currentCoroutineContext().ensureActive()
-                            }
-                            delay(400)
-                        }
-                    }
-                    val result = try { job.await() } finally { reporting.cancelAndJoin() }
-                    val conflicts = result.outcomes.filter { it.status == ItemStatus.CONFLICT }
-                    val procedure = request.type == OperationType.PROCEDURE
-                    graph.database.saveConflicts(request.id, if (procedure) emptyList() else conflicts, vault)
-                    val status = when {
-                        conflicts.isNotEmpty() && !procedure -> "CONFLICT"
-                        annotationUpdateFailed -> "PARTIAL"
-                        result.outcomes.all { it.status == ItemStatus.SUCCESS || it.status == ItemStatus.SKIPPED } -> "SUCCEEDED"
-                        completedMutation || result.outcomes.any { it.status == ItemStatus.SUCCESS || it.destination != null } -> "PARTIAL"
-                        else -> "FAILED"
-                    }
-                    val counts = result.outcomes.groupingBy { it.status }.eachCount().entries.joinToString(" · ") {
-                        "${it.value} ${it.key.name.lowercase()}"
-                    }
-                    if (!procedure) graph.database.reconcileTrash(request.id,
-                        if (request.type in setOf(OperationType.MOVE, OperationType.RENAME, OperationType.DELETE)) result.outcomes
-                        else emptyList())
-                    val detail = if (procedure) {
-                        requireNotNull(procedureResult).summary() + if (counts.isEmpty()) "" else " · $counts"
-                    } else if (vault) counts else conflicts.firstOrNull()?.message ?: counts
-                    val report = if (annotationUpdateFailed) "$detail · Could not update some tags or comments" else detail
-                    finish(request, status, report, tracker.updates.value)
-                }
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) {
-                    graph.database.reconcileTrash(request.id, emptyList())
-                    val byUser = graph.database.isCancelled(request.id)
-                    finish(request, if (byUser) "CANCELLED" else "INTERRUPTED",
-                        if (request.overwriteSource) "Overwrite interrupted. Originals may be partially overwritten."
-                        else if (byUser) "Cancelled. Completed changes remain; inspect the results."
-                        else "Background execution stopped. Inspect results and staging data before retrying.", tracker.updates.value)
-                }
-                currentCoroutineContext().ensureActive()
-            } catch (failure: Exception) {
-                currentCoroutineContext().ensureActive()
-                graph.database.reconcileTrash(request.id, emptyList())
-                val detail = if (vault) listOfNotNull("Vault operation failed", failure.storageFailureDetail?.reportText()).joinToString(" · ")
-                    else failure.message ?: "Operation failed"
-                finish(request, if (completedMutation) "PARTIAL" else "FAILED", detail, tracker.updates.value)
-            } finally {
-                graph.queue.running.remove(request.id)
-                if (request.documentRootId != null) LunaDocumentsProvider.writeFinished(applicationContext, request)
-                if (graph.database.queue.value.none { it.id == request.id && it.status == "CONFLICT" }) {
-                    graph.queue.forgetSecret(request.id)
-                }
-                if (changed.isNotEmpty()) withContext(NonCancellable) {
-                    try { graph.virtualIndex.markChanged(changed) } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { currentCoroutineContext().ensureActive() }
-                    graph.virtualFolderChanges.trySend(changed.toSet())
-                }
-                if (request.sources.any { it.provider in setOf(
-                    graph.incoming.id, graph.vaultIncomingInputs.id, graph.vaultSubtitleInputs.id, graph.vaultImageInputs.id, graph.vaultChecksumInputs.id,
-                    graph.settingsExportInputs.id,
-                ) }) {
-                    withContext(NonCancellable) { graph.queue.discardFinishedInputs() }
-                }
-            }
-        }
+        drain(graph.database.transferLimits())
         Result.success()
     }
+
+    // One WorkManager owner handles recovery, foreground service and all live requests.
+    private suspend fun drain(limits: TransferLimits) = coroutineScope {
+        val running = mutableMapOf<String, Pair<OperationScheduling.Reservation, Job>>()
+        val wake = Channel<Unit>(Channel.CONFLATED)
+        val observer = launch {
+            graph.database.queue.map { rows -> rows.filter { it.status == "QUEUED" }.map { it.id } }
+                .distinctUntilChanged().collect { wake.trySend(Unit) }
+        }
+        val notices = launch {
+            graph.database.queue.map { rows ->
+                rows.filter { it.status == "RUNNING" }.map { row ->
+                    when {
+                        row.cancelling -> OperationProgress("Cancelling")
+                        else -> row.progress ?: OperationProgress("Preparing")
+                    }
+                }
+            }.distinctUntilChanged().collect { active ->
+                if (active.isNotEmpty()) {
+                    try { notifications.update(active) }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (_: Exception) { currentCoroutineContext().ensureActive() }
+                }
+                delay(400)
+            }
+        }
+        try {
+            while (isActive) {
+                running.entries.removeAll { it.value.second.isCompleted }
+                val pending = graph.database.queuedRequests()
+                if (pending.isEmpty() && running.isEmpty()) break
+                val plan = OperationScheduling(graph.providers)
+                running.values.forEach { plan.reserve(it.first) }
+                val waiting = mutableMapOf<String, String>()
+                for (candidate in pending) {
+                    ensureActive()
+                    if (running.size >= limits.operations) {
+                        waiting[candidate.id] = "Waiting for an available slot"
+                        continue
+                    }
+                    val reservation = plan.reservation(candidate)
+                    if (!plan.reserve(reservation)) {
+                        waiting[candidate.id] = "Waiting for related file operations"
+                    } else {
+                        val claimed = graph.database.claimNext(candidate.id) ?: continue
+                        val control = OperationControl(graph.providers, limits, graph.queue.transfers)
+                        val job = launch { execute(claimed, control) }
+                        running[claimed.id] = reservation to job
+                        job.invokeOnCompletion { wake.trySend(Unit) }
+                    }
+                }
+                graph.database.waiting(waiting)
+                if (running.isNotEmpty()) wake.receive()
+            }
+        } finally {
+            observer.cancel()
+            notices.cancel()
+        }
+    }
+
+    @OptIn(InternalCoroutinesApi::class)
+    private suspend fun execute(queued: OperationRequest, control: OperationControl) {
+        // Transfers already queued before the preference existed retain their original checks.
+        val request = if (queued.verify != null) queued else queued.copy(verify = when (queued.type) {
+            OperationType.CREATE_ARCHIVE, OperationType.EXTRACT_ARCHIVE -> queued.deleteAfterArchive || queued.involvesVault
+            OperationType.COPY, OperationType.MOVE, OperationType.RENAME, OperationType.PROCEDURE -> true
+            else -> false
+        })
+        val vault = request.involvesVault
+        val tracker = OperationProgressTracker(request)
+        var completedMutation = false
+        var annotationUpdateFailed = false
+        var stepType: OperationType? = null
+        var stepDestination: NodeRef? = null
+        var procedureResult: ProcedureExecutionResult? = null
+        val changed = mutableSetOf<NodeRef>()
+        try {
+            supervisorScope {
+                val job = async(control, start = CoroutineStart.LAZY) {
+                    if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
+                    if (request.documentRootId != null) LunaDocumentsProvider.verifyQueuedWrite(graph, request)
+                    var lastCancelCheck = 0L
+                    val journal = OperationJournal(request, graph.database::journal)
+                    val emit: suspend (OperationEvent) -> Unit = { event ->
+                        // Cleanup journal writes must still run after cancellation.
+                        if (event is OperationEvent.Progress && event.phase != ProgressPhase.CLEANING_UP) {
+                            val now = System.nanoTime()
+                            if (lastCancelCheck == 0L || now - lastCancelCheck >= 100_000_000L) {
+                                lastCancelCheck = now
+                                if (graph.database.isCancelled(event.requestId)) throw CancellationException("Cancelled by user")
+                            }
+                        }
+                        tracker.record(event)
+                        journal.record(event)
+                        if (event is OperationEvent.SourceChanged) {
+                            completedMutation = true
+                            try {
+                                graph.annotations.sourceChanged(event)
+                            } catch (cancelled: CancellationException) { throw cancelled }
+                            catch (_: Exception) {
+                                currentCoroutineContext().ensureActive()
+                                annotationUpdateFailed = true
+                            }
+                        }
+                        if (event is OperationEvent.ItemFinished && (event.outcome.status == ItemStatus.SUCCESS || event.outcome.destination != null)) {
+                            val type = stepType ?: request.type
+                            val source = event.outcome.source.takeIf { type in setOf(OperationType.MOVE, OperationType.DELETE, OperationType.RENAME) || request.deleteAfterArchive }
+                            for (ref in listOfNotNull(source, event.outcome.destination, stepDestination ?: request.destination)) {
+                                if (ref.provider !in graph.virtualSourceProviders) continue
+                                changed.add(ref)
+                                if (!graph.virtualIndex.requiresExplicitRefresh(ref)) {
+                                    try { graph.providers.provider(ref).parentOf(ref)?.let(changed::add) }
+                                    catch (cancelled: CancellationException) { throw cancelled }
+                                    catch (_: Exception) { currentCoroutineContext().ensureActive() }
+                                }
+                            }
+                        }
+                        if (event is OperationEvent.ItemFinished && event.outcome.status == ItemStatus.SUCCESS) completedMutation = true
+                        if (event is OperationEvent.ItemFinished && stepType in setOf(OperationType.MOVE, OperationType.DELETE, OperationType.RENAME)) {
+                            graph.database.reconcileTrash(request.id, listOf(event.outcome))
+                        }
+                        if (event is OperationEvent.ItemFinished && request.deleteAfterArchive &&
+                            event.outcome.status == ItemStatus.SUCCESS && event.outcome.source != null &&
+                            event.outcome.destination == null) {
+                            graph.database.reconcileTrash(request.id, listOf(event.outcome))
+                        }
+                    }
+                    if (request.type == OperationType.PROCEDURE) {
+                        ProcedureExecution(ProcedurePlanner(graph.providers, graph.annotations, graph.procedures), graph.engine).run(request,
+                            onStep = { number, step ->
+                                if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
+                                tracker.step(number)
+                                stepType = step.type.takeIf { step.control == null }
+                                stepDestination = null
+                                val title = step.reportTitle()
+                                graph.database.journal(request.id,
+                                    "Step $number/${request.steps.size}: $title", emptyList())
+                            }, onEvent = emit, onOperation = { stepDestination = it.destination }, onStepFinished = { number, step, result ->
+                                val title = step.reportTitle()
+                                val detail = "Step $number/${request.steps.size}: $title — " +
+                                    result.status.name.lowercase() +
+                                    if (result.status == ProcedureStepStatus.SKIPPED) " (condition not met)"
+                                    else " · ${result.outputCount} items"
+                                graph.database.journal(request.id, detail, emptyList(), detail)
+                            }).also { procedureResult = it }.operation
+                    } else try {
+                        if (vault) DebugLog.duringVaultOperation { graph.engine.run(request, graph.queue.secretFor(request.id), emit) }
+                        else graph.engine.run(request, graph.queue.secretFor(request.id), emit)
+                    } finally { journal.flush() }
+                }
+                // A blocking provider call may prevent normal job completion until its transport is cancelled.
+                job.invokeOnCompletion(onCancelling = true) { cause -> if (cause != null) control.cancel() }
+                graph.queue.running[request.id] = OperationQueue.Running(job, control,
+                    if (vault) request.vaultProviders else emptySet())
+                val reporting = launch {
+                    // Sample the latest state even if the next provider call blocks.
+                    delay(150)
+                    tracker.updates.collect { progress ->
+                        try {
+                            graph.database.progress(request.id, progress)
+                        } catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) {
+                            // A missed display update must not interrupt a journalled file operation.
+                            currentCoroutineContext().ensureActive()
+                        }
+                        delay(400)
+                    }
+                }
+                val result = try { job.await() } finally { reporting.cancelAndJoin() }
+                val conflicts = result.outcomes.filter { it.status == ItemStatus.CONFLICT }
+                val procedure = request.type == OperationType.PROCEDURE
+                graph.database.saveConflicts(request.id, if (procedure) emptyList() else conflicts, vault)
+                val status = when {
+                    conflicts.isNotEmpty() && !procedure -> "CONFLICT"
+                    annotationUpdateFailed -> "PARTIAL"
+                    result.outcomes.all { it.status == ItemStatus.SUCCESS || it.status == ItemStatus.SKIPPED } -> "SUCCEEDED"
+                    completedMutation || result.outcomes.any { it.status == ItemStatus.SUCCESS || it.destination != null } -> "PARTIAL"
+                    else -> "FAILED"
+                }
+                val counts = result.outcomes.groupingBy { it.status }.eachCount().entries.joinToString(" · ") {
+                    "${it.value} ${it.key.name.lowercase()}"
+                }
+                if (!procedure) graph.database.reconcileTrash(request.id,
+                    if (request.type in setOf(OperationType.MOVE, OperationType.RENAME, OperationType.DELETE)) result.outcomes
+                    else emptyList())
+                val detail = if (procedure) {
+                    requireNotNull(procedureResult).summary() + if (counts.isEmpty()) "" else " · $counts"
+                } else if (vault) counts else conflicts.firstOrNull()?.message ?: counts
+                val report = if (annotationUpdateFailed) "$detail · Could not update some tags or comments" else detail
+                finish(request, status, report, tracker.updates.value)
+            }
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) {
+                graph.database.reconcileTrash(request.id, emptyList())
+                val byUser = graph.queue.running[request.id]?.cancelledByUser == true || graph.database.isCancelled(request.id)
+                finish(request, if (byUser) "CANCELLED" else "INTERRUPTED",
+                    if (request.overwriteSource) "Overwrite interrupted. Originals may be partially overwritten."
+                    else if (control.cleanupStopped) "Cleanup stopped. Inspect temporary files and completed changes."
+                    else if (byUser) "Cancelled. Completed changes remain; inspect the results."
+                    else "Background execution stopped. Inspect results and staging data before retrying.", tracker.updates.value)
+            }
+            currentCoroutineContext().ensureActive()
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            graph.database.reconcileTrash(request.id, emptyList())
+            val detail = if (vault) listOfNotNull("Vault operation failed", failure.storageFailureDetail?.reportText()).joinToString(" · ")
+                else failure.message ?: "Operation failed"
+            finish(request, if (completedMutation) "PARTIAL" else "FAILED", detail, tracker.updates.value)
+        } finally {
+            graph.queue.running.remove(request.id)
+            if (request.documentRootId != null) LunaDocumentsProvider.writeFinished(applicationContext, request)
+            if (graph.database.queue.value.none { it.id == request.id && it.status == "CONFLICT" }) {
+                graph.queue.forgetSecret(request.id)
+            }
+            if (changed.isNotEmpty()) withContext(NonCancellable) {
+                try { graph.virtualIndex.markChanged(changed) } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { currentCoroutineContext().ensureActive() }
+                graph.virtualFolderChanges.trySend(changed.toSet())
+            }
+            if (request.sources.any { it.provider in setOf(
+                graph.incoming.id, graph.vaultIncomingInputs.id, graph.vaultSubtitleInputs.id, graph.vaultImageInputs.id, graph.vaultChecksumInputs.id,
+                graph.settingsExportInputs.id,
+            ) }) {
+                withContext(NonCancellable) { graph.queue.discardFinishedInputs() }
+            }
+        }
+    }
+
     private suspend fun finish(request: OperationRequest, status: String, detail: String, progress: OperationProgress) {
         graph.database.finish(request.id, status, detail, progress)
         if (request.type == OperationType.PROCEDURE) {
@@ -244,6 +314,7 @@ internal class OperationJournal(
     private var completedChild: JournalRecord? = null
     private var deleted = 0
     private var childFailed = false
+    private var atomicDeleteCount: Int? = null
 
     suspend fun record(event: OperationEvent) {
         val record = when (event) {
@@ -282,10 +353,10 @@ internal class OperationJournal(
         if (!vault) return JournalRecord("$phase: ${event.message}", listOfNotNull(event.artifact),
             if (event.phase != JournalPhase.STAGING || event.artifact == null) event.message else null,
             source = event.source, destination = event.destination)
-        if (deleteRoots != null) return JournalRecord(phase)
-        return JournalRecord(event.stagingName?.let { "$phase · $it" } ?: phase,
-            listOfNotNull(event.artifact?.takeIf { it.isVaultEntry }), source = event.source?.takeIf { it.isVaultEntry },
-            destination = event.destination?.takeIf { it.isVaultEntry })
+        // Retain only generated temporary names for recovery. Provider references can contain paths.
+        if (deleteRoots != null) atomicDeleteCount = event.atomicDeleteCount
+        val generated = event.stagingName?.takeIf { event.phase == JournalPhase.STAGING && generatedStage.matches(it) }
+        return JournalRecord(if (generated == null) phase else "$phase · $generated")
     }
 
     private fun result(outcome: ItemOutcome, child: Boolean): JournalRecord? {
@@ -293,6 +364,11 @@ internal class OperationJournal(
             "${outcome.status.name.lowercase()}: ${outcome.message ?: "Item completed"}" +
                 (outcome.error?.let { " ($it)" } ?: ""), source = outcome.source, destination = outcome.destination)
         if (deleteRoots != null) {
+            atomicDeleteCount?.let { count ->
+                if (count == 0) return null
+                atomicDeleteCount = 0
+                if (outcome.status == ItemStatus.SUCCESS) return JournalRecord("$count deleted")
+            }
             // A child failure propagates through each ancestor up to the selected folder.
             if (child) {
                 if (outcome.status == ItemStatus.SUCCESS) deleted++
@@ -312,7 +388,10 @@ internal class OperationJournal(
             outcome.destination != null) "Copy published; source removal incomplete"
             else outcome.status.name.lowercase()
         val errno = outcome.errno?.let { "${it.call.name.lowercase()} (errno ${it.number})" }
-        return JournalRecord(listOfNotNull(detail, outcome.error?.name, errno, outcome.detail?.reportText()).joinToString(" · "),
-            if (deleteRoots != null) emptyList() else outcome.artifacts.filter { it.isVaultEntry })
+        return JournalRecord(listOfNotNull(detail, outcome.error?.name, errno, outcome.detail?.reportText()).joinToString(" · "))
+    }
+
+    private companion object {
+        val generatedStage = Regex("""\.luna-(?:archive|[0-9a-f]{8}-[0-9a-f]{3})-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.partial""")
     }
 }

@@ -18,7 +18,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -83,10 +82,10 @@ internal fun rememberWebDavTrustReview(viewModel: BrowserViewModel): suspend (We
 @Composable
 internal fun RemoteVaultLoginDialog(login: Overlay.RemoteVaultLogin, viewModel: BrowserViewModel, dismiss: () -> Unit) {
     ProtectDialogOverview(true)
-    Dialog(onDismissRequest = dismiss, properties = DialogProperties(usePlatformDefaultWidth = false,
-        securePolicy = SecureFlagPolicy.SecureOn), content = vaultDialogContent(true) {
+    FullScreenDialog(onDismissRequest = dismiss, securePolicy = SecureFlagPolicy.SecureOn,
+        content = vaultDialogContent(true) {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 ToolBar("Open vault", dismiss) {}
                 Column(Modifier.fastVerticalScroll(rememberScrollState()).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {

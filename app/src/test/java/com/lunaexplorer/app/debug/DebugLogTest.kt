@@ -1,5 +1,9 @@
 package com.lunaexplorer.app.debug
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -47,6 +51,22 @@ class DebugLogTest {
         val persisted = temporary.root.resolve("luna.log").readText()
         assertFalse(persisted.contains("private-object"))
         assertTrue(persisted.contains("ordinary operation"))
+    }
+
+    @Test fun `cancelling one vault operation keeps SDK logging suppressed until the last sibling exits`() = runBlocking {
+        val log = recording()
+        val jobs = List(2) {
+            launch(start = CoroutineStart.UNDISPATCHED) { DebugLog.duringVaultOperation { awaitCancellation() } }
+        }
+        jobs.first().cancelAndJoin()
+        Thread { log.log(DebugLog.Level.ERROR, "SDK", "private-path", IOException("private-error")) }
+            .apply { start(); join() }
+        jobs.last().cancelAndJoin()
+        log.log(DebugLog.Level.INFO, "SDK", "resumed")
+        log.flush()
+        val saved = temporary.root.resolve("luna.log").readText()
+        assertFalse("private" in saved)
+        assertTrue("resumed" in saved)
     }
 
     @Test fun `a line says when, how serious, who, on which thread, and what`() {

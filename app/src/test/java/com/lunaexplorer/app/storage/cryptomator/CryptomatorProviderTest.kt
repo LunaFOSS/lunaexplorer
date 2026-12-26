@@ -7,8 +7,10 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
@@ -36,6 +38,198 @@ class CryptomatorProviderTest : StorageProviderContract() {
     }
 
     private fun password() = "test passphrase".encodeToByteArray()
+
+    @Test fun `revocation while reading clears only the returned plaintext in a caller buffer`() = runBlocking {
+        val item = mounted.create(freshRoot(), "file", false)
+        mounted.openWrite(item.ref).use { it.write(byteArrayOf(4, 5)) }
+        mounted.openRead(item.ref).use { input ->
+            val bytes = ByteArray(5) { 1 }
+            mounted.accessAllowed = { bytes[1] == 1.toByte() }
+            assertThrows(StorageException::class.java) { input.read(bytes, 1, 3) }
+            assertArrayEquals(byteArrayOf(1, 0, 0, 1, 1), bytes)
+        }
+    }
+
+    @Test fun `locking from cancelled work still revokes open readers and writers`() = runBlocking {
+        val item = mounted.create(freshRoot(), "file", false)
+        mounted.openWrite(item.ref).use { it.write(1) }
+        val reader = mounted.openRead(item.ref)
+        val writer = mounted.openWrite(mounted.create(freshRoot(), "new", false).ref)
+        try {
+            async {
+                cancel()
+                mounted.lockAll()
+            }.join()
+            assertFalse(mounted.acceptsOperations)
+            assertThrows(IOException::class.java) { reader.read() }
+            assertThrows(IOException::class.java) { writer.write(2) }
+            Unit
+        } finally {
+            reader.close()
+            (writer as AbortableOutput).abort()
+        }
+    }
+
+    @Test fun `a cancelled reader close cannot strand other ciphertext writers during lock`() = runBlocking {
+        mounted.lockAll()
+        val disk = LocalCryptomatorStore(backing)
+        val store = object : CryptomatorStore by disk {
+            var cancelClose = false
+            override fun read(path: String, offset: Long, length: Long?, expectedVersion: String?): java.io.InputStream {
+                val input = disk.read(path, offset, length, expectedVersion)
+                if (!cancelClose) return input
+                return object : java.io.FilterInputStream(input) {
+                    override fun close() { super.close(); throw java.util.concurrent.CancellationException() }
+                }
+            }
+        }
+        mounted = CryptomatorStorageProvider.open(store, password(), false, "Vault", backing)
+        val parent = freshRoot()
+        val item = mounted.create(parent, "existing", false)
+        mounted.openWrite(item.ref).use { it.write(1) }
+        val writers = List(2) { i -> mounted.openWrite(mounted.create(parent, "new$i", false).ref) }
+        store.cancelClose = true
+        mounted.openRead(item.ref)
+        assertTrue(backing.walk().any { it.name.endsWith(".partial") })
+        val failure = runCatching { mounted.lockAll() }.exceptionOrNull()
+        assertTrue(failure is java.util.concurrent.CancellationException)
+        assertFalse(backing.walk().any { it.name.endsWith(".partial") })
+        writers.forEach { output -> assertThrows(IOException::class.java) { output.write(2) } }
+    }
+
+    @Test fun `cancelled and failed writers discard buffered bytes and release their reservations`() = runBlocking {
+        val folder = mounted.create(freshRoot(), "folder", true)
+        val source = mounted.create(folder.ref, "partial", false)
+        val control = OperationControl()
+        withContext(control) {
+            val output = mounted.openWrite(source.ref)
+            output.write(1)
+            control.cancel()
+            assertThrows(java.util.concurrent.CancellationException::class.java) { output.close() }
+            output.close()
+        }
+        val failed = mounted.create(folder.ref, "failed", false)
+        try {
+            mounted.openWrite(failed.ref).useForWrite { output ->
+                output.write(ByteArray(65536) { 7 })
+                throw IOException("source failed")
+            }
+        } catch (_: IOException) { }
+        assertEquals(0L, mounted.stat(source.ref).size)
+        assertEquals(0L, mounted.stat(failed.ref).size)
+        assertEquals("renamed", mounted.rename(folder.ref, "renamed").name)
+    }
+
+    @Test fun `independent encrypted uploads overlap but the parent stays reserved until both finish`() = runBlocking {
+        mounted.lockAll()
+        val disk = LocalCryptomatorStore(backing)
+        val closing = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val store = object : CryptomatorStore by disk {
+            override fun writeCreated(path: String, expectedVersion: String?, initialCiphertext: ByteArray): VaultOutputStream {
+                val output = disk.writeCreated(path, expectedVersion, initialCiphertext)
+                return object : VaultOutputStream() {
+                    override fun write(b: Int) = output.write(b)
+                    override fun abort() = output.abort()
+                    override fun close() {
+                        closing.countDown()
+                        check(release.await(10, TimeUnit.SECONDS))
+                        output.close()
+                    }
+                }
+            }
+        }
+        mounted = CryptomatorStorageProvider.open(store, password(), false, "Vault", backing)
+        val parent = mounted.create(freshRoot(), "folder", true)
+        val files = List(2) { mounted.create(parent.ref, "file$it", false) }
+        val jobs = files.mapIndexed { index, entry ->
+            async(Dispatchers.IO) { mounted.openWrite(entry.ref).use { it.write(index) } }
+        }
+        try {
+            assertTrue(closing.await(5, TimeUnit.SECONDS))
+            expect(StorageError.CONFLICT) { mounted.rename(parent.ref, "renamed") }
+            expect(StorageError.CONFLICT) { mounted.delete(files.first().ref) }
+        } finally { release.countDown() }
+        jobs.forEach { it.await() }
+        files.forEachIndexed { index, file -> assertEquals(index, mounted.openRead(file.ref).use { it.read() }) }
+        assertEquals("renamed", mounted.rename(parent.ref, "renamed").name)
+    }
+
+    @Test fun `cancelling a parallel folder transfer clears staging without locking the vault`() = runBlocking {
+        val source = mounted.create(freshRoot(), "source", true)
+        repeat(3) { index ->
+            val file = mounted.create(source.ref, "file$index", false)
+            mounted.openWrite(file.ref).use { it.write(index) }
+        }
+        mounted.lockAll()
+        val disk = LocalCryptomatorStore(backing)
+        val uploading = CountDownLatch(2)
+        val store = object : CryptomatorStore by disk {
+            override fun writeCreated(path: String, expectedVersion: String?, initialCiphertext: ByteArray): VaultOutputStream {
+                val output = disk.writeCreated(path, expectedVersion, initialCiphertext)
+                return object : VaultOutputStream() {
+                    override fun write(b: Int) = output.write(b)
+                    override fun abort() = output.abort()
+                    override fun close() {
+                        val stop = CountDownLatch(1)
+                        requireNotNull(OperationControl.current).onCancel(stop::countDown).use {
+                            uploading.countDown()
+                            check(stop.await(10, TimeUnit.SECONDS))
+                            throw IOException("Upload stopped")
+                        }
+                    }
+                }
+            }
+        }
+        mounted = CryptomatorStorageProvider.open(store, password(), false, "Vault", backing)
+        val registry = ProviderRegistry(listOf(mounted))
+        val control = OperationControl(registry)
+        val root = freshRoot()
+        val folder = requireNotNull(mounted.child(root, "source"))
+        val destination = mounted.create(root, "destination", true)
+        val transfer = async(Dispatchers.IO + control) {
+            OperationEngine(registry).run(OperationRequest(type = OperationType.COPY, sources = listOf(folder.ref),
+                destination = destination.ref, vaultConfirmed = true))
+        }
+        try { assertTrue(uploading.await(5, TimeUnit.SECONDS)) } finally { control.cancel() }
+        assertTrue(runCatching { transfer.await() }.exceptionOrNull() is java.util.concurrent.CancellationException)
+        assertTrue(mounted.list(destination.ref).toList().flatten().isEmpty())
+        repeat(3) { index ->
+            val file = requireNotNull(mounted.child(folder.ref, "file$index"))
+            assertEquals(index, mounted.openRead(file.ref).use { it.read() })
+        }
+    }
+
+    @Test fun `checked leaf deletes overlap while another operation cannot replace their folder`() = runBlocking {
+        mounted.lockAll()
+        val disk = LocalCryptomatorStore(backing)
+        val deleting = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val store = object : CryptomatorStore by disk {
+            override fun delete(path: String, directory: Boolean, expectedVersion: String?) {
+                deleting.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+                disk.delete(path, directory, expectedVersion)
+            }
+        }
+        mounted = CryptomatorStorageProvider.open(store, password(), false, "Vault", backing)
+        val parent = mounted.create(freshRoot(), "folder", true)
+        val files = List(2) { mounted.create(parent.ref, "file$it", false) }
+        mounted.withDeletionScope {
+            val targets = files.map { mounted.statForDeletion(it.ref) }
+            kotlinx.coroutines.coroutineScope {
+                val jobs = targets.map { entry -> async(Dispatchers.IO) { mounted.deleteChecked(entry) } }
+                try {
+                    assertTrue(deleting.await(5, TimeUnit.SECONDS))
+                    expect(StorageError.CONFLICT) { mounted.rename(parent.ref, "renamed") }
+                    expect(StorageError.CONFLICT) { mounted.delete(files.first().ref) }
+                } finally { release.countDown() }
+                jobs.forEach { it.await() }
+            }
+        }
+        assertTrue(mounted.list(parent.ref).toList().flatten().isEmpty())
+        mounted.delete(parent.ref)
+    }
 
     @Test fun `folder deletion reports scan batches before any removal`() = runBlocking {
         val folder = mounted.create(freshRoot(), "folder", true)
@@ -393,6 +587,76 @@ class CryptomatorProviderTest : StorageProviderContract() {
         Files.createSymbolicLink(directory, outside.toPath())
         assertThrows(IOException::class.java) { runBlocking { mounted.create(freshRoot(), "file", false) } }
         assertTrue(outside.list()!!.isEmpty())
+    }
+
+    @Test fun `a remote directory ID move and destructive replacement complete inside shielded mutations`() = runBlocking {
+        mounted.lockAll()
+        val disk = LocalCryptomatorStore(backing)
+        val store = object : CryptomatorStore by disk {
+            override val movableDirectories = false
+            var shielded = false
+            var moved = false
+            var replaced = false
+            override fun <T> finishMutation(committed: Boolean, action: () -> T): T {
+                val previous = shielded
+                shielded = true
+                try { return action() } finally { shielded = previous }
+            }
+            override fun move(from: String, to: String, directory: Boolean) {
+                if (from.endsWith("/dir.c9r")) moved = shielded
+                disk.move(from, to, directory)
+            }
+            override fun write(path: String, replace: Boolean, expectedVersion: String?): VaultOutputStream {
+                val output = disk.write(path, replace, expectedVersion)
+                return object : VaultOutputStream() {
+                    override fun write(b: Int) = output.write(b)
+                    override fun abort() = output.abort()
+                    override fun close() {
+                        if (replace) replaced = shielded
+                        output.close()
+                    }
+                }
+            }
+        }
+        mounted = CryptomatorStorageProvider.open(store, password(), false, "Vault", backing)
+        val parent = freshRoot()
+        val folder = mounted.create(parent, "album", true)
+        mounted.rename(folder.ref, "renamed")
+        assertTrue(store.moved)
+        val original = mounted.create(parent, "original", false)
+        val stage = mounted.create(parent, "stage", false)
+        mounted.openWrite(stage.ref).use { it.write(1) }
+        mounted.commit(stage.ref, parent, original.name, mounted.stat(original.ref))
+        assertTrue(store.replaced)
+    }
+
+    @Test fun `cancelling during an atomic replacement keeps the original and does not start further deletion`() = runBlocking {
+        mounted.lockAll()
+        val disk = LocalCryptomatorStore(backing)
+        val control = OperationControl()
+        val store = object : CryptomatorStore by disk {
+            var interrupt = false
+            override fun read(path: String, offset: Long, length: Long?, expectedVersion: String?) =
+                disk.read(path, offset, length, expectedVersion).also { if (interrupt) control.cancel() }
+        }
+        mounted = CryptomatorStorageProvider.open(store, password(), false, "Vault", backing)
+        val parent = freshRoot()
+        val target = mounted.create(parent, "existing", false)
+        mounted.openWrite(target.ref).use { it.write(1) }
+        val staged = mounted.create(parent, ".luna-stage.partial", false)
+        mounted.openWrite(staged.ref).use { it.write(ByteArray(256 * 1024) { 2 }) }
+        val previous = mounted.stat(target.ref)
+        val entry = mounted.statForDeletion(staged.ref)
+        store.interrupt = true
+        withContext(control) {
+            val replacement = runCatching { mounted.commit(staged.ref, parent, target.name, previous) }
+            assertTrue(replacement.exceptionOrNull() is java.util.concurrent.CancellationException)
+            val removal = runCatching { mounted.deleteChecked(entry) }
+            assertTrue(removal.exceptionOrNull() is java.util.concurrent.CancellationException)
+        }
+        store.interrupt = false
+        assertEquals(1, mounted.openRead(target.ref).use { it.read() })
+        assertEquals(2, mounted.openRead(staged.ref).use { it.read() })
     }
 
     @Test fun `a rejected recoverable replacement restores the previous file and keeps its stage`() = runBlocking {

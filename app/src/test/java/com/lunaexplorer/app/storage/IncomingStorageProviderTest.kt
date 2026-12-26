@@ -5,6 +5,10 @@ import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationRequest
+import com.lunaexplorer.core.OperationScheduling
+import com.lunaexplorer.core.OperationType
+import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import kotlinx.coroutines.CompletableDeferred
@@ -37,6 +41,25 @@ import java.util.concurrent.CountDownLatch
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Application::class)
 class IncomingStorageProviderTest {
+    @Test fun interruptedDeliveryAbortsAnUnclaimedOutputInsteadOfPublishingIt() = runBlocking {
+        var aborted = false
+        var published = false
+        val job = launch {
+            val caller = coroutineContext[kotlinx.coroutines.Job]!!
+            openStorageHandle {
+                caller.cancel()
+                object : java.io.ByteArrayOutputStream(), com.lunaexplorer.core.AbortableOutput {
+                    override fun abort() { aborted = true }
+                    override fun close() { published = true }
+                }
+            }
+            error("Cancelled output delivered")
+        }
+        job.join()
+        assertTrue(aborted)
+        assertFalse(published)
+    }
+
     @get:Rule val temporary = TemporaryFolder()
     private val context: Application get() = ApplicationProvider.getApplicationContext()
     private val resolver get() = shadowOf(context.contentResolver)
@@ -122,6 +145,15 @@ class IncomingStorageProviderTest {
         val queued = pending.single()
         val restarted = IncomingStorageProvider(context)
 
+        val local = LocalStorageProvider(listOf(LocalRoot("private", "Private", context.noBackupFilesDir.canonicalFile)))
+        val plan = OperationScheduling(ProviderRegistry(listOf(local, restarted)))
+        val directory = local.roots().single().ref
+        val saves = local.child(directory, "incoming-saves")!!
+        assertTrue(plan.reserve(OperationRequest(type = OperationType.COPY, sources = listOf(queued),
+            destination = directory, name = "saved.pdf")))
+        assertFalse(plan.reserve(OperationRequest(type = OperationType.DELETE, sources = listOf(saves.ref))))
+        assertNull(restarted.concurrency(queued)?.inferredName)
+
         assertEquals(1, reads)
         assertFalse(queued.key.contains(uri.toString()))
         assertEquals("application/pdf", restarted.stat(queued).mimeType)
@@ -136,6 +168,19 @@ class IncomingStorageProviderTest {
         assertArrayEquals(bytes, sibling.readBytes())
     }
 
+    @Test fun `bounded input preparation returns the original selection order`() = kotlinx.coroutines.runBlocking {
+        val first = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val ready = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val results = kotlinx.coroutines.withTimeout(5000) {
+            mapInputs(4, 2) { index ->
+                if (index == 0) { first.complete(Unit); ready.await() }
+                if (index == 1) { first.await(); ready.complete(Unit) }
+                index
+            }
+        }
+        assertEquals(listOf(0, 1, 2, 3), results)
+    }
+
     @Test fun `failed input preparation removes its partial copy before enqueue`() = runTest {
         val entry = provider.metadata(provider.referenceTo(uri), checkReadable = false)
         val result = try {
@@ -146,6 +191,26 @@ class IncomingStorageProviderTest {
         } catch (failure: IllegalStateException) { failure }
         assertNotNull(result)
         assertTrue(File(context.noBackupFilesDir, "incoming-saves").list().orEmpty().isEmpty())
+    }
+
+    @Test fun `cancelling while the sender opens closes a late stream`() = runBlocking {
+        val opening = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val closed = CompletableDeferred<Unit>()
+        resolver.registerInputStreamSupplier(uri) {
+            opening.complete(Unit)
+            check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            object : ByteArrayInputStream(bytes) {
+                override fun close() { closed.complete(Unit); super.close() }
+            }
+        }
+        val job = launch { provider.openRead(provider.referenceTo(uri)).use { error("Cancelled open delivered") } }
+        try {
+            withTimeout(5000) { opening.await() }
+            job.cancel()
+        } finally { release.countDown() }
+        job.join()
+        assertTrue(closed.isCompleted)
     }
 
     @Test fun `cancelling a save closes a blocked sender and removes its partial copy`() = runBlocking {

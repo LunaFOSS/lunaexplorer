@@ -174,7 +174,7 @@ internal fun VaultFileDragDialog(entries: List<Entry>, onDismiss: () -> Unit) {
                 !ready -> Text("Preparing files…")
                 else -> VaultDragHandle(drag, allowed = {
                     lock?.canAccess == true && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                        graph.fileVaults.unlocked.value.containsAll(mounts)
+                        mounts.all(graph.fileVaults::allowsAccess)
                 }, onFailure = { failed = true }, onEnded = { dismiss() })
             }
         },

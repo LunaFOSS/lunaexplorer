@@ -36,6 +36,7 @@ class AssistedLocalProviderTest {
     private class Counting(private val inner: IFileHelper) : IFileHelper by inner {
         val asked = ArrayList<String>()
         override fun stat(key: String): String { asked += "stat $key"; return inner.stat(key) }
+        override fun child(parent: String, name: String): String? { asked += "child $name"; return inner.child(parent, name) }
         override fun list(key: String, complete: Boolean): Long { asked += "list $key"; return inner.list(key, complete) }
         override fun relocate(key: String, parent: String, name: String): String? { asked += "relocate $key"; return inner.relocate(key, parent, name) }
         override fun openRead(key: String) = inner.openRead(key).also { asked += "read $key" }
@@ -51,6 +52,17 @@ class AssistedLocalProviderTest {
     }
 
     private fun at(relative: String) = NodeRef("local", "primary $relative")
+
+    @Test fun `a helper deletion rechecks the saved file inside the service`() = runBlocking {
+        val name = "Android/data/com.game/files/save.dat"
+        val stale = provider.stat(at(name))
+        File(temporary.root, name).writeText("replacement")
+        val failure = runCatching { provider.deleteChecked(stale) }.exceptionOrNull()
+        assertEquals(StorageError.CONFLICT, (failure as StorageException).reason)
+        assertTrue(File(temporary.root, name).isFile)
+        provider.deleteChecked(provider.stat(at(name)))
+        assertFalse(File(temporary.root, name).exists())
+    }
 
     @Before fun files() {
         File(temporary.root, "Android/data/com.game/files").mkdirs()
@@ -87,7 +99,8 @@ class AssistedLocalProviderTest {
 
         val assistedChild = requireNotNull(provider.child(at("Android/data/com.game/files"), "save.dat"))
         assertEquals(at("Android/data/com.game/files/save.dat"), assistedChild.ref)
-        assertEquals(listOf("list primary Android/data/com.game/files"), counting.asked)
+        assertEquals(null, provider.child(at("Android/data/com.game/files"), "missing"))
+        assertEquals(listOf("child save.dat", "child missing"), counting.asked)
 
         for (parent in listOf(at("Download"), at("Android/data/com.game/files"))) {
             val failure = try { provider.child(parent, "../outside"); null } catch (error: StorageException) { error }
@@ -190,6 +203,26 @@ class AssistedLocalProviderTest {
         var refused = 0
         override fun openRead(key: String) = throw DeadObjectException("Transaction failed on small parcel").also { refused++ }
         override fun openWrite(key: String) = throw DeadObjectException("Transaction failed on small parcel").also { refused++ }
+    }
+
+    @Test fun `cancelled block writes discard buffered data and release the helper without syncing`() = runBlocking {
+        val service = NoDescriptors(FileHelperService())
+        val closed = mutableListOf<Boolean>()
+        val helper = object : IFileHelper by service {
+            override fun close(handle: Long, sync: Boolean) {
+                closed += sync
+                service.close(handle, sync)
+            }
+        }
+        val files = HelperFiles("local", helper).also { it.setRoots(roots) }
+        val folder = at("Android/data/com.game/files")
+        val staged = files.create(folder, "stage.bin", false, "application/octet-stream")
+        val output = files.openWrite(staged.ref)
+        output.write("buffered".toByteArray())
+        (output as com.lunaexplorer.core.AbortableOutput).abort()
+        output.close()
+        assertEquals(listOf(false), closed)
+        assertEquals(0L, files.stat(staged.ref).size)
     }
 
     @Test fun `where a descriptor cannot cross, the same bytes go in blocks`() = runBlocking {

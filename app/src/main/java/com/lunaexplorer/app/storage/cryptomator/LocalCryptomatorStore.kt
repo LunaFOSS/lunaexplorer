@@ -50,6 +50,7 @@ private fun String.bytes() = encodeToByteArray(throwOnInvalidSequence = true)
 internal class LocalCryptomatorStore(backing: File) : CryptomatorStore {
     private var root = checked(LocalVaultFd.directory(-100, backing.canonicalPath.bytes()))
     override val writable = backing.canWrite()
+    override val parallelFiles = true
     override var movable = true
         private set
     // A mounted filesystem can reject RENAME_NOREPLACE even when the kernel implements it.

@@ -77,8 +77,13 @@ object SessionCodec {
             bookmarks = document.bookmarks,
             homeBookmarks = document.homeBookmarks,
             recent = document.recent.take(RECENT_LOCATION_LIMIT),
-            preferences = document.preferences.copy(operationHistoryLimit =
-                document.preferences.operationHistoryLimit?.takeIf { it in OPERATION_HISTORY_LIMIT_RANGE }),
+            preferences = document.preferences.copy(
+                operationHistoryLimit = document.preferences.operationHistoryLimit?.takeIf { it in OPERATION_HISTORY_LIMIT_RANGE },
+                simultaneousOperations = document.preferences.simultaneousOperations.coerceIn(1, 8),
+                networkTransfers = document.preferences.networkTransfers.coerceIn(1, 8),
+                localTransfers = document.preferences.localTransfers.coerceIn(1, 8),
+                vaultTransfers = document.preferences.vaultTransfers.coerceIn(1, 8),
+            ),
             virtualFolders = virtual,
             folderViews = document.folderViews,
             smbAccounts = document.smbAccounts,

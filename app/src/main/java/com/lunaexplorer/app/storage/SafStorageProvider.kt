@@ -18,10 +18,12 @@ import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import com.lunaexplorer.core.*
 import java.io.FileNotFoundException
+import java.io.FilterInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.channels.SeekableByteChannel
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -44,6 +46,14 @@ import kotlin.coroutines.resumeWithException
 
 class SafStorageProvider(context: Context) : CheckedDeletion, ContentAddressable, LocalPathComparison {
     override val id = "saf"
+    override fun concurrency(ref: NodeRef): com.lunaexplorer.core.StorageConcurrency? {
+        localPathForComparison(ref)?.let { return localConcurrency(it.absolutePath, false) }
+        val authority = uri(ref).authority ?: return null
+        if (authority.startsWith(application.packageName + ".") || authority in setOf(
+            "com.android.externalstorage.documents", "com.android.providers.downloads.documents",
+            "com.android.providers.media.documents")) return null
+        return com.lunaexplorer.core.StorageConcurrency(authority, com.lunaexplorer.core.StorageKind.DOCUMENT, null)
+    }
     override val features = setOf(Feature.STABLE_KEYS, Feature.RANGE_READ)
     // Removable media and remote document providers may be case-insensitive.
     override fun namesEqual(first: String, second: String): Boolean = first.equals(second, ignoreCase = true)
@@ -252,23 +262,81 @@ class SafStorageProvider(context: Context) : CheckedDeletion, ContentAddressable
     }
 
     @SuppressLint("Recycle") // The caller closes the stream.
-    override suspend fun openRead(ref: NodeRef): InputStream = io {
+    override suspend fun openRead(ref: NodeRef): InputStream = handle {
         requireCapability(ref, Capability.READ)
+        val control = OperationControl.current
+        if (control != null) {
+            val stream = opening(control) { signal ->
+                resolver.openAssetFileDescriptor(uri(ref), "r", signal)?.let { asset ->
+                    try { asset.createInputStream() } catch (error: Throwable) { asset.close(); throw error }
+                }
+            } ?: fail(StorageError.DISCONNECTED, "The storage provider could not open this file")
+            val cancel = control.onCancelIo(stream::close)
+            return@handle object : FilterInputStream(stream) {
+                override fun read(): Int { control.checkTransfer(); return stream.read() }
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    control.checkTransfer()
+                    return stream.read(b, off, len)
+                }
+                override fun close() { cancel.close(); stream.close() }
+            }
+        }
         resolver.openInputStream(uri(ref)) ?: fail(StorageError.DISCONNECTED, "The storage provider could not open this file")
     }
 
-    override suspend fun openChannel(ref: NodeRef): SeekableByteChannel? = io {
+    private fun OperationControl.checkTransfer() {
+        if (cancelled) throw CancellationException("Document transfer cancelled")
+    }
+
+    private fun <T> opening(control: OperationControl?, open: (CancellationSignal) -> T): T {
+        val signal = CancellationSignal()
+        return control?.onCancelIo(signal::cancel).use {
+            control?.checkTransfer()
+            open(signal)
+        }
+    }
+
+    override suspend fun openChannel(ref: NodeRef): SeekableByteChannel? = handle {
         requireCapability(ref, Capability.READ)
-        val descriptor = resolver.openFileDescriptor(uri(ref), "r") ?: return@io null
+        val descriptor = opening(OperationControl.current) { resolver.openFileDescriptor(uri(ref), "r", it) }
+            ?: return@handle null
         val channel = ParcelFileDescriptor.AutoCloseInputStream(descriptor).channel
         // position() fails on pipe-backed documents, which cannot seek.
-        if (runCatching { channel.position() }.isSuccess) channel else { runCatching { channel.close() }; null }
+        if (runCatching { channel.position() }.isSuccess) channel.cancellableReadChannel() else { runCatching { channel.close() }; null }
     }
 
     @SuppressLint("Recycle") // The caller closes the stream.
-    override suspend fun openWrite(ref: NodeRef): OutputStream = io {
+    override suspend fun openWrite(ref: NodeRef): OutputStream = handle {
         val info = requireCapability(ref, Capability.WRITE)
         if (info.size != null && info.size != 0L) fail(StorageError.CONFLICT, "Refusing to truncate a nonempty file")
+        val control = OperationControl.current
+        if (control != null) {
+            val asset = opening(control) { resolver.openAssetFileDescriptor(uri(ref), "wt", it) }
+                ?: fail(StorageError.DISCONNECTED, "The storage provider could not open this file for writing")
+            val stream = try { asset.createOutputStream() } catch (error: Throwable) { asset.close(); throw error }
+            val done = AtomicBoolean()
+            fun interrupt() {
+                if (!done.compareAndSet(false, true)) return
+                // A provider using a reliable pipe can distinguish an interrupted write from EOF.
+                try { asset.parcelFileDescriptor.closeWithError("Transfer interrupted") }
+                finally { stream.close() }
+            }
+            val cancel = control.onCancelIo(::interrupt)
+            return@handle object : OutputStream(), AbortableOutput {
+                override fun write(b: Int) { control.checkTransfer(); stream.write(b) }
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    control.checkTransfer()
+                    stream.write(b, off, len)
+                }
+                override fun flush() = stream.flush()
+                override fun abort() { cancel.close(); interrupt() }
+                override fun close() {
+                    cancel.close()
+                    if (control.cancelled) interrupt()
+                    else if (done.compareAndSet(false, true)) stream.close()
+                }
+            }
+        }
         resolver.openOutputStream(uri(ref), "wt") ?: fail(StorageError.DISCONNECTED, "The storage provider could not open this file for writing")
     }
 
@@ -276,11 +344,12 @@ class SafStorageProvider(context: Context) : CheckedDeletion, ContentAddressable
         val actualParent = parentUri(staged)
         if (actualParent == null || !sameDocument(actualParent, uri(parent))) fail(StorageError.UNSUPPORTED, "Staged files must belong to the destination folder")
         if (replace == null) return@io rename(staged, name)
-        replacing(staged, parent, name, replace.ref, onRetained)
+        replacing(staged, parent, name, replace, onRetained)
     }
 
     // Keep the old document until the replacement is published; restore it on failure and report undeletable backups.
-    private suspend fun replacing(staged: NodeRef, parent: NodeRef, name: String, replace: NodeRef, onRetained: RetainedObjects?): Entry {
+    private suspend fun replacing(staged: NodeRef, parent: NodeRef, name: String, expected: Entry, onRetained: RetainedObjects?): Entry {
+        val replace = expected.ref
         val existing = stat(replace)
         if (existing.directory) fail(StorageError.UNSUPPORTED, "Folders are merged rather than replaced")
         if (Capability.RENAME !in existing.capabilities || Capability.DELETE !in existing.capabilities) {
@@ -290,7 +359,8 @@ class SafStorageProvider(context: Context) : CheckedDeletion, ContentAddressable
             fail(StorageError.CONFLICT, "The item being replaced is now named '${existing.name}'; refresh and try again")
         }
         val occupant = child(parent, name)
-        if (occupant == null || !sameDocument(uri(occupant.ref), uri(replace))) {
+        if (occupant == null || !sameDocument(uri(occupant.ref), uri(replace)) ||
+            !ExpectedOperationSource(expected).matches(existing) || !ExpectedOperationSource(expected).matches(occupant)) {
             fail(StorageError.CONFLICT, "A different item now occupies '$name'; refresh and try again")
         }
 
@@ -305,7 +375,7 @@ class SafStorageProvider(context: Context) : CheckedDeletion, ContentAddressable
                 if (restored) "restored" else "retained as ${retained.name}", error)
         }
         withContext(NonCancellable) {
-            if (runCatching { delete(retained.ref) }.isFailure) {
+            if (runCatching { deleteChecked(retained) }.isFailure) {
                 onRetained?.invoke(retained.ref, "The previous '${existing.name}' could not be removed after " +
                     "overwriting it; a full copy remains as ${retained.name}")
             }
@@ -507,6 +577,7 @@ class SafStorageProvider(context: Context) : CheckedDeletion, ContentAddressable
     private fun documentIdentity(uri: Uri) = "${uri.authority}:${DocumentsContract.getDocumentId(uri)}"
     private fun Cursor.string(column: String): String? = getColumnIndex(column).takeIf { it >= 0 && !isNull(it) }?.let(::getString)
     private fun Cursor.long(column: String): Long? = getColumnIndex(column).takeIf { it >= 0 && !isNull(it) }?.let(::getLong)
+    private suspend fun <T : java.io.Closeable?> handle(block: suspend () -> T): T = openStorageHandle { mapped(block) }
     private suspend fun <T> io(block: suspend () -> T): T = withContext(Dispatchers.IO) { mapped(block) }
     private suspend fun <T> mapped(block: suspend () -> T): T = try { block() } catch (error: Exception) {
         if (error is CancellationException || error is StorageException) throw error

@@ -63,6 +63,7 @@ internal object NativeLunaCrypt {
     external fun addFile(handle: Long, path: String, size: Long, input: InputStream)
     external fun move(handle: Long, source: String, destination: String)
     external fun remove(handle: Long, path: String)
+    external fun removeMany(handle: Long, paths: CharArray, count: Int, generation: Long)
     external fun availableBytes(handle: Long): Long
     external fun openReader(handle: Long, path: String): Long
     external fun readerRead(reader: Long, position: Long, buffer: ByteArray, offset: Int, length: Int): Int

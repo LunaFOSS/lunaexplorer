@@ -56,6 +56,17 @@ class VaultScreenshotsTest {
         assertFalse(closed.protectRecents(state))
     }
 
+    @Test fun `a vault destination protects rename conflicts even with local or absent sources`() {
+        for (source in listOf(null, NodeRef("local", "private"))) {
+            val job = QueueItem("transfer", "Vault operation", "CONFLICT",
+                conflicts = listOf(ConflictRow(source, name = "private.pdf")), conflictVaults = setOf(first.provider))
+            val state = BrowserState(overlay = Overlay.Queue, operations = listOf(job))
+            assertTrue(VaultScreenshots().secureBrowser(state))
+            assertTrue(VaultScreenshots(allowed = second.provider).protectRecents(state))
+            assertFalse(VaultScreenshots(allowed = first.provider).secureBrowser(state))
+        }
+    }
+
     @Test fun `a vault conflict that still displays a filename stays protected`() {
         val report = QueueItem("transfer", "Vault operation", "CONFLICT", conflicts = listOf(ConflictRow(first, name = "private.pdf")))
         val state = BrowserState(overlay = Overlay.Queue, operations = listOf(report))

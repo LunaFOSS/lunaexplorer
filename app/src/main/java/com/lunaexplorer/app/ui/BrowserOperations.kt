@@ -182,7 +182,7 @@ class BrowserOperations internal constructor(
                 }
                 val state = _state.value
                 if (state.screen != Screen.BROWSER || (state.view as? View.Folder)?.ref != destination ||
-                    !graph.fileVaults.unlocked.value.containsAll(request.vaultProviders)) return@launch
+                    !request.vaultProviders.all(graph.fileVaults::allowsAccess)) return@launch
                 if (canMove == null) {
                     showMessage("Select Luna’s live databases individually to copy a consistent snapshot.")
                     return@launch
@@ -434,6 +434,7 @@ class BrowserOperations internal constructor(
     }
 
     fun cancelOperation(id: String) { scope.launch { graph.queue.cancel(id) } }
+    fun stopCleanup(id: String) { graph.queue.stopCleanup(id) }
 
     internal fun deleteHistoryEntry(id: String) {
         scope.launch {

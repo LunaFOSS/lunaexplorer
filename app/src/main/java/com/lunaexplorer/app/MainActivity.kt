@@ -398,7 +398,7 @@ open class MainActivity : FragmentActivity() {
             if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return null
             handoff = ExternalStreamService.prepareShares(this, ordinary.values.map { it.uri to it.entry.name })
             if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return null
-            if (vaultFiles.any { it.ref.provider !in graph.fileVaults.unlocked.value }) return "Vault locked"
+            if (vaultFiles.any { !graph.fileVaults.allowsAccess(it.ref.provider) }) return "Vault locked"
             val grants = vaultUris.iterator()
             val files = entries.map { entry ->
                 if (entry.ref.isVaultEntry) {

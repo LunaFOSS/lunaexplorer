@@ -356,6 +356,23 @@ internal fun AdvancedSettings(
         OverwriteDeleteDefault.entries, OverwriteDeleteDefault::label) {
         onChange(preferences.copy(overwriteDeleteDefault = it))
     }
+    SettingsSectionHeading("Operation performance")
+    val limits = (1..8).toList()
+    AdvancedMenu("Simultaneous operations", preferences.simultaneousOperations, limits, Int::toString) {
+        onChange(preferences.copy(simultaneousOperations = it))
+    }
+    AdvancedMenu("Transfers per server", preferences.networkTransfers, limits, Int::toString) {
+        onChange(preferences.copy(networkTransfers = it))
+    }
+    AdvancedMenu("Transfers per local volume", preferences.localTransfers, limits, Int::toString) {
+        onChange(preferences.copy(localTransfers = it))
+    }
+    AdvancedMenu("Transfers per vault", preferences.vaultTransfers, limits, Int::toString) {
+        onChange(preferences.copy(vaultTransfers = it))
+    }
+    SwitchRow("Parallel B2 multipart uploads", preferences.parallelUploads) {
+        onChange(preferences.copy(parallelUploads = it))
+    }
     SettingsSectionHeading("Startup")
     SwitchRow("Request updated emoji font on startup", preferences.requestEmojiFontOnStartup,
         "Sends the font name “emojicompat-emoji-font” to the device’s font provider.") {

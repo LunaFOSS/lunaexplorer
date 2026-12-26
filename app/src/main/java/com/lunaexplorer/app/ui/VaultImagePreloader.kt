@@ -47,6 +47,7 @@ internal class VaultImagePreloader(
 
     val foreground = Mutex()
     private val background = Mutex()
+    private val mount = pictures.firstOrNull()?.let { viewModel.files.viewerVaultMount(it.ref) }
     private var pending: Pending? = null
     private var preview by mutableStateOf<Pair<NodeRef, Bitmap>?>(null)
     private var current = -1
@@ -67,14 +68,14 @@ internal class VaultImagePreloader(
         old.job.cancel()
     }
 
-    fun previewFor(ref: NodeRef): Bitmap? = preview?.takeIf { it.first == ref }?.second
+    fun previewFor(ref: NodeRef): Bitmap? = preview?.takeIf { it.first == ref && allowed(ref) }?.second
 
     fun swipingTo(page: Int) {
         if (page != current && pictures.getOrNull(page)?.ref != pending?.ref) clear()
     }
 
     private fun allowed(ref: NodeRef) = enabled && SystemClock.elapsedRealtime() >= pausedUntil &&
-        ref.provider in viewModel.unlockedFileVaults.value
+        mount != null && viewModel.files.viewerVaultMount(ref) === mount
 
     suspend fun select(page: Int): PhotoSource? {
         if (current < 0) direction = if (page == pictures.lastIndex) -1 else 1

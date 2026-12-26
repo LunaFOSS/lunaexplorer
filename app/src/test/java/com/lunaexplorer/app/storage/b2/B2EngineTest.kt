@@ -37,6 +37,43 @@ class B2EngineTest {
 
     private fun stored(): Map<String, Int> = backend.buckets.getValue("media").mapValues { it.value.size }.filterValues { it > 0 }
 
+    @Test fun `an external replacement inside a B2 prefix survives rollback or move publication`() = runBlocking {
+        for (type in listOf(OperationType.MOVE, OperationType.COPY)) {
+            val name = type.name
+            val folder = device.folder(device.root, name)
+            val file = device.file(folder, "one", "data")
+            var changed = false
+            val result = engine().run(OperationRequest(type = type, sources = listOf(folder),
+                destination = bucket, verify = false)) { event ->
+                if (!changed && event is com.lunaexplorer.core.OperationEvent.Progress && event.currentName == name &&
+                    event.bytesCopied == 4L) {
+                    changed = true
+                    backend.put("media", "$name/one", "edit")
+                    if (type == OperationType.COPY) throw IOException("Stopping before publish")
+                }
+            }
+            assertTrue(changed)
+            assertFalse(result.successful)
+            assertEquals("edit", backend.text("media", "$name/one"))
+            assertEquals("data", device.text(file))
+        }
+    }
+
+    @Test fun `same bucket copies use the pinned server version and preserve verification when requested`() = runBlocking {
+        val source = NodeRef("b2", "cloud:media:original")
+        backend.put("media", "original", "abc")
+        val copy = OperationRequest(type = OperationType.COPY, sources = listOf(source), destination = bucket,
+            name = "fast", verify = false)
+        val result = engine().run(copy)
+        assertTrue(result.outcomes.toString(), result.successful)
+        assertEquals("abc", backend.text("media", "fast"))
+        assertEquals(0L, backend.bytesDownloaded)
+        assertTrue(engine().run(copy.copy(name = "checked", verify = true)).successful)
+        assertEquals("abc", backend.text("media", "checked"))
+        assertEquals(6L, backend.bytesDownloaded)
+        assertEquals(mapOf("original" to 1, "fast" to 1, "checked" to 1), stored())
+    }
+
     @Test fun `deleting nested B2 prefixes handles disappearing folders and both empty markers`() = runBlocking {
         backend.put("media", "tree/empty/", "")
         backend.put("media", "tree/empty/.bzEmpty", "")
@@ -85,8 +122,10 @@ class B2EngineTest {
         assertTrue(download.successful)
         assertEquals("first", device.text(download.outcomes.single().destination!!))
 
+        val downloaded = backend.bytesDownloaded
         val restore = engine().run(b2.restoreVersion(history, older))
         assertTrue(restore.outcomes.joinToString { it.message.orEmpty() }, restore.successful)
+        assertEquals(downloaded, backend.bytesDownloaded)
         assertEquals(listOf("first", "second", "first"),
             backend.versionsOf("media", "report.txt").map { it.bytes.decodeToString() })
     }

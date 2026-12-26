@@ -2,6 +2,7 @@ package com.lunaexplorer.app.storage.cryptomator
 
 import com.lunaexplorer.app.storage.webdav.asFolder
 import com.lunaexplorer.app.storage.webdav.parseWebDavProperties
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageFailureDetail
@@ -12,6 +13,9 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
 import java.util.Base64
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -32,6 +36,7 @@ private class WebDavAuthorization(username: String, password: String) : VaultReq
 internal class WebDavVaultStore(private val folder: HttpUrl, username: String, password: String, stagingDirectory: File,
     transport: OkHttpClient = vaultHttpClient()) : RemoteVaultStore(stagingDirectory, transport, WebDavAuthorization(username, password)) {
     override val movable = true
+    override val parallelFiles = true
     override val atomicReplace = false
     override fun url(path: String): HttpUrl = folder.newBuilder().apply { pathParts(path).forEach(::addPathSegment) }.build()
 
@@ -61,7 +66,7 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
         }
     }
 
-    override fun mkdir(path: String) {
+    override fun mkdir(path: String) = exclusive {
         require(path.isNotEmpty())
         request("MKCOL", url(path), accepted = setOf(201)).close()
     }
@@ -72,8 +77,13 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
 
     private inner class ParentLock(val target: HttpUrl, private val token: String,
         private val started: Long, private val reuseNanos: Long) : AutoCloseable {
+        // A folder's workers have independent cancellation handles but share one operation identity.
+        val operation = OperationControl.current?.group
+        val files = mutableSetOf<String>()
+        var retainedBy: DeletionLocks? = null
+        var uses = 0
         val condition = "<$target> ($token)"
-        fun reusable() = System.nanoTime() - started < reuseNanos
+        fun reusable() = uses < 32 && System.nanoTime() - started < reuseNanos
         override fun close() {
             try { request("UNLOCK", target, mapOf("Lock-Token" to token), accepted = setOf(204)).close() }
             catch (_: IOException) { /* The server expires the lock. */ }
@@ -99,9 +109,64 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
         return lock
     }
 
-    // Store calls are synchronous. Make a covering lock visible only inside its own call stack,
-    // never to another operation or across a coroutine suspension.
+    // A DAV lock covers descendants. MOVE, MKCOL and wrapper changes must wait for all file writes and deletes.
+    private val structure = ReentrantReadWriteLock(true)
+    private val parents = mutableMapOf<HttpUrl, ParentLock>()
     private val activeLocks = ThreadLocal<List<ParentLock>>()
+
+    private fun exclusive(action: () -> Unit) = structure.write {
+        synchronized(parents) {
+            parents.values.forEach { it.close() }
+            parents.clear()
+        }
+        action()
+    }
+
+    private fun discard(lock: ParentLock) {
+        if (parents.remove(lock.target, lock)) lock.close()
+    }
+
+    private fun release(owner: DeletionLocks, except: HttpUrl? = null) = synchronized(parents) {
+        parents.values.firstOrNull { it.retainedBy === owner && it.target != except }?.let { lock ->
+            lock.retainedBy = null
+            if (lock.files.isEmpty()) discard(lock)
+        }
+        Unit
+    }
+
+    private fun reserve(path: String, owner: DeletionLocks?): ParentLock? = synchronized(parents) {
+        val target = parent(path)
+        if (owner != null) release(owner, except = target)
+        for (held in parents.values.toList()) {
+            val other = held.target.encodedPath
+            if (!target.encodedPath.startsWith(other) && !other.startsWith(target.encodedPath)) continue
+            if (held.target == target && held.operation === OperationControl.current?.group && held.reusable() &&
+                (held.operation != null || owner != null && held.retainedBy === owner)) continue
+            if (held.files.isNotEmpty()) return null
+            discard(held)
+        }
+        val lock = parents.getOrPut(target) { acquire(target) }
+        if (!lock.files.add(path)) deleteConflict(Delete.BUSY)
+        lock.uses++
+        if (owner != null) lock.retainedBy = owner
+        lock
+    }
+
+    private fun withFileLock(path: String, owner: DeletionLocks?, action: (ParentLock) -> Unit) {
+        val used = structure.read {
+            val lock = reserve(path, owner) ?: return@read false
+            try { underLock(lock) { action(lock) } }
+            finally {
+                synchronized(parents) {
+                    lock.files.remove(path)
+                    if (lock.files.isEmpty() && (lock.retainedBy == null || !lock.reusable())) discard(lock)
+                }
+            }
+            true
+        }
+        // Drain a conflicting or expired lock before requesting another. No mutation has been sent yet.
+        if (!used) exclusive { acquire(parent(path)).use { lock -> underLock(lock) { action(lock) } } }
+    }
 
     private fun underLock(lock: ParentLock, action: () -> Unit) {
         val previous = activeLocks.get()
@@ -118,30 +183,18 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
         // All targets come from this store's base URL and have a trailing slash.
         val covering = activeLocks.get()?.firstOrNull { target.encodedPath.startsWith(it.target.encodedPath) }
         if (covering != null) action(covering.condition)
-        else acquire(target).use { lock -> underLock(lock) { action(lock.condition) } }
+        else if (structure.isWriteLockedByCurrentThread) acquire(target).use { lock -> underLock(lock) { action(lock.condition) } }
+        else withFileLock(path, null) { action(it.condition) }
     }
 
     /** Owned by one explicit delete. Only ordinary files in the same collection share a lock.
      * Each DELETE still carries the lock condition and rechecks the entry under the lock. */
     inner class DeletionLocks : AutoCloseable {
-        private var held: ParentLock? = null
-        private var uses = 0
-
         fun withFileLock(path: String, action: () -> Unit) {
-            val target = parent(path)
-            val lock = held?.takeIf { it.target == target && uses < 32 && it.reusable() } ?: run {
-                close()
-                acquire(target).also { held = it; uses = 0 }
-            }
-            uses++
-            underLock(lock, action)
+            withFileLock(path, this) { action() }
         }
 
-        override fun close() {
-            val lock = held
-            held = null
-            lock?.close()
-        }
+        override fun close() = release(this)
     }
 
     override fun publish(path: String, replace: Boolean, expectedVersion: String?, body: RequestBody) {
@@ -181,7 +234,7 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
         header.all { input.read() == it.toUByte().toInt() } && input.read() == -1
     }
 
-    override fun withDeletionLocks(wrapper: String, content: String?, action: () -> Unit) {
+    override fun withDeletionLocks(wrapper: String, content: String?, action: () -> Unit) = exclusive {
         // The content parent can contain the wrapper parent when their hashes share a prefix.
         // Acquire the wider lock first so a nested delete uses the existing token.
         if (content == null) withParentLock(wrapper) { action() }
@@ -190,17 +243,30 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
 
     override fun delete(path: String, directory: Boolean, expectedVersion: String?) {
         require(path.isNotEmpty())
-        val version = if (expectedVersion != null) expectedVersion else {
+        val expected = if (expectedVersion != null) CipherEntry(path.substringAfterLast('/'), directory, null, null, expectedVersion) else {
             val entry = stat(path) ?: throw StorageException(StorageError.NOT_FOUND, "Vault entry not found")
             if (entry.directory != directory) deleteConflict(Delete.CHANGED)
-            entry.version
+            entry
         }
+        deleteChecked(path, expected)
+    }
+
+    fun deleteFile(node: CryptomatorNode) {
+        require(node.path.isNotEmpty() && node.path == node.payload && !node.directory)
+        deleteChecked(node.path, CipherEntry(node.path.substringAfterLast('/'), false, node.cipherSize, node.modified, node.version))
+    }
+
+    private fun deleteChecked(path: String, expected: CipherEntry) {
+        val directory = expected.directory
+        val version = expected.version
         val target = url(path).let { if (directory) it.newBuilder().addPathSegment("").build() else it }
         // DAV DELETE recurses. Hold the subtree against other writers while checking it is empty.
         withParentLock(path) { condition ->
             val current = stat(path)
             if (current == null || current.directory != directory || current.version != version)
                 deleteConflict(Delete.CHANGED)
+            if (!directory && version == null && (expected.size != null && current.size != expected.size ||
+                    expected.modified != null && current.modified != expected.modified)) deleteConflict(Delete.CHANGED)
             if (directory && list(path).isNotEmpty()) deleteConflict(Delete.NOT_EMPTY)
             val guards = buildMap {
                 put("If", condition)
@@ -209,7 +275,7 @@ internal class WebDavVaultStore(private val folder: HttpUrl, username: String, p
             request("DELETE", target, guards, accepted = setOf(200, 204)).close()
         }
     }
-    override fun move(from: String, to: String, directory: Boolean) {
+    override fun move(from: String, to: String, directory: Boolean) = exclusive {
         require(from.isNotEmpty() && to.isNotEmpty())
         fun resource(path: String) = if (directory) url(path).newBuilder().addPathSegment("").build() else url(path)
         request("MOVE", resource(from), mapOf("Destination" to resource(to).toString(), "Overwrite" to "F"), accepted = setOf(201)).close()

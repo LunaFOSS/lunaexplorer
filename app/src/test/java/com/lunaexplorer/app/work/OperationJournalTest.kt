@@ -22,8 +22,58 @@ class OperationJournalTest {
     private fun deleting(ref: NodeRef) =
         OperationEvent.Journal(request.id, JournalPhase.DELETING_SOURCE, ref, message = "Deleting ${ref.key}")
 
+    @Test fun `uncertain vault commits advise reopening without including the provider error`() = runBlocking {
+        val ref = NodeRef("vault-private", "private name")
+        val recorder = OperationJournal(request.copy(sources = listOf(ref))) { _, records -> commits += records }
+        recorder.record(OperationEvent.ItemFinished(request.id, ItemOutcome(ref, status = ItemStatus.FAILED,
+            error = StorageError.IO, message = "private path", detail = StorageFailureDetail.UncertainVaultCommit)))
+        val detail = commits.single().single().detail
+        assertTrue("reopen" in detail)
+        assertTrue("private" !in detail)
+    }
+
     private fun finished(ref: NodeRef, status: ItemStatus = ItemStatus.SUCCESS) =
         OperationEvent.ItemFinished(request.id, ItemOutcome(ref, status = status, message = "Result for ${ref.key}"))
+
+    @Test fun `one atomic vault deletion records one intent and one result without paths`() = runBlocking {
+        val refs = List(100) { NodeRef("vault-private", "private-file-$it") }
+        val recorder = OperationJournal(request.copy(sources = refs)) { _, records -> commits += records }
+        recorder.record(OperationEvent.Journal(request.id, JournalPhase.DELETING_SOURCE, null, atomicDeleteCount = 125))
+        assertEquals(1, commits.size)
+        for (ref in refs) recorder.record(finished(ref))
+        recorder.flush()
+        assertEquals(listOf("deleting source", "125 deleted"), commits.flatten().map { it.detail })
+        assertTrue(commits.flatten().none { "private" in it.toString() })
+    }
+
+    @Test fun `vault recovery can identify temporary stages without recording a file extension`() = runBlocking {
+        val secret = NodeRef("vault-private", "private-name")
+        val transfer = request.copy(type = OperationType.MOVE, destination = secret)
+        val recorder = OperationJournal(transfer) { _, records -> commits += records }
+        val stage = ".luna-${transfer.id.take(12)}-${java.util.UUID.randomUUID()}.partial"
+        val event = OperationEvent.Journal(transfer.id, JournalPhase.STAGING, first, secret, secret, stagingName = stage)
+        recorder.record(event)
+        recorder.record(event.copy(stagingName = "$stage.private"))
+        assertEquals(listOf("staging · $stage", "staging"), commits.flatten().map { it.detail })
+    }
+
+    @Test fun `vault transfer and cleanup journals retain phases without identifiers or provider details`() = runBlocking {
+        val secret = NodeRef("vault-private", "private/folder")
+        val plain = NodeRef("local", "private-source")
+        val transfer = request.copy(type = OperationType.MOVE, sources = listOf(plain, secret), destination = secret)
+        val recorder = OperationJournal(transfer) { _, records -> commits += records }
+        for (phase in listOf(JournalPhase.STAGING, JournalPhase.PUBLISHED, JournalPhase.CLEANUP, JournalPhase.RETAINED_ARTIFACT)) {
+            recorder.record(OperationEvent.Journal(transfer.id, phase, secret, secret, secret,
+                message = "private filename", stagingName = "private-staging-name"))
+        }
+        recorder.record(OperationEvent.ItemFinished(transfer.id, ItemOutcome(plain, secret, ItemStatus.FAILED,
+            "private provider failure", StorageError.IO, artifacts = listOf(plain, secret))))
+        val records = commits.flatten()
+        assertEquals(5, records.size)
+        assertTrue(records.any { it.detail == "retained artifact" })
+        assertTrue(records.any { "IO" in it.detail })
+        assertTrue(records.none { "private" in it.toString() })
+    }
 
     @Test fun `a child result commits with the next durable deletion intent in event order`() = runBlocking {
         journal.record(deleting(first))

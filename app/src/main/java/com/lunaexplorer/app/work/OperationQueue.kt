@@ -30,7 +30,22 @@ internal class TransferVerification(val enabled: Boolean) : AbstractCoroutineCon
 class OperationQueue(private val context: Context, private val database: LunaDatabase,
     internal val discardFinishedInputs: suspend () -> Unit = {}) {
     internal val execution = Mutex()
-    internal val running = ConcurrentHashMap<String, Job>()
+    internal val transfers = com.lunaexplorer.core.TransferPool()
+    internal class Running(private val job: Job, val control: com.lunaexplorer.core.OperationControl, val vaults: Set<String>) {
+        @Volatile var cancelledByUser = false
+            private set
+
+        fun cancel() {
+            cancelledByUser = true
+            job.cancel(CancellationException("Cancelled by user"))
+        }
+
+        fun closeVault() {
+            control.stopCleanup()
+            job.cancel(CancellationException("Vault closed"))
+        }
+    }
+    internal val running = ConcurrentHashMap<String, Running>()
     /** Archive passwords by request id. Memory only: the user can browse and copy the database. */
     private val secrets = ConcurrentHashMap<String, String>()
     internal suspend fun verifyByDefault(): Boolean = database.verifyTransfers()
@@ -59,14 +74,16 @@ class OperationQueue(private val context: Context, private val database: LunaDat
         }
     }
     suspend fun closeVault(providerId: String): Boolean {
+        val active = running.values.filter { providerId in it.vaults }
+        active.forEach { it.closeVault() }
         val interrupted = database.closeVault(providerId)
         for (row in database.queue.value) if (row.status == "INTERRUPTED") forgetSecret(row.id)
         for (id in interrupted) {
             forgetSecret(id)
-            running[id]?.cancel(CancellationException("Vault closed"))
+            running[id]?.closeVault()
         }
         discardFinishedInputs()
-        return interrupted.isNotEmpty()
+        return active.isNotEmpty() || interrupted.isNotEmpty()
     }
 
     internal suspend fun resolveConflict(id: String, policy: ConflictPolicy, name: String?): String? {
@@ -113,11 +130,20 @@ class OperationQueue(private val context: Context, private val database: LunaDat
     fun schedule(): Operation =
         WorkManager.getInstance(context).enqueueUniqueWork("luna-file-operations", ExistingWorkPolicy.APPEND_OR_REPLACE,
             OneTimeWorkRequestBuilder<OperationWorker>().addTag("luna-file-operations").build())
+    fun stopCleanup(id: String) {
+        running[id]?.control?.stopCleanup()
+    }
+
     suspend fun cancel(id: String) {
+        val active = running[id]
+        active?.cancel()
         val waiting = database.procedureRuns.value.firstOrNull { it.id == id && it.status == "QUEUED" }
         forgetSecret(id)
-        database.cancel(id)
-        running[id]?.cancel(CancellationException("Cancelled by user"))
+        withContext(NonCancellable) {
+            database.cancel(id)
+            // The worker may have claimed a queued request while we waited for the database.
+            running[id]?.takeUnless { it === active }?.cancel()
+        }
         discardFinishedInputs()
         if (waiting != null) database.request(id)?.let { request ->
             ProcedureNotifications(context).post(request, waiting.title, "CANCELLED", "Cancelled by user")

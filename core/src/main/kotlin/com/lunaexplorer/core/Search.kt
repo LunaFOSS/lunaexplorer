@@ -2,6 +2,7 @@ package com.lunaexplorer.core
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -149,26 +150,8 @@ class SearchEngine(private val registry: ProviderRegistry) {
         var matches = 0
         var truncated = false
         val provider = registry.provider(root)
-        val job = currentCoroutineContext().job
 
-        /** False too for a file that could not be read: that is reported, and the search goes on. */
-        suspend fun holdsText(entry: Entry): Boolean {
-            if (filter.text.isEmpty()) return true
-            if (entry.directory || Capability.READ !in entry.capabilities) return false
-            return try {
-                registry.provider(entry.ref).openRead(entry.ref).use { input -> filter.textIn(input) { job.ensureActive() } }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                emit(SearchEvent.Issue(entry.ref, error.message ?: "This file could not be read",
-                    (error as? StorageException)?.reason ?: StorageError.IO))
-                false
-            }
-        }
-
-        suspend fun consider(entry: Entry) {
-            visited++
-            if (!filter.matches(entry, annotations[entry.ref]) || !holdsText(entry)) return
+        suspend fun found(entry: Entry) {
             batch.add(entry)
             matches++
             if (batch.size == 64 || matches == filter.maxResults) {
@@ -178,6 +161,50 @@ class SearchEngine(private val registry: ProviderRegistry) {
             if (matches == filter.maxResults) throw ResultLimitReached()
         }
 
+        suspend fun consider(entries: List<Entry>, deep: Boolean) = coroutineScope {
+            val reads = OrderedReads<Pair<Entry, Result<Boolean>>>(this) { (entry, result) ->
+                val error = result.exceptionOrNull()
+                if (error != null) emit(SearchEvent.Issue(entry.ref, error.message ?: "This file could not be read",
+                    (error as? StorageException)?.reason ?: StorageError.IO))
+                else if (result.getOrThrow()) found(entry)
+            }
+            for (entry in entries) {
+                currentCoroutineContext().ensureActive()
+                visited++
+                if (!deep) {
+                    if (!filter.includeHidden && entry.hidden) continue
+                    // Links are not followed: the same subtree under another ref would get past the seen set.
+                    if (entry.directory && !entry.link) {
+                        if (Capability.LIST in entry.capabilities) pending.add(entry.ref)
+                        else {
+                            reads.finish()
+                            emit(SearchEvent.Issue(entry.ref, "This folder cannot be searched with the current access", StorageError.UNSUPPORTED))
+                        }
+                    }
+                }
+                if (!filter.matches(entry, annotations[entry.ref])) continue
+                if (filter.text.isEmpty()) found(entry)
+                else if (!entry.directory && Capability.READ in entry.capabilities) {
+                    reads.submit(entry.ref) {
+                        val job = currentCoroutineContext().job
+                        try {
+                            val hit = registry.provider(entry.ref).openRead(entry.ref).use { filter.textIn(it) { job.ensureActive() } }
+                            entry to Result.success(hit)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            job.ensureActive()
+                            entry to Result.failure(error)
+                        }
+                    }
+                    // Pending files could all match. Do not open more until we know.
+                    if (reads.queued >= filter.maxResults - matches) reads.finish()
+                }
+            }
+            reads.finish()
+            if (batch.isNotEmpty()) { emit(SearchEvent.Batch(batch)); batch = ArrayList(64) }
+        }
+
         try {
             if (filter.text.isNotEmpty() && Feature.NETWORK in provider.features) {
                 // Every file would have to come down the wire to be read.
@@ -185,8 +212,7 @@ class SearchEngine(private val registry: ProviderRegistry) {
             } else if (provider is DeepListing) {
                 try {
                     provider.listDeep(root, filter.includeHidden).collect { entries ->
-                        for (entry in entries) { currentCoroutineContext().ensureActive(); consider(entry) }
-                        if (batch.isNotEmpty()) { emit(SearchEvent.Batch(batch)); batch = ArrayList(64) }
+                        consider(entries, deep = true)
                     }
                 } catch (error: CancellationException) { throw error }
                 catch (error: Exception) {
@@ -201,18 +227,7 @@ class SearchEngine(private val registry: ProviderRegistry) {
                     if (!seen.add(folder)) continue
                     try {
                         registry.provider(folder).list(folder).collect { entries ->
-                            currentCoroutineContext().ensureActive()
-                            for (entry in entries) {
-                                currentCoroutineContext().ensureActive()
-                                if (!filter.includeHidden && entry.hidden) { visited++; continue }
-                                // Links are not followed: the same subtree under another ref would get past the seen set.
-                                if (entry.directory && !entry.link) {
-                                    if (Capability.LIST in entry.capabilities) pending.add(entry.ref)
-                                    else emit(SearchEvent.Issue(entry.ref, "This folder cannot be searched with the current access", StorageError.UNSUPPORTED))
-                                }
-                                consider(entry)
-                            }
-                            if (batch.isNotEmpty()) { emit(SearchEvent.Batch(batch)); batch = ArrayList(64) }
+                            consider(entries, deep = false)
                         }
                     } catch (error: CancellationException) { throw error }
                     catch (error: Exception) {

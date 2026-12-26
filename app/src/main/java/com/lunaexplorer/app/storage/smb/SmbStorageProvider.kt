@@ -7,21 +7,27 @@ import com.lunaexplorer.app.storage.RemoteChannel
 import com.lunaexplorer.app.storage.RemoteInputStream
 import com.lunaexplorer.app.storage.RemoteReading
 import com.lunaexplorer.app.storage.openRemoteHandle
+import com.lunaexplorer.app.storage.storageHost
+import com.lunaexplorer.core.AbortableOutput
 import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.CheckedDeletion
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.RootKind
 import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.StorageConcurrency
+import com.lunaexplorer.core.StorageKind
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -59,6 +65,22 @@ class SmbStorageProvider(
     override val features = setOf(Feature.STABLE_KEYS, Feature.SET_TIMES, Feature.RANGE_READ, Feature.NETWORK)
 
     private val sessions = SmbSessions(connector)
+
+    override fun concurrency(ref: NodeRef): StorageConcurrency? {
+        val place = try { place(ref) } catch (_: StorageException) { return null }
+        val host = storageHost(place.account.host)
+        // A DFS referral, alternate stream or DOS short name can lead to the same files
+        // via a different path. Two shares can also expose the same directory.
+        val parts = (listOf(place.share) + place.path.split('/')).filter { it.isNotEmpty() }
+        val path = parts.takeUnless {
+            place.account.options.dfs || ref.key != refOf(place.account.id, place.share, place.path).key ||
+                it.any { part -> !NetworkDocumentRoot.validPart(id, part) || part.endsWith('.') ||
+                    part.endsWith(' ') || SHORT_NAME.containsMatchIn(part) }
+        }
+        return StorageConcurrency(host, StorageKind.NETWORK, path, read = true, write = true, delete = true,
+            namespace = "$id:$host:${place.account.port}:${place.account.id}:${place.share.lowercase()}",
+            inferredName = if (place.path.isEmpty() && !place.account.wholeServer) null else path?.lastOrNull())
+    }
 
     fun disconnect(accountId: String) = sessions.drop(accountId)
 
@@ -241,7 +263,64 @@ class SmbStorageProvider(
         }
     }
 
-    override suspend fun openWrite(ref: NodeRef): OutputStream = openRemoteHandle { io(ref, "open for writing") { place, share -> share.write(place.path) } }
+    override suspend fun openWrite(ref: NodeRef): OutputStream = openRemoteHandle {
+        io(ref, "open for writing") { place, share ->
+            val stream = share.write(place.path)
+            val control = OperationControl.current ?: return@io stream
+            val handle = TransferHandle(control, stream)
+            object : OutputStream(), AbortableOutput {
+                override fun write(b: Int) = handle.access { stream.write(b) }
+                override fun write(b: ByteArray, off: Int, len: Int) = handle.access { stream.write(b, off, len) }
+                override fun flush() = handle.access { stream.flush() }
+                override fun close() = handle.finish()
+                override fun abort() = handle.finish(abandon = true)
+            }
+        }
+    }
+
+    // SMB sessions multiplex requests. Interrupt just this file handle, never the entire tree.
+    private class TransferHandle(private val control: OperationControl, private val file: Closeable) {
+        @Volatile private var closed = false
+        private val registration = control.onCancelIo { release(abandon = true) }
+
+        inline fun <T> access(block: () -> T): T {
+            if (control.cancelled) throw CancellationException("SMB transfer cancelled")
+            if (closed) throw java.nio.channels.ClosedChannelException()
+            return try { block() } catch (error: Exception) {
+                // Do not treat an intentional close as a disconnected tree requiring a reconnect.
+                if (control.cancelled) throw CancellationException("SMB transfer cancelled")
+                throw error
+            }
+        }
+
+        fun finish(abandon: Boolean = false) {
+            // smbj buffers until close. Flush while the file's cancellation hook is still
+            // armed and before taking the close lock, so cancellation can interrupt that write.
+            if (!abandon && !closed && !control.cancelled && file is OutputStream && file is AbortableOutput) {
+                try {
+                    access { file.flush() }
+                } catch (failure: Throwable) {
+                    registration.close()
+                    try { release(abandon = true) } catch (secondary: Exception) {
+                        if (secondary !== failure) failure.addSuppressed(secondary)
+                    }
+                    throw failure
+                }
+            }
+            registration.close()
+            release(abandon || control.cancelled)
+        }
+
+        @Synchronized private fun release(abandon: Boolean) {
+            if (closed) return
+            closed = true
+            when {
+                abandon && file is AbortableOutput -> file.abort()
+                abandon && file is SmbReader -> file.abort()
+                else -> file.close()
+            }
+        }
+    }
 
     override suspend fun relocate(ref: NodeRef, parent: NodeRef, name: String): Entry? {
         val from = place(ref)
@@ -417,7 +496,19 @@ class SmbStorageProvider(
         // concurrent operations.
         var current = tree
         val openedAs = place.account.copy(password = "")
-        return RemoteReading(tree.openReader(place.path), where(place), budget) {
+        val control = OperationControl.current
+        fun open(share: SmbShare): SmbReader {
+            val reader = share.openReader(place.path)
+            if (control == null) return reader
+            val handle = TransferHandle(control, reader)
+            return object : SmbReader {
+                override fun read(offset: Long, into: ByteArray, at: Int, length: Int) =
+                    handle.access { reader.read(offset, into, at, length) }
+                override fun close() = handle.finish()
+            }
+        }
+        return RemoteReading(open(tree), where(place), budget) {
+            if (control?.cancelled == true) throw CancellationException("SMB transfer cancelled")
             sessions.forget(place.account, place.share, current)
             // Reconnecting with stale settings would replace the edited account's shared session.
             val account = accounts().firstOrNull { it.id == place.account.id }
@@ -426,7 +517,7 @@ class SmbStorageProvider(
             }
             val next = sessions.share(account, place.share, withPassword)
             val reader = try {
-                next.openReader(place.path)
+                open(next)
             } catch (failure: SmbFailure) {
                 if (failure.reason == StorageError.DISCONNECTED) sessions.forget(account, place.share, next)
                 throw failure
@@ -450,6 +541,7 @@ class SmbStorageProvider(
 }
 
 private const val TAG = "Smb"
+private val SHORT_NAME = Regex("""~[0-9]+(?:\.|$)""")
 
 private val SERIOUS = setOf(StorageError.DISCONNECTED, StorageError.TIMEOUT, StorageError.OFFLINE, StorageError.IO, StorageError.AUTH)
 

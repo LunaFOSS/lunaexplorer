@@ -3,6 +3,7 @@ package com.lunaexplorer.app.storage.smb
 import com.lunaexplorer.app.storage.RemoteChannel
 import com.lunaexplorer.app.storage.RemoteReading
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.ReadBudgetExceeded
 import com.lunaexplorer.core.StorageError
@@ -28,6 +29,42 @@ class SmbReadBudgetTest {
     private val share get() = connector.share
 
     @After fun disconnect() { provider.disconnect(account.id) }
+
+    @Test fun `closing a stream while reconnecting releases both handles without reading again`() {
+        var closed = 0
+        lateinit var reading: RemoteReading
+        val first = object : SmbReader {
+            override fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int =
+                throw SmbFailure(StorageError.DISCONNECTED, "Disconnected")
+            override fun close() { closed++ }
+        }
+        reading = RemoteReading(first, "source") {
+            reading.close()
+            object : SmbReader {
+                override fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int = error("Already closed")
+                override fun close() { closed++ }
+            }
+        }
+        assertThrows(java.nio.channels.ClosedChannelException::class.java) { reading.read(0, ByteArray(1), 0, 1) }
+        reading.close()
+        assertEquals(2, closed)
+    }
+
+    @Test fun `a cancelled transfer never retries a disconnected read even without a read budget`() = runBlocking {
+        OperationControl().runCancellable { control ->
+            val source = object : SmbReader {
+                override fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int {
+                    control.cancel()
+                    throw SmbFailure(StorageError.DISCONNECTED, "Disconnected")
+                }
+                override fun close() = Unit
+            }
+            RemoteReading(source, "source") { error("Cancelled retry") }.use { reading ->
+                assertThrows(CancellationException::class.java) { reading.read(0, ByteArray(1), 0, 1) }
+            }
+        }
+        Unit
+    }
 
     @Test fun `tiny reads can seek through a huge file and cached payload remains usable after exhaustion`() {
         val source = HugeReader(8L shl 30)

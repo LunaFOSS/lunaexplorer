@@ -44,14 +44,28 @@ internal interface DocumentListing {
     fun listDocuments(parent: NodeRef): Flow<List<Entry>>
 }
 
+internal fun localConcurrency(path: String, direct: Boolean, inferName: Boolean = false, writable: Boolean = direct): StorageConcurrency {
+    val parts = path.split('/').filter { it.isNotEmpty() }
+    val volume = if (parts.firstOrNull() == "storage") parts.getOrNull(1) else null
+    return StorageConcurrency(volume ?: "device", StorageKind.LOCAL, parts, read = direct, write = writable,
+        delete = writable, inferredName = if (inferName) parts.lastOrNull() else null)
+}
+
 class LocalStorageProvider(
     initialRoots: List<LocalRoot> = emptyList(),
     private val names: SystemNames? = null,
     private val probe: PathProbe = SystemProbe,
     private val openDirectory: (Path) -> DirectoryStream<Path> = Files::newDirectoryStream,
     override val id: String = "local",
-) : StorageProvider, PathAddressable, OverwriteDeletion, DocumentListing {
+) : CheckedDeletion, PathAddressable, OverwriteDeletion, DocumentListing {
     override val features = setOf(Feature.STABLE_KEYS, Feature.SET_TIMES, Feature.RANGE_READ)
+    override fun concurrency(ref: NodeRef): StorageConcurrency? = locationOf(ref)?.let { localConcurrency(it, true) }
+    override fun schedulingLocation(ref: NodeRef, location: StorageConcurrency): StorageConcurrency? {
+        val path = locationOf(ref) ?: return null
+        // A followed alias can overlap both its own parent and the resolved subtree.
+        if (path == "/" || path == "/storage" || File(path).canonicalPath != path) return null
+        return localConcurrency(path, true, inferName = decode(ref).relative.isNotEmpty())
+    }
 
     @Volatile private var rootDefinitions: List<LocalRoot> = initialRoots
     // Canonical root paths, cached to avoid a syscall for each listed entry.
@@ -242,9 +256,14 @@ class LocalStorageProvider(
         Files.getLastModifiedTime(path).toMillis()
     }
 
-    override suspend fun delete(ref: NodeRef) = io {
+    override suspend fun delete(ref: NodeRef) = remove(ref, null)
+    override suspend fun deleteChecked(entry: Entry) = remove(entry.ref, entry)
+
+    private suspend fun remove(ref: NodeRef, expected: Entry?) = io {
         if (decode(ref).relative.isEmpty()) fail(StorageError.UNSUPPORTED, "A storage root cannot be deleted")
         val path = resolve(ref)
+        if (expected != null) expected.requireSameForDeletion(entry(rootDefinition(decode(ref).root), path))
+        currentCoroutineContext().ensureActive()
         try {
             Files.delete(path) // DirectoryNotEmptyException is intentional: no implicit recursion.
         } catch (notEmpty: DirectoryNotEmptyException) {
@@ -376,17 +395,17 @@ class LocalStorageProvider(
         }
     }
 
-    override suspend fun openChannel(ref: NodeRef): SeekableByteChannel = io {
-        Files.newByteChannel(resolve(ref), StandardOpenOption.READ)
+    override suspend fun openChannel(ref: NodeRef): SeekableByteChannel = handle {
+        Files.newByteChannel(resolve(ref), StandardOpenOption.READ).cancellableReadChannel()
     }
 
-    override suspend fun openRead(ref: NodeRef): InputStream = io {
+    override suspend fun openRead(ref: NodeRef): InputStream = handle {
         val root = rootDefinition(decode(ref).root)
         if (root.followLinks) Files.newInputStream(resolve(ref), StandardOpenOption.READ)
         else Files.newInputStream(resolve(ref), StandardOpenOption.READ, NOFOLLOW_LINKS)
     }
 
-    override suspend fun openWrite(ref: NodeRef): OutputStream = io {
+    override suspend fun openWrite(ref: NodeRef): OutputStream = handle {
         val root = rootDefinition(decode(ref).root)
         val path = resolve(ref)
         // Engine contract: only a newly created staging object is passed here.
@@ -398,7 +417,8 @@ class LocalStorageProvider(
             fail(StorageError.CONFLICT, "Refusing to write a file that changed after creation")
         }
         val stream = Channels.newOutputStream(channel)
-        object : OutputStream() {
+        object : OutputStream(), com.lunaexplorer.core.AbortableOutput {
+            override fun abort() = stream.close()
             override fun write(b: Int) = stream.write(b)
             override fun write(b: ByteArray, off: Int, len: Int) = stream.write(b, off, len)
             override fun flush() = stream.flush()
@@ -638,6 +658,7 @@ class LocalStorageProvider(
         ?: EXTENSION_TYPES[name.substringAfterLast('.', "").lowercase()]
         ?: "application/octet-stream"
 
+    private suspend fun <T : java.io.Closeable?> handle(block: suspend () -> T): T = openStorageHandle { mapped(block) }
     private suspend fun <T> io(block: suspend () -> T): T = withContext(Dispatchers.IO) { mapped(block) }
     private suspend fun <T> mapped(block: suspend () -> T): T = try { block() } catch (error: Exception) {
         if (error is CancellationException || error is StorageException) throw error

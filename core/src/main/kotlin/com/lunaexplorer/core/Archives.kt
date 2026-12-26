@@ -13,6 +13,7 @@ import java.nio.file.StandardOpenOption
 import java.security.DigestOutputStream
 import java.security.MessageDigest
 import java.util.UUID
+import kotlin.coroutines.CoroutineContext
 import com.github.junrar.rarfile.HostSystem
 import org.apache.commons.compress.archivers.sevenz.SevenZMethod
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
@@ -86,6 +87,32 @@ private val STAGING_PREFIXES = listOf("luna-archive", "luna-extract", "luna-rewr
 
 internal fun archiveStagingName(): String = ".luna-archive-${UUID.randomUUID()}.partial"
 
+/** Direct archive callers clean up here. Queued operations use the engine's journaled cleanup. */
+internal suspend fun ProviderRegistry.discardArchiveStage(
+    stage: Entry, expected: ExpectedOperationSource?, onDiscard: ((Entry, ExpectedOperationSource?) -> Unit)? = null,
+) {
+    if (onDiscard != null) return onDiscard(stage, expected)
+    withContext(NonCancellable) {
+        val remove: suspend () -> Unit = {
+            val target = provider(stage.ref)
+            suspend fun discard() {
+                val current = if (target is CheckedDeletion) target.statForDeletion(stage.ref) else target.stat(stage.ref)
+                if (current.ref != stage.ref || current.name != stage.name || current.directory || current.link) return
+                if (expected?.matches(current) == false) return
+                protectVaultBacking(stage.ref)
+                ensureOperationActive()
+                if (target is CheckedDeletion) target.deleteStaged(current) else target.delete(stage.ref)
+            }
+            if (target is CheckedDeletion) target.withDeletionScope { discard() } else discard()
+        }
+        // Preserve the original failure if cleanup also fails.
+        try {
+            val control = currentCoroutineContext()[OperationControl]
+            if (control == null) remove() else control.cleanup(remove)
+        } catch (_: Exception) { /* The original failure will be rethrown. */ }
+    }
+}
+
 fun sweepArchiveStaging(directory: File) {
     directory.listFiles { file -> STAGING_PREFIXES.any { file.name.startsWith(it) } }?.forEach { it.delete() }
 }
@@ -158,7 +185,7 @@ private class MemberProgress(
         val context = currentCoroutineContext()
         total = 0L
         for (entry in entries) {
-            context.ensureActive()
+            context.checkOperationActive()
             val size = sizeOf(entry) ?: continue
             count++
             total = total?.let { if (size < 0 || size > Long.MAX_VALUE - it) null else it + size }
@@ -208,6 +235,7 @@ class ArchiveEngine(
         onPublishedCheck: ((suspend () -> Unit) -> Unit)? = null,
         onStage: (suspend (String, NodeRef?) -> Unit)? = null,
         checkSource: (suspend (Entry) -> Unit)? = null,
+        onDiscard: ((Entry, ExpectedOperationSource?) -> Unit)? = null,
     ): Flow<ArchiveProgress> = flow {
         validateName(name)
         if (!options.format.creatable) {
@@ -217,7 +245,9 @@ class ArchiveEngine(
         registry.protectVaultBacking(parent)
         val stageName = archiveStagingName()
         onStage?.invoke(stageName, null)
+        ensureOperationActive()
         val staged = target.create(parent, stageName, directory = false, mimeType = "application/octet-stream")
+        var stageState: ExpectedOperationSource? = ExpectedOperationSource(staged)
         var commitStarted = false
         var published: Entry? = null
         try {
@@ -251,23 +281,24 @@ class ArchiveEngine(
                 (plan.size != 1 || plan.single().entry.directory)) {
                 throw StorageException(StorageError.UNSUPPORTED, "A compressed file cannot retain source folders")
             }
-            val written = target.openWrite(staged.ref).use { raw ->
-                val tracked = TrackedOutput(raw, verify)
+            val written = target.openWrite(staged.ref).useForWrite { raw ->
+                if (Feature.VERSIONED !in target.features) stageState = null
+                val tracked = TrackedOutput(raw, verify, currentCoroutineContext())
                 val sink = BufferedOutputStream(tracked, 128 * 1024)
                 when (options.format) {
                     ArchiveFormat.ZIP -> writeZip(plan, sink, options, progress, onSource, checkSource)
                     ArchiveFormat.TAR -> writeTar(plan, sink, progress, onSource, checkSource)
-                    ArchiveFormat.TAR_GZ -> GZIPOutputStream(sink).use { writeTar(plan, it, progress, onSource, checkSource) }
-                    ArchiveFormat.TAR_XZ -> XZOutputStream(sink, xzOptions(options.level)).use { writeTar(plan, it, progress, onSource, checkSource) }
+                    ArchiveFormat.TAR_GZ -> GZIPOutputStream(NonClosing(sink)).use { writeTar(plan, it, progress, onSource, checkSource) }
+                    ArchiveFormat.TAR_XZ -> XZOutputStream(NonClosing(sink), xzOptions(options.level)).use { writeTar(plan, it, progress, onSource, checkSource) }
                     ArchiveFormat.GZIP, ArchiveFormat.XZ -> {
                         val single = plan.singleOrNull { !it.entry.directory }
                             ?: throw StorageException(StorageError.UNSUPPORTED,
                                 "${options.format.label} holds a single file; choose Tar + ${options.format.label.lowercase()} for more than one")
                         checkSource?.invoke(single.entry)
                         val wrapped = if (options.format == ArchiveFormat.XZ) {
-                            XZOutputStream(sink, xzOptions(options.level))
+                            XZOutputStream(NonClosing(sink), xzOptions(options.level))
                         } else {
-                            GZIPOutputStream(sink)
+                            GZIPOutputStream(NonClosing(sink))
                         }
                         val sourceDigest = onSource?.let { MessageDigest.getInstance("SHA-256") }
                         val written = wrapped.use { output ->
@@ -287,21 +318,21 @@ class ArchiveEngine(
                 sink.flush()
                 tracked
             }
+            val saved = target.stat(staged.ref)
+            stageState = ExpectedOperationSource(saved)
             if (verify) {
                 progress.verifying(name)
                 verifyBytes(target, staged.ref, requireNotNull(written.digest).digest())
-            } else target.stat(staged.ref).checkSavedLength(target, written.bytes, destructive = onPublishedCheck != null)
-            currentCoroutineContext().ensureActive()
+            } else saved.checkSavedLength(target, written.bytes, destructive = onPublishedCheck != null)
+            ensureOperationActive()
             registry.protectVaultBacking(parent)
             commitStarted = true
             published = target.commit(staged.ref, parent, name)
             onPublishedCheck?.invoke { checkPublished(target, published) }
             emit(progress.complete(name, published.ref))
         } finally {
-            // NonCancellable: a cancelled run would otherwise skip the suspending delete and leave
-            // the staging file behind.
             val uncertain = commitStarted && (parent.isVaultEntry || sources.any { it.isVaultEntry })
-            if (published == null && !uncertain) withContext(NonCancellable) { runCatching { target.delete(staged.ref) } }
+            if (published == null && !uncertain) registry.discardArchiveStage(staged, stageState, onDiscard)
         }
     }.flowOn(dispatcher)
 
@@ -319,6 +350,7 @@ class ArchiveEngine(
         checkZipFolders: Boolean = false,
         onRetained: RetainedObjects? = null,
         overwriteStage: Boolean = false,
+        onDiscard: ((Entry, ExpectedOperationSource?) -> Unit)? = null,
     ): Flow<ArchiveProgress> = flow {
         val source = registry.provider(archive)
         val item = source.stat(archive)
@@ -329,6 +361,7 @@ class ArchiveEngine(
             val destination = if (into == null) parent else {
                 validateName(into)
                 val name = if (keepBoth) extractionName(target, parent, into, directory = true) else into
+                ensureOperationActive()
                 target.create(parent, name, directory = true).ref
             }
             val format = formatOf(item.name)
@@ -340,7 +373,7 @@ class ArchiveEngine(
             // Deletion and vault operations must reject omitted members even without readback.
             val strict = verify || onPublishedCheck != null || archive.isVaultEntry || parent.isVaultEntry
             val verification = if (strict) ExtractionVerification(verify, deleting = onPublishedCheck != null) else null
-            val names = ExtractionNames(archive, keepBoth, onStage, onRetained)
+            val names = ExtractionNames(archive, keepBoth, onStage, onRetained, onDiscard)
             val onMember: suspend (String, Boolean, InputStream) -> Unit = { name, directory, stream ->
                 val written = unpackWith(target, destination, name, directory, verification, names) { output ->
                     copy(stream, output, name, progress)
@@ -447,7 +480,7 @@ class ArchiveEngine(
     private data class Planned(val entry: Entry, val path: String)
 
     private suspend fun plan(provider: StorageProvider, entry: Entry, prefix: String, into: MutableList<Planned>, depth: Int = 0) {
-        currentCoroutineContext().ensureActive()
+        ensureOperationActive()
         if (depth > 128) throw StorageException(StorageError.UNSUPPORTED, "Folder tree is too deeply nested to archive")
         val path = if (prefix.isEmpty()) entry.name else "$prefix/${entry.name}"
         if (entry.link) return
@@ -474,7 +507,7 @@ class ArchiveEngine(
         if (options.comment.isNotBlank()) zip.setComment(options.comment)
 
         for (planned in plan) {
-            currentCoroutineContext().ensureActive()
+            ensureOperationActive()
             checkSource?.invoke(planned.entry)
             val provider = registry.provider(planned.entry.ref)
             val directory = planned.entry.directory
@@ -522,7 +555,7 @@ class ArchiveEngine(
         tar.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
         tar.setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)
         for (planned in plan) {
-            currentCoroutineContext().ensureActive()
+            ensureOperationActive()
             checkSource?.invoke(planned.entry)
             val provider = registry.provider(planned.entry.ref)
             val directory = planned.entry.directory
@@ -570,7 +603,7 @@ class ArchiveEngine(
     ) {
         TarArchiveInputStream(source).use { tar ->
             while (true) {
-                currentCoroutineContext().ensureActive()
+                ensureOperationActive()
                 val record = tar.nextEntry ?: return
                 if (verify && !record.isFile && !record.isDirectory) {
                     throw StorageException(StorageError.UNSUPPORTED, "Archive contains an unsupported member: ${record.name}")
@@ -637,7 +670,7 @@ class ArchiveEngine(
                 staged.outputStream().use { output ->
                     val buffer = ByteArray(128 * 1024)
                     while (true) {
-                        currentCoroutineContext().ensureActive()
+                        ensureOperationActive()
                         val read = input.read(buffer)
                         if (read < 0) break
                         output.write(buffer, 0, read)
@@ -682,7 +715,7 @@ class ArchiveEngine(
                 val entries = zip.entriesInPhysicalOrder
                 val end = channel.size()
                 while (entries.hasMoreElements()) {
-                    job.ensureActive()
+                    ensureOperationActive()
                     val entry = entries.nextElement()
                     val name = zipMemberName(entry)
                     if (verify && entry.isUnixSymlink) {
@@ -717,7 +750,7 @@ class ArchiveEngine(
                 if (entry.isDirectory) 0L else entry.size
             }
             while (true) {
-                currentCoroutineContext().ensureActive()
+                ensureOperationActive()
                 val entry = try {
                     file.nextEntry
                 } catch (failure: Throwable) {
@@ -763,7 +796,7 @@ class ArchiveEngine(
                 if (header.isDirectory) 0L else header.fullUnpackSize
             }
             for (header in rar.fileHeaders) {
-                job.ensureActive()
+                ensureOperationActive()
                 if (verification != null && (header.redirection != null ||
                     (header.hostOS == HostSystem.unix && unsupportedFileMode(header.fileAttr)))) {
                     throw StorageException(StorageError.UNSUPPORTED, "Archive contains an unsupported member")
@@ -844,20 +877,24 @@ class ArchiveEngine(
         val outputName = if (names.keepBoth && existing != null) extractionName(target, parent, name, directory = false) else name
         val stagedName = if (replace != null) archiveStagingName() else outputName
         if (replace != null) names.onStage?.invoke(stagedName, null)
+        ensureOperationActive()
         val created = target.create(parent, stagedName, directory = false)
+        var stageState: ExpectedOperationSource? = ExpectedOperationSource(created)
         var commitStarted = false
         try {
             if (replace != null) names.onStage?.invoke(stagedName, created.ref)
-            val written = target.openWrite(created.ref).use { output ->
-                TrackedOutput(output, verification?.verify == true).also { write(it) }
+            val written = target.openWrite(created.ref).useForWrite { output ->
+                if (Feature.VERSIONED !in target.features) stageState = null
+                TrackedOutput(output, verification?.verify == true, currentCoroutineContext()).also { write(it) }
             }
             val expected = written.digest?.digest()
             val saved = target.stat(created.ref)
+            stageState = ExpectedOperationSource(saved)
             saved.checkSavedLength(target, written.bytes, destructive = expected == null &&
                 (replace != null || verification?.deleting == true))
             val result = if (replace == null) saved else {
                 if (expected != null) verifyBytes(target, created.ref, expected)
-                currentCoroutineContext().ensureActive()
+                ensureOperationActive()
                 registry.protectVaultBacking(parent)
                 registry.protectVaultBacking(replace.ref)
                 commitStarted = true
@@ -870,27 +907,28 @@ class ArchiveEngine(
             verification?.files?.add(result to expected.takeIf { replace == null })
             return written.bytes
         } finally {
-            if (!commitStarted && replace != null) withContext(NonCancellable) {
-                try { target.delete(created.ref) } catch (_: Exception) { currentCoroutineContext().ensureActive() }
-            }
+            if (!commitStarted && replace != null) registry.discardArchiveStage(created, stageState, names.onDiscard)
         }
     }
 
-    private class TrackedOutput(private val output: OutputStream, verify: Boolean) : OutputStream() {
+    // A compressor may finish writing buffered data from close() after its input was cancelled.
+    private class TrackedOutput(private val output: OutputStream, verify: Boolean, private val context: CoroutineContext) : OutputStream() {
         val digest = if (verify) MessageDigest.getInstance("SHA-256") else null
         var bytes = 0L
             private set
         override fun write(b: Int) {
+            context.checkOperationActive()
             output.write(b)
             digest?.update(b.toByte())
             bytes++
         }
         override fun write(b: ByteArray, off: Int, len: Int) {
+            context.checkOperationActive()
             output.write(b, off, len)
             digest?.update(b, off, len)
             bytes += len
         }
-        override fun flush() = output.flush()
+        override fun flush() { context.checkOperationActive(); output.flush() }
     }
 
     private suspend fun checkPublished(target: StorageProvider, saved: Entry) {
@@ -906,7 +944,8 @@ class ArchiveEngine(
     }
 
     private class ExtractionNames(val archive: NodeRef, val keepBoth: Boolean,
-        val onStage: (suspend (String, NodeRef?) -> Unit)?, val onRetained: RetainedObjects?) {
+        val onStage: (suspend (String, NodeRef?) -> Unit)?, val onRetained: RetainedObjects?,
+        val onDiscard: ((Entry, ExpectedOperationSource?) -> Unit)?) {
         val folders = mutableMapOf<String, NodeRef>()
         val files = mutableSetOf<NodeRef>()
         val filePaths = mutableSetOf<String>()
@@ -922,7 +961,7 @@ class ArchiveEngine(
         val digest = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(128 * 1024)
         while (true) {
-            currentCoroutineContext().ensureActive()
+            ensureOperationActive()
             val read = input.read(buffer)
             if (read < 0) break
             digest.update(buffer, 0, read)
@@ -950,6 +989,7 @@ class ArchiveEngine(
             existing.ref
         } else {
             val outputName = if (existing != null) extractionName(target, parent, name, directory = true) else name
+            ensureOperationActive()
             target.create(parent, outputName, directory = true).ref
         }
         names.folders[path] = ref
@@ -978,7 +1018,7 @@ class ArchiveEngine(
         var candidate = name
         var number = 1
         while (provider.child(parent, candidate) != null) {
-            currentCoroutineContext().ensureActive()
+            ensureOperationActive()
             candidate = "$stem (${number++})$suffix"
         }
         return candidate
@@ -988,8 +1028,9 @@ class ArchiveEngine(
         var written = 0L
         val buffer = ByteArray(128 * 1024)
         while (true) {
-            currentCoroutineContext().ensureActive()
+            ensureOperationActive()
             val read = input.read(buffer)
+            ensureOperationActive()
             if (read < 0) break
             if (read == 0) continue
             sink.write(buffer, 0, read)

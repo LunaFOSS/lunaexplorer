@@ -2,9 +2,7 @@ package com.lunaexplorer.core
 
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
@@ -16,6 +14,8 @@ import net.lingala.zip4j.model.enums.EncryptionMethod
 import java.io.BufferedOutputStream
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.util.UUID
 
 // Paths are normalized member paths without trailing slashes; the rewriter resolves stored names.
@@ -172,17 +172,19 @@ class ArchiveRewriter(
         val scratch = File(scratchDirectory ?: File(System.getProperty("java.io.tmpdir")),
             "luna-rewrite-${UUID.randomUUID()}.zip")
         var staged: Entry? = null
+        var stageState: ExpectedOperationSource? = null
         var published: Entry? = null
+        var commitStarted = false
         try {
             emit(ArchiveProgress(original.name, bytesTotal = original.size))
             val copied = withContext(dispatcher) {
                 scratch.parentFile?.mkdirs()
                 provider.openRead(archive).use { input ->
-                    scratch.outputStream().use { output -> input.copyTo(output, COPY_BUFFER) }
+                    scratch.outputStream().use { output -> input.cancellable().copyTo(output, COPY_BUFFER) }
                 }
                 scratch.length()
             }
-            currentCoroutineContext().ensureActive()
+            ensureOperationActive()
             emit(ArchiveProgress(original.name, bytesDone = copied, bytesTotal = original.size))
 
             val before = readMembers(scratch)
@@ -190,31 +192,52 @@ class ArchiveRewriter(
             guardEdits(before, edits, plan)
 
             withContext(dispatcher) { applyEdits(scratch, edits, plan, before) }
-            currentCoroutineContext().ensureActive()
+            ensureOperationActive()
 
             verifyRewrite(before, readMembers(scratch), edits, plan, original.name)
 
             val target = registry.provider(parent)
+            ensureOperationActive()
+            registry.protectVaultBacking(parent)
             staged = target.create(parent, archiveStagingName(), directory = false, mimeType = "application/zip")
+            stageState = ExpectedOperationSource(staged)
             withContext(dispatcher) {
-                // Flush instead of closing: closing the buffer would close the provider's stream
-                // before use() does.
-                target.openWrite(staged.ref).use { raw ->
+                // Only the successful useForWrite path may finalize the provider's stream.
+                target.openWrite(staged.ref).useForWrite { raw ->
+                    if (Feature.VERSIONED !in target.features) stageState = null
                     val sink = BufferedOutputStream(raw, COPY_BUFFER)
-                    scratch.inputStream().use { it.copyTo(sink, COPY_BUFFER) }
+                    scratch.inputStream().use { it.cancellable().copyTo(sink, COPY_BUFFER) }
                     sink.flush()
                 }
             }
+            val saved = target.stat(staged.ref)
+            stageState = ExpectedOperationSource(saved)
+            saved.requireWrittenSize(scratch.length())
+            ensureOperationActive()
+            registry.protectVaultBacking(original.ref)
+            commitStarted = true
             published = target.commit(staged.ref, parent, original.name, replace = original)
             emit(ArchiveProgress(original.name, bytesDone = scratch.length(), bytesTotal = scratch.length(),
                 complete = true, produced = published.ref))
         } finally {
-            withContext(NonCancellable) {
-                runCatching { scratch.delete() }
-                val leftover = staged
-                if (published == null && leftover != null) {
-                    runCatching { registry.provider(parent).delete(leftover.ref) }
-                }
+            runCatching { scratch.delete() }
+            if (published == null && staged != null && !(commitStarted && archive.isVaultEntry)) {
+                registry.discardArchiveStage(staged, stageState)
+            }
+        }
+    }
+
+    // zip4j controls the copy loop when adding a member. Check cancellation between its reads too.
+    private suspend fun InputStream.cancellable(): InputStream {
+        val context = currentCoroutineContext()
+        return object : FilterInputStream(this) {
+            override fun read(): Int {
+                context.checkOperationActive()
+                return super.read().also { context.checkOperationActive() }
+            }
+            override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                context.checkOperationActive()
+                return super.read(buffer, offset, length).also { context.checkOperationActive() }
             }
         }
     }
@@ -238,8 +261,12 @@ class ArchiveRewriter(
             }
             // Removals first: a folder rename's key prefixes everything inside the folder, so a
             // member due for removal would otherwise be renamed away from the name the removal uses.
+            ensureOperationActive()
             if (plan.removed.isNotEmpty()) zip.removeFiles(plan.removed.toList())
-            plan.passes.forEach { pass -> zip.renameFiles(pass) }
+            plan.passes.forEach { pass ->
+                ensureOperationActive()
+                zip.renameFiles(pass)
+            }
         }
         if (edits.added.isEmpty()) return
         // Additions to an encrypted archive must be encrypted too; refuse rather than add in the clear.
@@ -251,7 +278,7 @@ class ArchiveRewriter(
         val zip = if (password == null) ZipFile(file) else ZipFile(file, password)
         zip.use { open ->
             for (addition in edits.added) {
-                currentCoroutineContext().ensureActive()
+                ensureOperationActive()
                 val parameters = ZipParameters().apply {
                     // A zip marks a folder by the trailing slash on its name.
                     fileNameInZip = if (addition.directory) "${addition.path.trimEnd('/')}/" else addition.path
@@ -264,7 +291,7 @@ class ArchiveRewriter(
                 }
                 val content = if (addition.directory) ByteArrayInputStream(ByteArray(0))
                     else requireNotNull(addition.file) { "A file addition needs somewhere to read from" }.inputStream()
-                content.use { open.addStream(it, parameters) }
+                content.use { open.addStream(it.cancellable(), parameters) }
             }
         }
     }

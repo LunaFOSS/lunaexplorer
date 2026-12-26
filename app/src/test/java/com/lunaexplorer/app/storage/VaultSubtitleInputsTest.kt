@@ -26,6 +26,17 @@ class VaultSubtitleInputsTest {
         }
     }
 
+    @Test fun `a session revoked during a memory read withholds and clears the copied bytes`() = runBlocking {
+        val bytes = ByteArray(5) { 1 }
+        val sources = VaultSubtitleInputs { bytes[1] == 1.toByte() }
+        sources.withQueuedSubtitle("vault-a", "AB", pending = { emptySet() }) { ref ->
+            sources.openRead(ref).use { input ->
+                assertThrows(StorageException::class.java) { input.read(bytes, 1, 3) }
+                assertArrayEquals(byteArrayOf(1, 0, 0, 1, 1), bytes)
+            }
+        }
+    }
+
     @Test fun `queue cleanup preserves waiting text and removes finished inputs`() = runBlocking {
         val sources = VaultSubtitleInputs { true }
         val pending = mutableSetOf<NodeRef>()

@@ -21,8 +21,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.app.storage.AppFilter
 import com.lunaexplorer.app.storage.InstalledApp
 import com.lunaexplorer.core.ApkFacts
@@ -97,9 +95,9 @@ internal fun AppDetailScreen(app: InstalledApp, viewModel: BrowserViewModel, onD
     var choosingFolder by remember { mutableStateOf(false) }
     var manifest by remember(app.packageName) { mutableStateOf(false) }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    FullScreenDialog(onDismissRequest = onDismiss) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 ToolBar(app.label, onDismiss)
                 Column(Modifier.weight(1f).fastVerticalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically,
@@ -211,7 +209,6 @@ internal fun AppDetailScreen(app: InstalledApp, viewModel: BrowserViewModel, onD
                     }
                     Spacer(Modifier.height(40.dp))
                 }
-                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
         }
     }

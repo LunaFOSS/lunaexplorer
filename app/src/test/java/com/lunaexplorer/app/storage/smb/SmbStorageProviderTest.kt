@@ -1,6 +1,8 @@
 package com.lunaexplorer.app.storage.smb
 
 import com.lunaexplorer.core.Capability
+import com.lunaexplorer.core.AbortableOutput
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.OperationEngine
 import com.lunaexplorer.core.OperationRequest
@@ -10,10 +12,13 @@ import com.lunaexplorer.core.RootKind
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -94,6 +99,70 @@ class SmbStorageProviderTest {
         refused(StorageError.INVALID_NAME) { provider.listForDeletion(selected).toList() }
         refused(StorageError.INVALID_NAME) { provider.delete(NodeRef("smb", "nas:media:folder/link\\child")) }
         assertTrue(connector.share.stat("folder/link\\child") != null)
+    }
+
+    @Test fun `cancelling an SMB transfer abandons buffered writes without closing the shared session`() = runBlocking {
+        val aborted = CountDownLatch(1)
+        var flushed = false
+        val tree = object : SmbShare by connector.share {
+            override fun write(path: String) = object : ByteArrayOutputStream(), AbortableOutput {
+                override fun abort() { aborted.countDown() }
+                override fun close() { flushed = true }
+            }
+        }
+        val smb = SmbStorageProvider({ listOf(account) }, { it.copy(password = "secret") },
+            SmbConnector { object : SmbServer by connector.connect(it) { override fun open(share: String) = tree } })
+        connector.share.put("other", byteArrayOf(9))
+        val reader = smb.openRead(NodeRef("smb", "nas:media:other"))
+        val control = OperationControl()
+        val target = NodeRef("smb", "nas:media:folder/file")
+        val upload = withContext(control) { smb.openWrite(target) }
+        upload.write(1)
+        control.cancel()
+        assertTrue(aborted.await(5, TimeUnit.SECONDS))
+        (upload as AbortableOutput).abort()
+        assertFalse(flushed)
+        assertEquals(9, reader.use { it.read() })
+        assertEquals(1, connector.connections)
+        assertEquals(listOf("media", "folder", "file"), smb.concurrency(target)?.path)
+    }
+
+    @Test fun `SMB cancellation interrupts the final buffered write before close without retrying it`() = runBlocking {
+        val started = CountDownLatch(1)
+        val aborted = CountDownLatch(1)
+        var attempts = 0
+        val tree = object : SmbShare by connector.share {
+            override fun write(path: String) = object : ByteArrayOutputStream(), AbortableOutput {
+                override fun abort() { aborted.countDown() }
+                override fun flush() {
+                    attempts++
+                    started.countDown()
+                    check(aborted.await(5, TimeUnit.SECONDS))
+                    throw IOException("Closed")
+                }
+                override fun close() = flush()
+            }
+        }
+        val smb = SmbStorageProvider({ listOf(account) }, { it.copy(password = "secret") },
+            SmbConnector { object : SmbServer by connector.connect(it) { override fun open(share: String) = tree } })
+        val control = OperationControl()
+        val upload = async(Dispatchers.IO + control) {
+            smb.openWrite(NodeRef("smb", "nas:media:upload")).use { it.write(1) }
+        }
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        control.cancel()
+        assertTrue(aborted.await(3, TimeUnit.SECONDS))
+        try { upload.await(); fail("Expected cancellation") } catch (_: CancellationException) { }
+        assertEquals(1, attempts)
+    }
+
+    @Test fun `SMB scheduling conservatively treats mapped shares and short names as potential aliases`() {
+        val scoped = SmbStorageProvider({ listOf(account.copy(share = "media", host = "NAS.Local.")) }, { it }, connector)
+        assertNull(scoped.concurrency(media)?.inferredName)
+        assertEquals("nas.local", scoped.concurrency(media)?.endpoint)
+        assertNull(provider.concurrency(NodeRef("smb", "nas:media:PROGRA~1/file"))?.path)
+        assertFalse(provider.concurrency(media)?.namespace == provider.concurrency(NodeRef("smb", "nas:duplicate:"))?.namespace)
+        assertEquals(0, connector.connections)
     }
 
     @Test fun `listing the roots connects to nothing`() = runBlocking {

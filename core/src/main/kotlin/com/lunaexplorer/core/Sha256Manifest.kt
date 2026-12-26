@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.last
@@ -16,12 +17,20 @@ data class ManifestChecksum(val path: String, val sha256: String)
 class Sha256Manifest(private val registry: ProviderRegistry) {
     private val digests = DigestEngine(registry)
 
-    suspend fun write(base: NodeRef, selected: List<Entry>?, output: OutputStream, destination: Pair<NodeRef, String>? = null) {
+    suspend fun write(base: NodeRef, selected: List<Entry>?, output: OutputStream, destination: Pair<NodeRef, String>? = null) = coroutineScope {
         val provider = registry.provider(base)
         var bytes = 0
         var files = 0
         val seen = HashSet<String>()
         val ancestors = hashSetOf(base)
+        val reads = OrderedReads<Pair<String, String>>(this) { (path, hash) ->
+            val escaped = path.any { it == '\\' || it == '\n' || it == '\r' }
+            val filename = if (escaped) path.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r") else path
+            val row = "${if (escaped) "\\" else ""}$hash  $filename\n".encodeToByteArray(throwOnInvalidSequence = true)
+            require(row.size <= MAX_BYTES - bytes) { "Checksum manifest is too large" }
+            output.write(row)
+            bytes += row.size
+        }
 
         suspend fun visit(parent: NodeRef, entry: Entry, path: String) {
             currentCoroutineContext().ensureActive()
@@ -38,13 +47,7 @@ class Sha256Manifest(private val registry: ProviderRegistry) {
             } else {
                 require(files < MAX_ROWS) { "Checksum manifest has too many entries" }
                 files++
-                val hash = hash(provider, entry.ref)
-                val escaped = path.any { it == '\\' || it == '\n' || it == '\r' }
-                val filename = if (escaped) path.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r") else path
-                val row = "${if (escaped) "\\" else ""}$hash  $filename\n".encodeToByteArray(throwOnInvalidSequence = true)
-                require(row.size <= MAX_BYTES - bytes) { "Checksum manifest is too large" }
-                output.write(row)
-                bytes += row.size
+                reads.submit(entry.ref) { path to hash(provider, entry.ref) }
             }
         }
 
@@ -61,6 +64,7 @@ class Sha256Manifest(private val registry: ProviderRegistry) {
                 visit(base, current, checkedName(current.name))
             }
         }
+        reads.finish()
         require(bytes > 0) { "No files to include" }
     }
 
@@ -69,7 +73,8 @@ class Sha256Manifest(private val registry: ProviderRegistry) {
 
     suspend fun verifyFile(file: NodeRef, expected: ManifestChecksum): ChecksumResult {
         val status = try {
-            if (hash(registry.provider(file), file) == expected.sha256) ChecksumStatus.MATCH else ChecksumStatus.CHANGED
+            val actual = readWithSlot(file) { hash(registry.provider(file), file) }
+            if (actual == expected.sha256) ChecksumStatus.MATCH else ChecksumStatus.CHANGED
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -94,13 +99,23 @@ class Sha256Manifest(private val registry: ProviderRegistry) {
         return listed
     }
 
-    suspend fun verify(manifest: NodeRef, base: NodeRef): List<ChecksumResult> {
+    suspend fun verify(manifest: NodeRef, base: NodeRef): List<ChecksumResult> = coroutineScope {
         val listed = readRows(manifest)
         val context = currentCoroutineContext()
         val provider = registry.provider(base)
         val folder = provider.stat(base)
         require(folder.directory && !folder.link && Capability.LIST in folder.capabilities) { "Choose a readable folder" }
         val results = Array(listed.size) { index -> ChecksumResult(listed[index].path, ChecksumStatus.INVALID) }
+        val reads = OrderedReads<Pair<List<Int>, String?>>(this) { (leaves, hash) ->
+            for (index in leaves) {
+                val status = when (hash) {
+                    null -> ChecksumStatus.UNREADABLE
+                    listed[index].hash -> ChecksumStatus.MATCH
+                    else -> ChecksumStatus.CHANGED
+                }
+                results[index] = ChecksumResult(listed[index].path, status)
+            }
+        }
 
         fun mark(indices: List<Int>, status: ChecksumStatus) {
             for (index in indices) results[index] = ChecksumResult(listed[index].path, status)
@@ -133,23 +148,16 @@ class Sha256Manifest(private val registry: ProviderRegistry) {
                         if (leaves.isNotEmpty()) {
                             if (child.directory) {
                                 mark(leaves, ChecksumStatus.CHANGED)
-                            } else {
+                            } else reads.submit(child.ref) {
                                 val hash = try {
                                     hash(provider, child.ref)
                                 } catch (cancelled: CancellationException) {
                                     throw cancelled
                                 } catch (_: Exception) {
-                                    context.ensureActive()
+                                    currentCoroutineContext().ensureActive()
                                     null
                                 }
-                                for (index in leaves) {
-                                    val status = when (hash) {
-                                        null -> ChecksumStatus.UNREADABLE
-                                        listed[index].hash -> ChecksumStatus.MATCH
-                                        else -> ChecksumStatus.CHANGED
-                                    }
-                                    results[index] = ChecksumResult(listed[index].path, status)
-                                }
+                                leaves to hash
                             }
                         }
                         if (descendants.isNotEmpty()) {
@@ -163,7 +171,8 @@ class Sha256Manifest(private val registry: ProviderRegistry) {
 
         val valid = listed.indices.filter { listed[it].parts.isNotEmpty() }
         if (valid.isNotEmpty()) verifyFolder(base, valid, 0)
-        return results.asList()
+        reads.finish()
+        results.asList()
     }
 
     private suspend fun hash(provider: StorageProvider, file: NodeRef): String {

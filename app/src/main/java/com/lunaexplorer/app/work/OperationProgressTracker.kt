@@ -18,6 +18,7 @@ internal class OperationProgressTracker(
     private var sampleBytes = 0L
     private var samplePhase: ProgressPhase? = null
     private var sampleName = ""
+    private var parallelSample = false
     private var removalStarted: Long? = null
 
     fun step(number: Int) {
@@ -42,11 +43,9 @@ internal class OperationProgressTracker(
             is OperationEvent.SourceChanged -> {
                 val counts = event.counts ?: return
                 // Only confirmed removals advance the bar, including the final folder itself.
-                val elapsed = removalStarted?.let { now() - it } ?: 0L
-                val rate = if (elapsed >= 1_000 && counts.completed >= 3 && counts.completed < (counts.total ?: 0))
-                    counts.completed * 1000.0 / elapsed else null
+                val rate = removalRate(counts, now())
                 if (counts.completed == counts.total) removalStarted = null
-                state.value = current.copy(phase = "Deleting", counts = counts, itemsPerSecond = rate,
+                state.value = current.copy(phase = "Deleting", counts = counts, itemsPerSecond = rate, cleanup = false,
                     bytes = null, totalBytes = null, bytesPerSecond = null)
             }
             is OperationEvent.ItemFinished -> if (event.outcome.source == source) removalStarted = null
@@ -64,11 +63,17 @@ internal class OperationProgressTracker(
                 samplePhase = null
                 val removing = event.phase == JournalPhase.DELETING_SOURCE && removalStarted != null
                 state.value = current.copy(phase = phase, bytes = null, totalBytes = null, bytesPerSecond = null,
-                    counts = if (removing) current.counts else null,
+                    counts = if (removing) current.counts else null, cleanup = false, activeFiles = 1,
                     itemsPerSecond = if (removing) current.itemsPerSecond else null)
             }
             else -> Unit
         }
+    }
+
+    private fun removalRate(counts: OperationCounts, time: Long): Double? {
+        val elapsed = removalStarted?.let { time - it } ?: 0L
+        return if (elapsed >= 1_000 && counts.completed >= 3 && counts.completed < (counts.total ?: 0))
+            counts.completed * 1000.0 / elapsed else null
     }
 
     private fun update(event: OperationEvent.Progress, current: OperationProgress) {
@@ -80,22 +85,29 @@ internal class OperationProgressTracker(
         val added = (event.bytesCopied - previousBytes).coerceAtLeast(0)
         if (added > 0) copied[event.source] = event.bytesCopied
         val time = now()
-        val removing = event.phase == ProgressPhase.DELETING || event.phase == ProgressPhase.OVERWRITING
-        if (event.phase == ProgressPhase.SCANNING || changedSource) removalStarted = null
+        val cleanup = event.phase == ProgressPhase.CLEANING_UP
+        val removing = cleanup || event.phase == ProgressPhase.DELETING || event.phase == ProgressPhase.OVERWRITING
+        if (event.phase == ProgressPhase.SCANNING || changedSource || cleanup != current.cleanup) removalStarted = null
         if (removing && event.counts?.completed == 0 && removalStarted == null) removalStarted = time
         val bytes = event.phaseBytes
+        val transferred = current.transferred + added.coerceAtMost(Long.MAX_VALUE - current.transferred)
+        // Interleaving file events would reset a single-file speed sample on every switch.
+        val parallel = event.activeFiles > 1 && event.phase == ProgressPhase.COPYING
+        val observed = if (parallel) transferred else bytes
         var rate = current.bytesPerSecond
-        if (changedSource || samplePhase != event.phase || bytes < sampleBytes || !archive && sampleName != event.currentName) {
+        if (parallel != parallelSample || samplePhase != event.phase || observed < sampleBytes ||
+            !parallel && (changedSource || !archive && sampleName != event.currentName)) {
+            parallelSample = parallel
             samplePhase = event.phase
             sampleName = event.currentName
             sampleTime = time
-            sampleBytes = bytes
+            sampleBytes = observed
             rate = null
         } else if (time - sampleTime >= 600) {
-            val measured = (bytes - sampleBytes) * 1000.0 / (time - sampleTime)
+            val measured = (observed - sampleBytes) * 1000.0 / (time - sampleTime)
             rate = (rate?.let { it * .6 + measured * .4 } ?: measured).toLong().takeIf { it > 0 && measured > 0 }
             sampleTime = time
-            sampleBytes = bytes
+            sampleBytes = observed
         }
         val label = when (event.phase) {
             ProgressPhase.COPYING -> "Copying"
@@ -104,6 +116,7 @@ internal class OperationProgressTracker(
             ProgressPhase.CHECKING_DESTINATION -> "Checking destination"
             ProgressPhase.SCANNING -> "Scanning"
             ProgressPhase.DELETING -> "Deleting"
+            ProgressPhase.CLEANING_UP -> "Cleaning up"
             ProgressPhase.OVERWRITING -> "Overwriting"
             ProgressPhase.MOVING -> "Moving"
             ProgressPhase.RENAMING -> "Renaming"
@@ -115,9 +128,11 @@ internal class OperationProgressTracker(
         state.value = OperationProgress(
             phase = label, name = if (vault) "Vault operation" else event.currentName,
             bytes = bytes, totalBytes = event.phaseTotal, bytesPerSecond = rate,
-            transferred = current.transferred + added.coerceAtMost(Long.MAX_VALUE - current.transferred),
+            transferred = transferred, aggregateVolume = vault,
             completedItems = event.completedItems, totalItems = event.totalItems, archive = archive,
-            counts = event.counts, itemsPerSecond = current.itemsPerSecond.takeIf { removing && !changedSource },
+            counts = event.counts, itemsPerSecond = if (cleanup) event.counts?.let { removalRate(it, time) }
+                else current.itemsPerSecond.takeIf { removing && !changedSource && !current.cleanup },
+            cleanup = event.phase == ProgressPhase.CLEANING_UP, activeFiles = event.activeFiles,
             step = current.step, steps = current.steps,
         )
     }

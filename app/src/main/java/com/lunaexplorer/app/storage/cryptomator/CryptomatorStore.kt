@@ -1,10 +1,12 @@
 package com.lunaexplorer.app.storage.cryptomator
 
+import com.lunaexplorer.core.AbortableOutput
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageFailureDetail.Delete
 import java.io.InputStream
 import java.io.OutputStream
+import kotlinx.coroutines.CancellationException
 
 internal data class CipherEntry(
     val name: String, val directory: Boolean, val size: Long?, val modified: Long?, val version: String? = null,
@@ -13,12 +15,29 @@ internal data class CipherEntry(
 internal fun deleteConflict(reason: Delete): Nothing =
     throw StorageException(StorageError.CONFLICT, "Vault deletion stopped", detail = reason)
 
-internal abstract class VaultOutputStream : OutputStream() {
-    abstract fun abort()
+internal abstract class VaultOutputStream : OutputStream(), AbortableOutput
+
+// One failing close must not skip revoking the other active file handles.
+internal class VaultRevocation {
+    private var failure: Exception? = null
+
+    fun release(action: () -> Unit) {
+        try { action() }
+        catch (cancelled: CancellationException) { failure = cancelled }
+        catch (_: Exception) {
+            if (failure == null) failure = StorageException(StorageError.IO, "Vault resource cleanup failed")
+        }
+    }
+
+    fun finish() { failure?.let { throw it } }
 }
 
 internal interface CryptomatorStore : AutoCloseable {
     val writable: Boolean
+    // Opt in only when distinct leaves can be streamed and conditionally deleted concurrently.
+    val parallelFiles: Boolean get() = false
+    // Keep multi-object metadata changes coherent. Committed mutations have already changed the destination.
+    fun <T> finishMutation(committed: Boolean = false, action: () -> T): T = action()
     val atomicReplace: Boolean get() = true
     val movable: Boolean
     val movableDirectories: Boolean get() = movable

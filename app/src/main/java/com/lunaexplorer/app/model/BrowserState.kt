@@ -34,7 +34,13 @@ data class QueueItem(
     val conflicts: List<ConflictRow> = emptyList(),
     val interruptionDismissed: Boolean = false,
     val progress: OperationProgress? = null,
+    val cancelRequested: Boolean = false,
+    val waitingFor: String? = null,
+    /** Live conflict dialogs may show a private name even if the source is local or absent. */
+    val conflictVaults: Set<String> = emptySet(),
 ) {
+    val cleaning get() = status == "RUNNING" && progress?.cleanup == true
+    val cancelling get() = status == "RUNNING" && cancelRequested && !cleaning
     internal val isHistoryEntry: Boolean get() = status.uppercase() !in RUNNING_OPERATIONS && !status.equals("CONFLICT", ignoreCase = true)
     val conflictFolders: Boolean get() = conflicts.any { it.directory && it.canMerge }
     val conflictFiles: Boolean get() = conflicts.any { !it.directory }

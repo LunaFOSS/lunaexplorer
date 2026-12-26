@@ -4,8 +4,11 @@ import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.KeepVersions
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationControl
+import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageRun
+import com.lunaexplorer.core.TransferLimits
 import com.lunaexplorer.core.StorageException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -25,6 +28,9 @@ import org.robolectric.RobolectricTestRunner
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 class B2StorageProviderTest {
@@ -46,7 +52,7 @@ class B2StorageProviderTest {
 
     private fun using(testBucket: B2Bucket) = B2StorageProvider({ listOf(account) }, { it.copy(applicationKey = "s") },
         B2Connector { object : B2Session by connector.connect(it) { override fun bucket(name: String) = testBucket } },
-        B2ListingCache(temporary.newFolder("checked-listings")), temporary.newFolder("checked-uploads"))
+        B2ListingCache(temporary.newFolder()), temporary.newFolder())
 
     private suspend fun names(folder: NodeRef): List<String> = provider.list(folder, complete = true).toList().flatten().map { it.name }
 
@@ -136,6 +142,25 @@ class B2StorageProviderTest {
             }
         })
         refused(StorageError.PERMISSION) { interrupted.deleteChecked(provider.stat(at("data"))) }
+        assertEquals("current", backend.text("media", "data"))
+    }
+
+    @Test fun `cancelling a direct B2 delete stops a version purge before the next request`() = runBlocking {
+        backend.put("media", "data", "old")
+        backend.put("media", "data", "current")
+        val control = OperationControl()
+        val real = backend.bucket("media")
+        val remote = using(object : B2Bucket by real {
+            override fun delete(version: B2Version) {
+                real.delete(version)
+                control.cancel()
+            }
+        })
+        try {
+            withContext(control) { remote.delete(at("data")) }
+            fail("Expected cancellation")
+        } catch (_: CancellationException) { }
+        assertEquals(1, backend.versionsOf("media", "data").size)
         assertEquals("current", backend.text("media", "data"))
     }
 
@@ -235,6 +260,12 @@ class B2StorageProviderTest {
         assertEquals(emptyList<String>(), names(root))
     }
 
+    @Test fun `a scoped bucket label is not inferred from the remote bucket name`() {
+        assertNull(provider.concurrency(root)?.inferredName)
+        assertEquals("final", provider.concurrency(at("folder/final"))?.inferredName)
+        assertEquals(listOf("media", "folder", "final"), provider.concurrency(at("folder/final"))?.path)
+    }
+
     @Test fun `renaming a folder moves everything beneath it and leaves no version behind`() = runBlocking {
         backend.put("media", "trip/day1/a.jpg", "a")
         backend.put("media", "trip/b.jpg", "b")
@@ -248,6 +279,65 @@ class B2StorageProviderTest {
         assertTrue(backend.versionsOf("media", "trip/b.jpg").isEmpty())
         assertEquals("A name that only shares the prefix's letters is not part of the folder",
             "not inside trip", backend.text("media", "tripod.txt"))
+    }
+
+    @Test fun `B2 folder moves overlap server copies but remove nothing until every copy succeeds`() = runBlocking {
+        backend.put("media", "trip/a", "a")
+        backend.put("media", "trip/b", "b")
+        val real = backend.bucket("media")
+        val started = CountDownLatch(2)
+        val copied = AtomicInteger()
+        val remote = using(object : B2Bucket by real {
+            override fun copy(from: B2Item, toKey: String): B2Item {
+                started.countDown()
+                check(started.await(5, TimeUnit.SECONDS))
+                return synchronized(real) { real.copy(from, toKey).also { copied.incrementAndGet() } }
+            }
+            override fun versions(key: String) = synchronized(real) { real.versions(key) }
+            override fun delete(version: B2Version) = synchronized(real) {
+                assertEquals(2, copied.get())
+                real.delete(version)
+            }
+        })
+        val control = OperationControl(ProviderRegistry(listOf(remote)), TransferLimits(network = 2))
+        withContext(control) { remote.rename(at("trip"), "holiday") }
+        assertEquals("a", backend.text("media", "holiday/a"))
+        assertEquals("b", backend.text("media", "holiday/b"))
+        assertNull(backend.text("media", "trip/a"))
+        assertNull(backend.text("media", "trip/b"))
+    }
+
+    @Test fun `cancelling an unchecked B2 move after the server copy preserves its source`() = runBlocking {
+        backend.put("media", "before", "one")
+        val control = OperationControl()
+        val real = backend.bucket("media")
+        val remote = using(object : B2Bucket by real {
+            override fun copy(from: B2Item, toKey: String) = real.copy(from, toKey).also { control.cancel() }
+        })
+        try {
+            withContext(control) { remote.rename(at("before"), "after") }
+            fail("Expected cancellation")
+        } catch (_: CancellationException) { }
+        assertEquals("one", backend.text("media", "before"))
+        assertEquals("one", backend.text("media", "after"))
+    }
+
+    @Test fun `an unchecked prefix move cannot hide a new upload or remove the original after a lost copy`() = runBlocking {
+        for (changed in listOf("trip/a", "holiday/a")) {
+            backend.put("media", "trip/a", "original")
+            val real = backend.bucket("media")
+            val remote = using(object : B2Bucket by real {
+                override fun copy(from: B2Item, toKey: String) = real.copy(from, toKey).also {
+                    backend.put("media", changed, "edited")
+                }
+            })
+            refused(StorageError.CONFLICT) {
+                withContext(KeepVersions()) { remote.rename(at("trip"), "holiday") }
+            }
+            assertEquals(if (changed == "trip/a") "edited" else "original", backend.text("media", "trip/a"))
+            assertEquals(if (changed == "holiday/a") "edited" else "original", backend.text("media", "holiday/a"))
+            real.hide("holiday/a")
+        }
     }
 
     @Test fun `a mismatch late in a verified folder rename keeps every source`() = runBlocking {
@@ -362,6 +452,15 @@ class B2StorageProviderTest {
         assertEquals("The empty placeholder from create must not linger", 1, backend.versionsOf("media", "draft.txt").size)
     }
 
+    @Test fun `an earlier writer cannot remove a different placeholder at the same path`() = runBlocking {
+        val created = provider.create(root, "draft.txt", directory = false)
+        val first = provider.openWrite(created.ref)
+        backend.bucket("media").delete(B2Version("draft.txt", requireNotNull(created.version)))
+        val newer = provider.create(root, "draft.txt", directory = false)
+        first.use { it.write("old writer".toByteArray()) }
+        assertTrue(backend.bucket("media").versions("draft.txt").any { it.fileId == newer.version })
+    }
+
     @Test fun `an empty published document remains a version when edited later`() = runBlocking {
         val created = provider.create(root, "empty.txt", directory = false)
         provider.finishDocumentCreation(created.ref)
@@ -369,6 +468,39 @@ class B2StorageProviderTest {
 
         assertEquals("edited", backend.text("media", "empty.txt"))
         assertEquals(2, backend.versionsOf("media", "empty.txt").size)
+    }
+
+    @Test fun `B2 cancellation after publication still allows exact stage cleanup`() = runBlocking {
+        val control = OperationControl()
+        val real = backend.bucket("media")
+        val remote = using(object : B2Bucket by real {
+            override fun copy(from: B2Item, toKey: String) = real.copy(from, toKey).also { control.cancel() }
+            override fun versions(key: String): List<B2Version> {
+                if (OperationControl.current?.cancelled == true) throw CancellationException()
+                return real.versions(key)
+            }
+        })
+        val staged = remote.create(root, ".stage.partial", directory = false)
+        remote.openWrite(staged.ref).use { it.write("new".toByteArray()) }
+        val result = withContext(control) { remote.commit(staged.ref, root, "final.txt", replace = null) }
+        assertEquals("final.txt", result.name)
+        assertTrue(backend.versionsOf("media", ".stage.partial").isEmpty())
+    }
+
+    @Test fun `B2 commit never purges a different upload under the staging name`() = runBlocking {
+        val real = backend.bucket("media")
+        val remote = using(object : B2Bucket by real {
+            override fun copy(from: B2Item, toKey: String) = real.copy(from, toKey).also {
+                backend.put("media", from.key, "another upload")
+            }
+        })
+        val staged = remote.create(root, ".stage.partial", directory = false)
+        remote.openWrite(staged.ref).use { it.write("new".toByteArray()) }
+        val retained = mutableListOf<NodeRef>()
+        remote.commit(staged.ref, root, "final.txt", replace = null) { ref, _ -> retained += ref }
+        assertEquals("new", backend.text("media", "final.txt"))
+        assertEquals("another upload", backend.text("media", ".stage.partial"))
+        assertEquals(listOf(staged.ref), retained)
     }
 
     @Test fun `replacing through commit keeps what it covered as an older version`() = runBlocking {
@@ -401,6 +533,17 @@ class B2StorageProviderTest {
         assertEquals("new", backend.text("media", "b.txt"))
         assertEquals(listOf(true, false, false), backend.versionsOf("media", "a.txt").map { it.hidden })
         assertEquals(listOf("b.txt"), names(root))
+    }
+
+    @Test fun `cancelled upload cannot publish when the caller closes the stream`() = runBlocking {
+        val control = OperationControl(ProviderRegistry(listOf(provider)))
+        val created = provider.create(root, "unfinished", directory = false)
+        val out = withContext(control) { provider.openWrite(created.ref) }
+        out.write("partial".encodeToByteArray())
+        control.cancel()
+        try { out.close(); fail("Expected cancellation") } catch (_: CancellationException) { }
+        assertEquals("", backend.text("media", "unfinished"))
+        assertTrue(temporary.root.resolve("uploads").listFiles()!!.isEmpty())
     }
 
     @Test fun `a stream longer than one part goes up as a large file, in order`() = runBlocking {

@@ -390,8 +390,8 @@ dependencies = [
 
 [[package]]
 name = "lunacrypt"
-version = "0.5.1"
-source = "git+https://github.com/LunaFOSS/lunacrypt?rev=5ca851dbd51ebbcd62631d2aea7baaa22994333d#5ca851dbd51ebbcd62631d2aea7baaa22994333d"
+version = "0.6.0"
+source = "git+https://github.com/LunaFOSS/lunacrypt?rev=1fa2498498b312a60faa4865b3aeccf0e93ea1c4#1fa2498498b312a60faa4865b3aeccf0e93ea1c4"
 dependencies = [
  "aes",
  "aes-gcm-siv",

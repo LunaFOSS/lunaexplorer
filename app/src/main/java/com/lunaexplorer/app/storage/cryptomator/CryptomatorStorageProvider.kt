@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.storage.cryptomator
 
 import com.lunaexplorer.app.storage.MountedFileVault
+import com.lunaexplorer.app.storage.readVaultBytes
 import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.core.*
@@ -14,8 +15,12 @@ import java.nio.channels.ClosedChannelException
 import java.nio.channels.NonWritableChannelException
 import java.nio.channels.SeekableByteChannel
 import java.util.UUID
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -49,6 +54,10 @@ internal class CryptomatorStorageProvider private constructor(
     override val vaultKind = remoteBookmark?.kind ?: VaultKind.CRYPTOMATOR
     @Volatile override var rememberedTitle: String? = null
     override val vaultSettingsId = volume.settingsId
+    private val concurrency = StorageConcurrency(vaultSettingsId, StorageKind.VAULT, path = null,
+        read = store.parallelFiles, write = store.parallelFiles && store.writable,
+        delete = store.parallelFiles && store.writable, server = (store as? RemoteVaultStore)?.server)
+    override fun concurrency(ref: NodeRef) = concurrency
     @Volatile override var accessAllowed: () -> Boolean = { true }
     @Volatile private var closed = false
     override val acceptsOperations: Boolean get() = !closed && accessAllowed()
@@ -60,7 +69,9 @@ internal class CryptomatorStorageProvider private constructor(
     private val nodes = mutableMapOf(root to volume.root)
     private val createdFiles = mutableMapOf<NodeRef, CreatedVaultNode>()
     private val readers = mutableSetOf<Closeable>()
-    private val writers = mutableMapOf<NodeRef, VaultOutputStream>()
+    private val writers = mutableMapOf<NodeRef, VaultWriter>()
+    private val deleting = mutableSetOf<NodeRef>()
+    private val pendingDeletes = ReentrantReadWriteLock(true)
 
     // The browser's node cache can be refreshed while a journal entry is being written.
     // Keep the operation's directory identities and a bounded set of versioned leaves separate.
@@ -101,11 +112,30 @@ internal class CryptomatorStorageProvider private constructor(
     private fun checkAccess() {
         if (!acceptsOperations) throw StorageException(StorageError.DISCONNECTED, "Vault locked")
     }
-    private inline fun <T> access(action: () -> T): T = synchronized(guard) {
+    private fun checkOperation() {
         checkAccess()
+        if (OperationControl.current?.cancelled == true) throw CancellationException("Operation cancelled")
+    }
+    private inline fun <T> access(action: () -> T): T = synchronized(guard) {
+        checkOperation()
         action().also { checkAccess() }
     }
     private suspend fun <T> io(action: () -> T): T = withContext(Dispatchers.IO) { access(action) }
+
+    // A dispatcher change can discard the returned handle on cancellation, after it was registered.
+    private suspend fun <T : Closeable?> openHandle(open: () -> T): T {
+        var handle: T? = null
+        try { return io { open().also { handle = it } } }
+        catch (error: Throwable) {
+            handle?.let { resource ->
+                withContext(NonCancellable + Dispatchers.IO) {
+                    try { if (resource is AbortableOutput) resource.abort() else resource.close() }
+                    catch (_: java.io.IOException) { }
+                }
+            }
+            throw error
+        }
+    }
 
     override suspend fun configContents() = io { volume.config }
     override suspend fun passwordConfig() = io { cryptomatorPasswordConfig(volume.config, volume.keyFileDigest) }
@@ -117,27 +147,31 @@ internal class CryptomatorStorageProvider private constructor(
     override suspend fun roots(): List<StorageRoot> =
         if (acceptsOperations) listOf(StorageRoot(root, vaultTitle, readOnly = !store.writable)) else emptyList()
 
-    override suspend fun lockAll() = withContext(Dispatchers.IO) {
+    override suspend fun lockAll() {
         closed = true
         rememberedTitle = null
-        try {
+        withContext(NonCancellable + Dispatchers.IO) {
+            val revocation = VaultRevocation()
             // Cancelling a pending HTTP read releases the thread holding the volume guard.
-            if (backingDirectory == null) store.close()
+            if (backingDirectory == null) revocation.release { store.close() }
+            // Drain outstanding local deletions after revoking access.
+            pendingDeletes.write { clearHandles(revocation) }
+            revocation.finish()
+        }
+    }
+
+    private fun clearHandles(revocation: VaultRevocation) = synchronized(guard) {
+        try {
+            for (reader in readers.toList()) revocation.release { reader.close() }
+            for (writer in writers.values.toList()) revocation.release { writer.abort() }
         } finally {
-            synchronized(guard) {
-                try {
-                    for (reader in readers.toList()) try { reader.close() } catch (_: java.io.IOException) { }
-                    for (writer in writers.values) try { writer.abort() } catch (_: java.io.IOException) { }
-                } finally {
-                    readers.clear()
-                    writers.clear()
-                    createdFiles.clear()
-                    locations.clear()
-                    refs.clear()
-                    nodes.clear()
-                    volume.close()
-                }
-            }
+            readers.clear()
+            writers.clear()
+            createdFiles.clear()
+            locations.clear()
+            refs.clear()
+            nodes.clear()
+            revocation.release { volume.close() }
         }
     }
 
@@ -234,6 +268,7 @@ internal class CryptomatorStorageProvider private constructor(
     }
 
     override suspend fun create(parent: NodeRef, name: String, directory: Boolean, mimeType: String) = io {
+        refs[Child(parent, name)]?.let(::requireMutable)
         val created = volume.create(fresh(parent, folder = true), name, directory)
         record(parent, created.node).also { if (!directory) createdFiles[it.ref] = created }
     }
@@ -254,8 +289,8 @@ internal class CryptomatorStorageProvider private constructor(
 
     private fun requireMutable(ref: NodeRef) {
         if (ref == root) throw StorageException(StorageError.UNSUPPORTED, "Cannot change a vault root")
-        if (writers.keys.any { under(it, ref) }) throw StorageException(StorageError.CONFLICT, "Vault file is being written",
-            detail = StorageFailureDetail.Delete.BUSY)
+        if (writers.keys.any { under(it, ref) } || deleting.any { under(it, ref) })
+            throw StorageException(StorageError.CONFLICT, "Vault item in use", detail = StorageFailureDetail.Delete.BUSY)
     }
 
     private fun mutable(ref: NodeRef): CryptomatorNode {
@@ -264,6 +299,7 @@ internal class CryptomatorStorageProvider private constructor(
     }
 
     private fun move(ref: NodeRef, parent: NodeRef, name: String): Entry {
+        refs[Child(parent, name)]?.let(::requireMutable)
         val node = mutable(ref)
         if (under(parent, ref)) throw StorageException(StorageError.CONFLICT, "Cannot move a folder into itself")
         return record(parent, volume.rename(node, fresh(parent, folder = true), name)).also { createdFiles.remove(ref) }
@@ -282,6 +318,7 @@ internal class CryptomatorStorageProvider private constructor(
         var leftover: NodeRef? = null
         val published = io {
             val stage = mutable(staged)
+            requireMutable(replace.ref)
             val folder = fresh(parent, folder = true)
             val current = volume.child(folder, name)
             if (current == null || current.version == null || current.version != replace.version ||
@@ -292,10 +329,10 @@ internal class CryptomatorStorageProvider private constructor(
                 throw StorageException(StorageError.UNSUPPORTED, "Only regular files can be replaced")
             }
             if (backupName == null) {
-                volume.replace(stage, current)
+                volume.replace(stage, current, ::checkOperation)
                 try { volume.delete(stage) } catch (_: java.io.IOException) { leftover = staged }
                 record(parent, volume.child(folder, name) ?: missing())
-            } else {
+            } else store.finishMutation {
                 val previous = volume.rename(current, folder, backupName)
                 if (previous.version != current.version) {
                     throw StorageException(StorageError.CONFLICT, "Destination changed. Inspect the vault backup.")
@@ -331,8 +368,8 @@ internal class CryptomatorStorageProvider private constructor(
     override suspend fun statForDeletion(ref: NodeRef): Entry {
         val deletion = currentCoroutineContext().deletion()
         return io {
-            deletion?.locks?.close()
             val node = mutable(ref)
+            if (node.path != node.payload) deletion?.locks?.close()
             volume.checkDeletion(node)
             deletion?.remember(ref, node)
             val parent = locations.getValue(ref).parent
@@ -341,63 +378,111 @@ internal class CryptomatorStorageProvider private constructor(
         }
     }
 
-    override suspend fun deleteChecked(entry: Entry) {
+    private fun deletionTarget(entry: Entry, deletion: Deletion?): CryptomatorNode {
+        val ref = entry.ref
+        requireMutable(ref)
+        val original = deletion?.originals?.get(ref)
+        val parent = locations.getValue(ref).parent
+        val node = if (original != null && original.version != null && original.path == original.payload) {
+            // The store checks the leaf version when deleting. Also re-resolve its parent mapping.
+            fresh(parent, folder = true)
+            original
+        } else fresh(ref)
+        deletion?.remember(parent, nodes.getValue(parent))
+        volume.checkDeletion(node)
+        deletion?.remember(ref, node)
+        entry.requireSameForDeletion(entry(ref, node))
+        return node
+    }
+
+    override suspend fun deleteChecked(entry: Entry) = withContext(Dispatchers.IO) {
         val caller = currentCoroutineContext()
         val deletion = caller.deletion()
         val ref = entry.ref
-        io {
-            requireMutable(ref)
-            val original = deletion?.originals?.get(ref)
-            val parent = locations.getValue(ref).parent
-            val node = if (original != null && original.version != null && original.path == original.payload) {
-                // All stores check the expected file version as part of delete. Re-resolve the
-                // parent mapping, but don't fetch the same leaf metadata a second time.
-                fresh(parent, folder = true)
-                original
-            } else fresh(ref)
-            // Even without a strong file version, the containing directory ID must still match.
-            deletion?.remember(parent, nodes.getValue(parent))
-            volume.checkDeletion(node)
-            deletion?.remember(ref, node)
-            entry.requireSameForDeletion(entry(ref, node))
-            caller.ensureActive()
-            val locks = deletion?.locks
-            if (locks != null && node.path == node.payload) {
-                locks.withFileLock(node.path) {
+        pendingDeletes.read {
+            val node = synchronized(guard) {
+                checkOperation()
+                val target = deletionTarget(entry, deletion)
+                if (target.path != target.payload) {
+                    deletion?.locks?.close()
                     caller.ensureActive()
+                    checkOperation()
+                    volume.delete(target)
+                    deletion?.originals?.remove(ref)
+                    createdFiles.remove(ref)
+                    return@read
+                }
+                deleting.add(ref)
+                target
+            }
+            try {
+                fun remove() {
+                    caller.ensureActive()
+                    checkOperation()
                     volume.delete(node)
                 }
-            } else {
-                locks?.close()
-                caller.ensureActive()
-                volume.delete(node)
+                val locks = deletion?.locks
+                if (locks == null) remove() else locks.withFileLock(node.path, ::remove)
+                synchronized(guard) {
+                    deletion?.originals?.remove(ref)
+                    createdFiles.remove(ref)
+                }
+            } finally {
+                synchronized(guard) { deleting.remove(ref) }
             }
-            deletion?.originals?.remove(ref)
-            createdFiles.remove(ref)
+            checkAccess()
         }
     }
 
-    override suspend fun openWrite(ref: NodeRef): OutputStream = io {
+    override suspend fun openWrite(ref: NodeRef): OutputStream = openHandle {
+        requireMutable(ref)
         val node = fresh(ref)
         val created = createdFiles.remove(ref)
-        if (created == null || !created.matches(node) || ref in writers) {
+        if (created == null || !created.matches(node)) {
             throw StorageException(StorageError.CONFLICT, "Vault file changed before writing")
         }
         val sink = volume.write(created.node, requireNotNull(created.initialCiphertext))
-        writers[ref] = sink
-        object : OutputStream() {
-            override fun write(b: Int) = access { sink.write(b) }
-            override fun write(b: ByteArray, off: Int, len: Int) = access { sink.write(b, off, len) }
-            override fun close() = synchronized(guard) {
-                if (writers.remove(ref, sink)) {
-                    if (!acceptsOperations) { sink.abort(); throw ClosedChannelException() }
-                    sink.close()
+        VaultWriter(ref, sink).also { writers[ref] = it }
+    }
+
+    private inner class VaultWriter(private val ref: NodeRef, private val sink: VaultOutputStream) : VaultOutputStream() {
+        private val operation = OperationControl.current
+        private var open = true
+
+        private fun checkWriter() {
+            checkAccess()
+            if (!open) throw ClosedChannelException()
+            if (operation?.cancelled == true) throw CancellationException("Operation cancelled")
+        }
+
+        @Synchronized override fun write(b: Int) { checkWriter(); sink.write(b); checkAccess() }
+        @Synchronized override fun write(b: ByteArray, off: Int, len: Int) { checkWriter(); sink.write(b, off, len); checkAccess() }
+        override fun close() = finish(true)
+        override fun abort() = finish(false)
+
+        private fun finish(publish: Boolean) {
+            try {
+                synchronized(this) {
+                    if (!open) return
+                    open = false
+                    if (!publish || !acceptsOperations || operation?.cancelled == true) {
+                        sink.abort()
+                        if (publish) {
+                            checkAccess()
+                            throw CancellationException("Operation cancelled")
+                        }
+                    } else {
+                        // Remote sinks send all staged ciphertext on close. Keep the file reserved during the PUT.
+                        sink.close()
+                        checkAccess()
+                    }
                 }
-            }
+            } finally { synchronized(guard) { writers.remove(ref, this) } }
         }
     }
 
     private inner class VaultReader(private val node: CryptomatorNode, private val budget: ReadBudget?) : InputStream() {
+        private val operation = OperationControl.current
         private var input: CryptomatorInput? = null
         private var at = 0L
         @Volatile private var open = true
@@ -407,9 +492,13 @@ internal class CryptomatorStorageProvider private constructor(
         private fun checkOpen() {
             checkAccess()
             if (!open) throw ClosedChannelException()
+            if (operation?.cancelled == true) throw CancellationException("Operation cancelled")
         }
 
-        fun openInput() = input ?: volume.read(node, at, budget).also { input = it }
+        @Synchronized fun openInput(): CryptomatorInput {
+            checkOpen()
+            return input ?: volume.read(node, at, budget).also { input = it; checkOpen() }
+        }
 
         @Synchronized fun position(): Long { checkOpen(); return at }
 
@@ -435,8 +524,7 @@ internal class CryptomatorStorageProvider private constructor(
             // Even an empty staged file must authenticate its header during verification.
             val source = openInput()
             if (at == size) return -1
-            val n = source.read(bytes, off, len)
-            checkOpen()
+            val n = readVaultBytes(bytes, off, ::checkOpen) { source.read(bytes, off, len) }
             if (n < 0 && size != null && at < size) throw StorageException(StorageError.IO, "Vault file changed while reading")
             if (n > 0) at += n
             return n
@@ -461,9 +549,9 @@ internal class CryptomatorStorageProvider private constructor(
         return node
     }
 
-    private suspend fun channel(ref: NodeRef, budget: ReadBudget?): SeekableByteChannel? = io {
+    private suspend fun channel(ref: NodeRef, budget: ReadBudget?): SeekableByteChannel? = openHandle {
         val node = readNode(ref, budget)
-        val size = node.size ?: return@io null
+        val size = node.size ?: return@openHandle null
         val reader = VaultReader(node, budget).also { readers.add(it) }
         object : SeekableByteChannel {
             override fun isOpen() = reader.isOpen()
@@ -494,11 +582,14 @@ internal class CryptomatorStorageProvider private constructor(
     override suspend fun openRead(ref: NodeRef) = stream(ref, null)
     override suspend fun openRead(ref: NodeRef, budget: ReadBudget) = stream(ref, budget)
 
-    private suspend fun stream(ref: NodeRef, budget: ReadBudget?): InputStream = io {
-        VaultReader(readNode(ref, budget), budget).also {
-            // Open speculative downloads on the first read, outside the shared vault guard.
-            if (budget?.wholeFile != true) it.openInput()
-            readers.add(it)
+    private suspend fun stream(ref: NodeRef, budget: ReadBudget?): InputStream {
+        val reader = openHandle { VaultReader(readNode(ref, budget), budget).also { readers.add(it) } }
+        try {
+            if (budget?.wholeFile != true) withContext(Dispatchers.IO) { reader.openInput() }
+            return reader
+        } catch (error: Throwable) {
+            withContext(NonCancellable + Dispatchers.IO) { reader.close() }
+            throw error
         }
     }
 }

@@ -47,7 +47,8 @@ internal fun LocationsPanel(
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }) else null
     val recent = state.recent.take(state.preferences.sidebarRecentCount.coerceIn(0, RECENT_LOCATION_LIMIT))
-    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+    Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(
+        WindowInsetsSides.Start + WindowInsetsSides.Vertical))) {
         Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp, top = 14.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Outlined.NightlightRound, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
@@ -182,7 +183,6 @@ internal fun LocationsPanel(
                 ToolIcon(Icons.Outlined.Settings, "Settings", onClick = { onNavigated(); onSettings() })
             }
         }
-        Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
     }
     disconnect?.let { root ->
         AlertDialog(onDismissRequest = { disconnect = null }, title = { Text("Disconnect ${root.title}?") },

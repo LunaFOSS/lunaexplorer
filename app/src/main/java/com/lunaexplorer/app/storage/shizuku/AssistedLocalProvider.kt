@@ -11,7 +11,7 @@ import com.lunaexplorer.core.PathAddressable
 import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.RootKind
 import com.lunaexplorer.core.StorageException
-import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.CheckedDeletion
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.flow.Flow
@@ -29,9 +29,12 @@ internal class AssistedLocalProvider(
     private val ownPackage: String,
     /** Null while the helper is switched off or not connected. */
     private val helper: () -> HelperFiles?,
-) : StorageProvider, PathAddressable, OverwriteDeletion, DocumentListing {
+) : CheckedDeletion, PathAddressable, OverwriteDeletion, DocumentListing {
     override val id get() = direct.id
     override val features get() = direct.features
+    override fun concurrency(ref: NodeRef) = direct.concurrency(ref)
+    override fun schedulingLocation(ref: NodeRef, location: com.lunaexplorer.core.StorageConcurrency) =
+        direct.schedulingLocation(ref, location)
 
     override fun namesEqual(first: String, second: String) = direct.namesEqual(first, second)
     override suspend fun roots(): List<StorageRoot> = direct.roots()
@@ -58,7 +61,8 @@ internal class AssistedLocalProvider(
 
     override suspend fun child(parent: NodeRef, name: String): Entry? {
         validateName(name)
-        return if (assisting(parent) == null) direct.child(parent, name) else super<StorageProvider>.child(parent, name)
+        val files = assisting(parent) ?: return direct.child(parent, name)
+        return files.child(parent, name)
     }
 
     override fun list(parent: NodeRef, complete: Boolean) = list(parent, complete, documents = false)
@@ -97,6 +101,9 @@ internal class AssistedLocalProvider(
     override suspend fun rename(ref: NodeRef, name: String): Entry = assisting(ref)?.rename(ref, name) ?: direct.rename(ref, name)
 
     override suspend fun delete(ref: NodeRef) { assisting(ref)?.delete(ref) ?: direct.delete(ref) }
+    override suspend fun deleteChecked(entry: Entry) {
+        assisting(entry.ref)?.deleteChecked(entry) ?: direct.deleteChecked(entry)
+    }
 
     override suspend fun checkOverwrite(entry: Entry) {
         assisting(entry.ref)?.checkOverwrite(entry) ?: direct.checkOverwrite(entry)

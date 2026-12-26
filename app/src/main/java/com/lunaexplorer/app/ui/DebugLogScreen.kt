@@ -26,8 +26,6 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import com.lunaexplorer.app.debug.DebugLog
 import kotlinx.coroutines.Dispatchers
@@ -59,9 +57,9 @@ internal fun DebugLogScreen(viewModel: BrowserViewModel, currentFolder: String?,
     LaunchedEffect(noticeId) { if (notice != null) { delay(4_000); notice = null } }
     LaunchedEffect(view) { view?.let { follow(log, it) { isEmpty -> empty = isEmpty } } }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    FullScreenDialog(onDismissRequest = onDismiss) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).zIndex(1f)
                     .height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     ToolIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", onClick = onDismiss)
@@ -120,7 +118,6 @@ internal fun DebugLogScreen(viewModel: BrowserViewModel, currentFolder: String?,
                             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
             if (saving) {
                 SaveLogDialog(viewModel, currentFolder, onSaved = { path -> saving = false; show("Saved to $path") },

@@ -16,8 +16,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Overlay
@@ -126,9 +124,9 @@ internal fun TerminalWorkspace(state: BrowserState, viewModel: BrowserViewModel,
         viewModel.dismissOverlay()
         if (shown != null) viewModel.refresh()
     }
-    Dialog(onDismissRequest = files, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    FullScreenDialog(onDismissRequest = files) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().statusBarsPadding().imePadding().navigationBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     ToolIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Files", onClick = files)
                     Text(shown?.session?.title ?: "Terminal", Modifier.weight(1f).padding(start = 8.dp),

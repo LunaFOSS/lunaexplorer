@@ -72,7 +72,13 @@ class BrowserFiles internal constructor(
     private val onChanged: (ref: NodeRef?, preserveSelection: Boolean) -> Unit,
     private val showMessage: (String) -> Unit,
 ) {
-    fun measure(refs: List<NodeRef>): Flow<FolderTotals> = graph.sizer.measure(refs)
+    internal suspend fun <T> parallelReads(block: suspend (OperationControl) -> T): T =
+        OperationControl(graph.providers, _state.value.preferences.transferLimits(), graph.queue.transfers)
+            .runCancellable(block)
+
+    fun measure(refs: List<NodeRef>): Flow<FolderTotals> = channelFlow {
+        parallelReads { graph.sizer.measure(refs).collect { send(it) } }
+    }
 
     // Clipboard reads can arrive long after the handoff, when Luna can no longer start its streaming service.
     fun copyToClipboard(entries: List<Entry>) {
@@ -146,7 +152,7 @@ class BrowserFiles internal constructor(
                         ?: listingsHere?.ref?.takeIf { state.entries.any { entry -> entry.ref == ref } }
                         ?: return@withContext null
                 }.distinct().singleOrNull() ?: return@withContext null
-                if (parent.isVaultEntry && parent.provider !in graph.fileVaults.unlocked.value) return@withContext null
+                if (parent.isVaultEntry && !graph.fileVaults.allowsAccess(parent.provider)) return@withContext null
                 for (location in paths) {
                     val index = location.crumbs.indexOfFirst { it.ref == parent }
                     if (index >= 0) return@withContext Location(location.crumbs.take(index + 1))
@@ -332,13 +338,13 @@ class BrowserFiles internal constructor(
             val selected = entries.takeUnless { it.singleOrNull()?.directory == true }
             val manifests = Sha256Manifest(graph.providers)
             if (privateVault == null) {
-                graph.incoming.withGeneratedChecksumManifest(graph.database::pendingSources, enqueue) {
-                    manifests.write(base, selected, it, destination to name)
+                graph.incoming.withGeneratedChecksumManifest(graph.database::pendingSources, enqueue) { output ->
+                    parallelReads { manifests.write(base, selected, output, destination to name) }
                 }
             } else {
                 val buffer = VaultImageBuffer(Sha256Manifest.MAX_BYTES, "Checksum manifest is too large")
                 val bytes = try {
-                    manifests.write(base, selected, buffer, destination to name)
+                    parallelReads { manifests.write(base, selected, buffer, destination to name) }
                     currentCoroutineContext().ensureActive()
                     buffer.toByteArray()
                 } finally {
@@ -355,15 +361,15 @@ class BrowserFiles internal constructor(
     }
 
     internal suspend fun verifyChecksumManifest(entry: Entry, base: NodeRef): List<ChecksumResult> = withContext(Dispatchers.IO) {
-        Sha256Manifest(graph.providers).verify(entry.ref, base)
+        parallelReads { Sha256Manifest(graph.providers).verify(entry.ref, base) }
     }
 
     internal suspend fun manifestFileChecksums(entry: Entry): List<ManifestChecksum> = withContext(Dispatchers.IO) {
-        Sha256Manifest(graph.providers).fileChecksums(entry.ref)
+        parallelReads { Sha256Manifest(graph.providers).fileChecksums(entry.ref) }
     }
 
     internal suspend fun verifyManifestFile(file: NodeRef, expected: ManifestChecksum): ChecksumResult = withContext(Dispatchers.IO) {
-        Sha256Manifest(graph.providers).verifyFile(file, expected)
+        parallelReads { Sha256Manifest(graph.providers).verifyFile(file, expected) }
     }
 
     internal suspend fun saveEditedPhoto(source: Entry, destination: NodeRef, name: String, mimeType: String,
@@ -599,7 +605,7 @@ class BrowserFiles internal constructor(
         val destinationVault = destination.provider.takeIf { destination.isVaultEntry }
         val vaults = (sourceVaults + destinationVault).filterNotNull().toSet()
         require(confirmed || sourceVaults.all { it == destinationVault }) { "Confirm the vault transfer" }
-        check(graph.fileVaults.unlocked.value.containsAll(vaults)) { "Vault locked" }
+        check(vaults.all(graph.fileVaults::allowsAccess)) { "Vault locked" }
         checkSaveFolder(destination)
         require(vaults.isEmpty() || destination.provider != graph.insideArchives.id) { "Choose a folder outside the archive" }
 
@@ -607,14 +613,14 @@ class BrowserFiles internal constructor(
         val cancel = currentCoroutineContext()::ensureActive
         val enqueue: suspend (List<NodeRef>) -> Unit = { inputs ->
             cancel()
-            check(graph.fileVaults.unlocked.value.containsAll(vaults)) { "Vault locked" }
+            check(vaults.all(graph.fileVaults::allowsAccess)) { "Vault locked" }
             enqueueCopy(OperationRequest(id = id, type = OperationType.COPY, sources = inputs, destination = destination,
                 vaultConfirmed = vaults.isNotEmpty(), retryVaults = vaults), "Save ${names.size} files")
         }
         val encode: suspend (Int, OutputStream) -> Unit = { index, output ->
             val entry = entries[index]
             try {
-                writeMediaMetadata(entry, formats[index], changes, output, cancel)
+                writeMediaMetadata(entry, formats[index], changes, output, currentCoroutineContext()::ensureActive)
             } catch (error: Exception) {
                 cancel()
                 throw IOException("${entry.name}: ${error.message ?: "Metadata could not be saved"}", error)
@@ -624,7 +630,16 @@ class BrowserFiles internal constructor(
             }
         }
         if (vaults.isEmpty()) {
-            graph.incoming.withGeneratedImages(names.zip(formats.map { it.mimeType }), graph.database::pendingSources, enqueue, encode)
+            parallelReads { control ->
+                // Limit the memory used by two simultaneous metadata parsers. Vault batches
+                // below have a single shared plaintext budget and stay ordered.
+                val width = if (entries.all { it.size?.let { n -> n in 0L..4_194_304L } == true &&
+                        control.readParallelism(it.ref) >= 2 }) minOf(2, control.limits.local) else 1
+                graph.incoming.withGeneratedImages(names.zip(formats.map { it.mimeType }), graph.database::pendingSources,
+                    enqueue, width) { index, output ->
+                    control.file { control.transfer(entries[index].ref) { encode(index, output) } }
+                }
+            }
         } else {
             val inputs = ArrayList<MemoryOperationInputs.Input>(entries.size)
             var bytesLeft = VAULT_MEDIA_BYTES
@@ -764,6 +779,7 @@ class BrowserFiles internal constructor(
         var directory: File? = null
         val vaultUris = mutableListOf<Uri>()
         val vaultChannels = mutableMapOf<Int, MetadataMemoryChannel>()
+        val mounts = entries.filter { it.ref.isVaultEntry }.associate { it.ref.provider to graph.providers.provider(it.ref) }
         val discard = {
             vaultChannels.values.forEach(MetadataMemoryChannel::close)
             vaultUris.forEach(graph.vaultShares::revoke)
@@ -796,12 +812,13 @@ class BrowserFiles internal constructor(
                     }
                 }
                 cancel()
-                check(entries.none { it.ref.isVaultEntry && it.ref.provider !in graph.fileVaults.unlocked.value }) { "Vault locked" }
+                check(entries.none { it.ref.isVaultEntry && !graph.fileVaults.allowsAccess(it.ref.provider) }) { "Vault locked" }
                 val streams = diskStreams.mapIndexed { index, stream ->
                     stream ?: run {
                         cancel()
                         val exportedEntry = entries[index].copy(mimeType = formats[index].mimeType)
-                        val uri = graph.vaultShares.createPrepared(exportedEntry, vaultChannels.getValue(index))
+                        val uri = graph.vaultShares.createPrepared(exportedEntry, vaultChannels.getValue(index),
+                            mounts.getValue(exportedEntry.ref.provider))
                         vaultUris += uri
                         vaultChannels.remove(index)
                         ShareStream(exportedEntry, uri)
@@ -910,7 +927,7 @@ class BrowserFiles internal constructor(
         validateName(name)
         val destinationVault = destination.provider.takeIf { destination.isVaultEntry }
         require(sourceVault == destinationVault || vaultConfirmed) { "Confirm the vault transfer" }
-        check(sourceVault == null || sourceVault in graph.fileVaults.unlocked.value) { "Vault locked" }
+        check(sourceVault == null || graph.fileVaults.allowsAccess(sourceVault)) { "Vault locked" }
         checkSaveFolder(destination)
     }
 
@@ -1146,18 +1163,23 @@ class BrowserFiles internal constructor(
 
     internal fun overNetwork(ref: NodeRef): Boolean = graph.providers.all.any { it.id == ref.provider && Feature.NETWORK in it.features }
 
+    internal fun viewerVaultMount(ref: NodeRef): StorageProvider? {
+        if (!ref.isVaultEntry || !graph.fileVaults.allowsAccess(ref.provider)) return null
+        return try { graph.providers.provider(ref) } catch (_: StorageException) { null }
+    }
+
     suspend fun readBytes(entry: Entry, limit: Long, budgetNetwork: Boolean = false,
         networkBudget: ReadBudget? = null): Result<ByteArray> {
         val vault = entry.ref.isVaultEntry
         var pending: ByteArray? = null
         return try {
+            val provider = graph.providers.provider(entry.ref)
             val bytes = withContext(Dispatchers.IO) {
                 val size = entry.size
                 if (size != null && size > limit) {
                     throw StorageException(StorageError.UNSUPPORTED,
                         "This file is ${formatSize(size)}, too large to open here. Open it with another app instead.")
                 }
-                val provider = graph.providers.provider(entry.ref)
                 val context = currentCoroutineContext()
                 val stream = if ((budgetNetwork || networkBudget != null) && graph.thumbnails.networkOf(entry.ref) != null) {
                     val reader = provider as? BudgetedReads
@@ -1172,6 +1194,8 @@ class BrowserFiles internal constructor(
                 }
             }
             currentCoroutineContext().ensureActive()
+            if (vault && viewerVaultMount(entry.ref) !== provider)
+                throw StorageException(StorageError.DISCONNECTED, "Vault locked")
             pending = null
             Result.success(bytes)
         } catch (cancelled: CancellationException) {
@@ -1201,11 +1225,25 @@ class BrowserFiles internal constructor(
                     // extension, which only a staging name can tolerate.
                     val staging = ".luna-${UUID.randomUUID().toString().take(12)}-${UUID.randomUUID()}.partial"
                     val staged = provider.create(parent, staging, directory = false, mimeType = entry.mimeType)
+                    var owned = staged
                     try {
-                        provider.openWrite(staged.ref).use { it.write(content.toByteArray(Charsets.UTF_8)) }
+                        provider.openWrite(staged.ref).useForWrite { it.write(content.toByteArray(Charsets.UTF_8)) }
+                        owned = provider.stat(staged.ref)
+                        if (owned.ref != staged.ref || owned.name != staged.name || owned.directory || owned.link) {
+                            throw StorageException(StorageError.CONFLICT, "The staging item changed")
+                        }
                         provider.commit(staged.ref, parent, entry.name, entry)
                     } catch (error: Throwable) {
-                        withContext(NonCancellable) { runCatching { provider.delete(staged.ref) } }
+                        withContext(NonCancellable) {
+                            // A provider can keep the same document ID after publishing and then lose its reply.
+                            runCatching {
+                                val current = provider.stat(staged.ref)
+                                if (current.name == staged.name && !current.directory && !current.link &&
+                                    ExpectedOperationSource(owned).matches(current)) {
+                                    if (provider is CheckedDeletion) provider.deleteStaged(current) else provider.delete(current.ref)
+                                }
+                            }
+                        }
                         throw error
                     }
                 }

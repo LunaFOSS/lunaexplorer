@@ -27,11 +27,22 @@ internal class OperationNotifications(private val context: Context) {
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "File operations", NotificationManager.IMPORTANCE_LOW))
     }
 
-    fun update(progress: OperationProgress) {
+    fun update(progress: List<OperationProgress>) {
         if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
             != PackageManager.PERMISSION_GRANTED) return
         if (!manager.areNotificationsEnabled()) return
         try { manager.notify(ID, build(progress)) } catch (_: SecurityException) { }
+    }
+
+    fun build(active: List<OperationProgress>): Notification {
+        if (active.size == 1) return build(active.single())
+        val lines = active.map { item ->
+            listOfNotNull(item.heading, item.percent?.let { "$it%" }, item.remaining).joinToString(" · ")
+        }
+        return base().setContentTitle("${active.size} operations running")
+            .setContentText(lines.first()).setStyle(NotificationCompat.InboxStyle().also { style ->
+                lines.forEach { style.addLine(it) }
+            }).build()
     }
 
     fun build(progress: OperationProgress): Notification {
@@ -39,18 +50,20 @@ internal class OperationNotifications(private val context: Context) {
         val title = if (percent == null) progress.heading else "${progress.heading} · $percent%"
         val metrics = progress.metrics
         val detail = listOf(metrics, progress.name).filter { it.isNotEmpty() }.joinToString("\n")
-        return NotificationCompat.Builder(context, CHANNEL)
-            .setSmallIcon(R.drawable.ic_operation)
+        return base()
             .setContentTitle(title)
             .setContentText(metrics.ifEmpty { progress.name })
             .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
             .setProgress(100, percent ?: 0, percent == null)
+            .build()
+    }
+
+    private fun base() = NotificationCompat.Builder(context, CHANNEL)
+            .setSmallIcon(R.drawable.ic_operation)
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .addAction(0, "Manage queue", open)
-            .build()
-    }
 
     companion object {
         const val ACTION = "com.lunaexplorer.app.OPEN_OPERATIONS"

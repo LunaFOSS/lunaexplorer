@@ -9,6 +9,40 @@ class OperationProgressTest {
     private val second = NodeRef("local", "file2")
     private val request = OperationRequest(type = OperationType.COPY, sources = listOf(first, second))
 
+    @Test fun `parallel transfer speed combines interleaved streams without estimating from one file`() {
+        var time = 0L
+        val tracker = OperationProgressTracker(request) { time }
+        val chunk = OperationEvent.Progress(request.id, first, "one", 0, 8192, 0, 2, activeFiles = 2)
+        tracker.record(chunk)
+        time += 500
+        tracker.record(chunk.copy(source = second, currentName = "two", bytesCopied = 2048, phaseBytes = 2048))
+        time += 500
+        tracker.record(chunk.copy(bytesCopied = 1024, phaseBytes = 1024))
+        with(tracker.updates.value) {
+            assertEquals(3072L, transferred)
+            assertEquals(3072L, bytesPerSecond)
+            assertNull(secondsLeft)
+        }
+    }
+
+    @Test fun `cleanup measures removed items independently of the interrupted transfer`() {
+        var time = 0L
+        val tracker = OperationProgressTracker(request) { time }
+        tracker.record(OperationEvent.Progress(request.id, first, "one", 2048, 4096, 0, 2))
+        val progress = OperationEvent.Progress(request.id, first, "", 2048, null, 0, 2,
+            ProgressPhase.CLEANING_UP, phaseBytes = 0, counts = OperationCounts(0, 10))
+        tracker.record(progress)
+        time += 2000
+        tracker.record(progress.copy(counts = OperationCounts(4, 10)))
+        with(tracker.updates.value) {
+            assertTrue(cleanup)
+            assertEquals(2048L, transferred)
+            assertEquals(40, percent)
+            assertEquals(2.0, itemsPerSecond)
+            assertEquals(3L, secondsLeft)
+        }
+    }
+
     @Test fun `deletion tracks confirmed items separately from selection progress and scan time`() {
         var time = 0L
         val tracker = OperationProgressTracker(request.copy(type = OperationType.DELETE)) { time }

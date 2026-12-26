@@ -41,11 +41,25 @@ internal fun QueueDialog(
     onClearHistory: () -> Unit,
     onShowOlder: () -> Unit,
     onDismiss: () -> Unit,
+    onStopCleanup: (String) -> Unit = {},
 ) {
     val listState = rememberLazyListState()
     val hasHistory = moreHistory || operations.any { it.isHistoryEntry }
     var clearHistory by rememberSaveable { mutableStateOf(false) }
     var removeId by rememberSaveable { mutableStateOf<String?>(null) }
+    var stopId by rememberSaveable { mutableStateOf<String?>(null) }
+    stopId?.let { id ->
+        if (operations.any { it.id == id && it.cleaning && it.cancelRequested }) {
+            AlertDialog(
+                properties = vaultDialogProperties(),
+                onDismissRequest = { stopId = null },
+                title = { Text("Stop cleanup?") },
+                text = { Text("Temporary files may remain at the destination and use storage space.") },
+                confirmButton = { TextButton(onClick = { stopId = null; onStopCleanup(id) }) { Text("Stop cleanup") } },
+                dismissButton = { TextButton(onClick = { stopId = null }) { Text("Continue cleanup") } },
+            )
+        } else LaunchedEffect(id) { stopId = null }
+    }
     val focusIndex = if (focusId == null) -1 else operations.indexOfFirst { it.id == focusId }
     LaunchedEffect(focusId, focusIndex) {
         if (focusId != null && focusIndex >= 0) {
@@ -77,7 +91,7 @@ internal fun QueueDialog(
                 } else FastLazyColumn(Modifier.weight(1f, fill = false), state = listState, contentPadding = PaddingValues(vertical = 4.dp)) {
                     items(operations, key = { it.id }) { operation ->
                         OperationRow(operation, includeExtension, onRemember, onCancel, onConflict, onInspect, onReport,
-                            onSaveReport, onRemoveHistory = { removeId = it })
+                            onSaveReport, onRemoveHistory = { removeId = it }, onStopCleanup = { stopId = it })
                     }
                     if (moreHistory) item {
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -120,13 +134,14 @@ private fun OperationRow(
     onReport: (String) -> Unit,
     onSaveReport: (String) -> Unit,
     onRemoveHistory: (String) -> Unit,
+    onStopCleanup: (String) -> Unit,
 ) {
     var expanded by rememberSaveable(operation.id) { mutableStateOf(false) }
     val status = operation.status.uppercase()
     val conflict = status == "CONFLICT"
     val running = status == "RUNNING"
     val queued = status == "QUEUED"
-    val cancellable = running || queued || conflict
+    val cancellable = running && !operation.cancelRequested || queued || conflict
     val failed = status in setOf("FAILED", "INTERRUPTED", "PARTIAL")
     Column(Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp)) {
         Row(Modifier.fillMaxWidth().combinedClickable(onClick = { expanded = !expanded }, role = Role.Button).heightIn(min = 48.dp),
@@ -142,17 +157,23 @@ private fun OperationRow(
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(operation.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(operation.status.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() },
+                Text(when {
+                    operation.cancelling -> "Cancelling…"
+                    operation.cleaning -> "Cleaning up"
+                    queued && operation.waitingFor != null -> operation.waitingFor
+                    else -> operation.status.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }
+                },
                     style = MaterialTheme.typography.bodySmall,
                     color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (cancellable) ToolIcon(Icons.Outlined.Close, "Cancel", onClick = { onCancel(operation.id) })
+            if (operation.cleaning && operation.cancelRequested) TextButton(onClick = { onStopCleanup(operation.id) }) { Text("Stop cleanup") }
+            else if (cancellable) ToolIcon(Icons.Outlined.Close, "Cancel", onClick = { onCancel(operation.id) })
             else Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore, null)
         }
-        val progress = operation.progress.takeIf { running }
+        val progress = operation.progress.takeIf { running && !operation.cancelling }
         if (progress != null) RunningProgress(progress)
         else if (running) LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 6.dp))
-        if (progress == null && (operation.currentName.isNotBlank() || operation.bytes > 0)) {
+        if (!operation.cancelling && progress == null && (operation.currentName.isNotBlank() || operation.bytes > 0)) {
             Text(listOfNotNull(operation.currentName.takeIf { it.isNotBlank() },
                 operation.bytes.takeIf { it > 0 }?.let { formatBytes(it) }).joinToString("  ·  "),
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,

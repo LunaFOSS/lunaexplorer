@@ -7,8 +7,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.storage.cryptomator.WebDavCertificate
 import kotlinx.coroutines.Dispatchers
@@ -34,10 +32,10 @@ internal fun WebDavApprovalSettings(viewModel: BrowserViewModel) {
 internal fun WebDavCertificateDialog(certificate: WebDavCertificate, onDismiss: () -> Unit,
     onForget: (() -> Unit)? = null) {
     var pem by remember(certificate) { mutableStateOf(false) }
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false,
-        securePolicy = SecureFlagPolicy.SecureOn), content = vaultDialogContent(true) {
+    FullScreenDialog(onDismissRequest = onDismiss, securePolicy = SecureFlagPolicy.SecureOn,
+        content = vaultDialogContent(true) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 ToolBar("Certificate", onDismiss) {
                     if (onForget != null) TextButton(onClick = onForget) { Text("Forget approval") }
                 }

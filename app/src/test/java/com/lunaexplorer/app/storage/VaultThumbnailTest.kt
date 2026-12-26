@@ -135,7 +135,10 @@ class VaultThumbnailTest {
     }
 
     @Test fun `a vault thumbnail in progress cannot refill a cache cleared by pausing or locking`() = runBlocking {
-        for (locking in listOf(false, true)) {
+        for ((locking, reopening, budget) in listOf(
+            Triple(false, false, 1 shl 20), Triple(true, false, 1 shl 20),
+            Triple(true, true, 1 shl 20), Triple(true, true, 0),
+        )) {
             val memory = MemoryStorageProvider("vault-paused")
             val picture = image(memory)
             val limit = picture.size!!
@@ -151,13 +154,14 @@ class VaultThumbnailTest {
                 }
             }
             val loader = ThumbnailLoader(RuntimeEnvironment.getApplication(), ProviderRegistry(listOf(provider))) { unlocked.get() }
-            loader.setVaultThumbnailBudget(1 shl 20)
+            loader.setVaultThumbnailBudget(budget)
             loader.setVaultThumbnailsForeground(true)
             val rendering = async { loader.load(picture, 32, vaultLimit = limit) }
             started.await()
             if (locking) {
                 unlocked.set(false)
                 loader.clearVaultThumbnails(setOf(provider.id))
+                if (reopening) unlocked.set(true)
             } else {
                 loader.setVaultThumbnailsForeground(false)
                 loader.setVaultThumbnailsForeground(true)

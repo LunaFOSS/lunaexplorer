@@ -3,14 +3,17 @@ package com.lunaexplorer.app.storage.transfer
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.ReadBudgetExceeded
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.TransferLimits
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -54,6 +57,93 @@ class TransferStorageProviderTest {
             assertEquals(3, stats)
             assertNull(connector.text("original"))
         }
+    }
+
+    @Test fun `cancelling stalled metadata calls interrupts both scoped FTP and pooled SFTP leases`() = runBlocking {
+        for (protocol in TransferProtocol.entries) for (request in listOf("stat", "list", "child")) {
+            val started = CountDownLatch(1)
+            val closed = CountDownLatch(1)
+            connector.sessionClosed = closed
+            fun stalled(): Nothing {
+                started.countDown()
+                check(closed.await(5, TimeUnit.SECONDS))
+                throw IOException("Socket closed")
+            }
+            val remote = TransferStorageProvider(protocol.providerId, { listOf(account.copy(protocol = protocol)) },
+                { TransferCredentials() }, TransferConnector { server, credentials ->
+                    object : TransferClient by connector.connect(server, credentials) {
+                        override fun stat(path: String): TransferItem? = stalled()
+                        override fun list(path: String): List<TransferItem> = stalled()
+                    }
+                })
+            val folder = remote.roots().single().ref
+            val control = OperationControl(limits = TransferLimits(network = 1))
+            val running = async(Dispatchers.IO + control) {
+                remote.withDeletionScope {
+                    when (request) {
+                        "stat" -> remote.stat(folder)
+                        "list" -> remote.list(folder).toList()
+                        else -> remote.child(folder, "file")
+                    }
+                }
+            }
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            control.cancel()
+            assertTrue("$protocol $request", closed.await(3, TimeUnit.SECONDS))
+            try { running.await(); fail("Expected cancellation") } catch (_: CancellationException) { }
+        }
+    }
+
+    @Test fun `a completed FTP lookup cannot interrupt a delete sharing the same lease`() = runBlocking {
+        val remote = makeProvider(TransferProtocol.FTP)
+        val control = OperationControl(limits = TransferLimits(network = 1))
+        val closed = CountDownLatch(1)
+        connector.sessionClosed = closed
+        connector.put("file", "data")
+        connector.beforeDelete = {
+            control.cancel()
+            assertFalse(closed.await(200, TimeUnit.MILLISECONDS))
+        }
+        withContext(control) {
+            remote.withDeletionScope {
+                val selected = remote.stat(NodeRef("ftp", "test:file"))
+                remote.deleteChecked(selected)
+            }
+        }
+        assertEquals(1, connector.sessionsOpened.get())
+        assertEquals(1, connector.sessionsClosed.get())
+        assertNull(connector.text("file"))
+    }
+
+    @Test fun `scoped FTP deletes use independent control connections and reject a different login root`() = runBlocking {
+        val ftpAccount = account.copy(protocol = TransferProtocol.FTP)
+        val entered = CountDownLatch(2)
+        var rootChanged = false
+        val ftp = TransferStorageProvider("ftp", { listOf(ftpAccount) }, { TransferCredentials() },
+            TransferConnector { server, credentials ->
+                val client = connector.connect(server, credentials)
+                object : TransferClient by client {
+                    override val workingRoot = if (rootChanged) "/elsewhere" else "/home"
+                    override fun deleteChecked(path: String, validate: (TransferItem) -> Unit) {
+                        entered.countDown()
+                        check(entered.await(5, TimeUnit.SECONDS))
+                        synchronized(connector) { client.deleteChecked(path, validate) }
+                    }
+                }
+            })
+        val files = listOf("a", "b", "c").onEach { connector.put(it, it) }.map { NodeRef("ftp", "test:$it") }
+        withContext(OperationControl()) {
+            ftp.withDeletionScope {
+                val first = async { ftp.delete(files[0]) }
+                ftp.delete(files[1])
+                first.await()
+                rootChanged = true
+                refused(StorageError.CONFLICT) { ftp.delete(files[2]) }
+            }
+        }
+        assertNull(connector.text("a"))
+        assertNull(connector.text("b"))
+        assertEquals("c", connector.text("c"))
     }
 
     @Test fun `FTP can create rename and delete while reads stay sequential`() = runBlocking {
@@ -418,6 +508,27 @@ class TransferStorageProviderTest {
         assertEquals(1, connector.sessionsClosed.get())
     }
 
+    @Test fun `cancelling a transfer drops its lease without disconnecting another stream or a later borrower`() = runBlocking {
+        connector.put("source", "contents")
+        val done = OperationControl()
+        withContext(done) { provider.openRead(at("source")).close() }
+        val active = OperationControl()
+        val first = withContext(active) { provider.openRead(at("source")) }
+        val second = provider.openRead(at("source"))
+        assertEquals(2, connector.sessionsOpened.get())
+        val dropped = CountDownLatch(1)
+        connector.sessionClosed = dropped
+        done.cancel()
+        active.cancel()
+        assertTrue(dropped.await(5, TimeUnit.SECONDS))
+        first.close()
+        assertEquals("contents", second.use { it.readBytes().decodeToString() })
+        provider.stat(root)
+        assertEquals(1, connector.sessionsClosed.get())
+        assertEquals(2, connector.sessionsOpened.get())
+        provider.disconnect(account.id)
+    }
+
     @Test fun `active streams have separate sessions and leave browsing available`() = runBlocking {
         connector.put("source", "contents")
         val first = provider.openRead(at("source"))
@@ -432,6 +543,19 @@ class TransferStorageProviderTest {
         assertEquals(3, connector.sessionsOpened.get())
         provider.disconnect(account.id)
         assertEquals(3, connector.sessionsClosed.get())
+    }
+
+    @Test fun `pooled sessions cannot bypass a locked credential vault`() = runBlocking {
+        var unlocked = true
+        val server = TransferStorageProvider("sftp", { listOf(account) }, {
+            if (!unlocked) throw StorageException(StorageError.AUTH, "Locked")
+            TransferCredentials()
+        }, connector)
+        server.stat(root)
+        unlocked = false
+        refused(StorageError.AUTH) { server.stat(root) }
+        assertEquals(1, connector.sessionsOpened.get())
+        server.disconnect(account.id)
     }
 
     @Test fun `a dropped idle connection is replaced before the next operation`() = runBlocking {

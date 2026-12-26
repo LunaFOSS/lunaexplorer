@@ -24,6 +24,7 @@ extern int32_t lcrypt_mkdir(int64_t, const uint16_t *, size_t);
 extern int32_t lcrypt_add(int64_t, const uint16_t *, size_t, int64_t, void *, ReadStream);
 extern int32_t lcrypt_move(int64_t, const uint16_t *, size_t, const uint16_t *, size_t);
 extern int32_t lcrypt_remove(int64_t, const uint16_t *, size_t);
+extern int32_t lcrypt_remove_many(int64_t, const uint16_t *, size_t, int32_t, int64_t);
 extern int64_t lcrypt_available(int64_t);
 extern int32_t lcrypt_details(int64_t, jlong *, size_t);
 extern int64_t lcrypt_open_reader(int64_t, const uint16_t *, size_t);
@@ -141,7 +142,7 @@ JNIEXPORT jbyteArray JNICALL JNI_NAME(passwordConfig)(JNIEnv *env, jobject self,
 }
 
 JNIEXPORT jlongArray JNICALL JNI_NAME(details)(JNIEnv *env, jobject self, jlong handle) {
-    jlong values[12];
+    jlong values[13];
     int32_t status = lcrypt_details(handle, values, sizeof(values) / sizeof(values[0]));
     if (status != 0) {
         failure(env, status);
@@ -238,6 +239,17 @@ JNIEXPORT void JNICALL JNI_NAME(mkdir)(JNIEnv *env, jobject self, jlong handle, 
 
 JNIEXPORT void JNICALL JNI_NAME(remove)(JNIEnv *env, jobject self, jlong handle, jstring path) {
     path_operation(env, handle, path, lcrypt_remove);
+}
+
+JNIEXPORT void JNICALL JNI_NAME(removeMany)(JNIEnv *env, jobject self, jlong handle, jcharArray paths,
+                                           jint count, jlong generation) {
+    jsize length = (*env)->GetArrayLength(env, paths);
+    jchar *buffer = (*env)->GetCharArrayElements(env, paths, NULL);
+    if (!buffer) return;
+    int32_t status = lcrypt_remove_many(handle, buffer, (size_t)length, count, generation);
+    wipe((uint8_t *)buffer, (size_t)length * sizeof(jchar));
+    (*env)->ReleaseCharArrayElements(env, paths, buffer, JNI_ABORT);
+    failure(env, status);
 }
 
 typedef struct {

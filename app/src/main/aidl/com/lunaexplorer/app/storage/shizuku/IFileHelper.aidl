@@ -42,4 +42,6 @@ interface IFileHelper {
     void close(long handle, boolean sync) = 21;
     void checkOverwrite(String item) = 22;
     void overwriteAndDelete(String item, in byte[] expectedDigest, IOverwriteControl control) = 23;
+    String child(String parent, String name) = 24;
+    void deleteChecked(String item) = 25;
 }

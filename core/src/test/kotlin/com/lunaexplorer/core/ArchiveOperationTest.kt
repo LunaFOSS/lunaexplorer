@@ -309,6 +309,35 @@ class ArchiveOperationTest {
         assertTrue(refs.all(storage::exists))
     }
 
+    @Test fun `archive replacement after source removal starts protects the originals`() = runBlocking {
+        val refs = sources(2)
+        val failure = runCatching {
+            engine.run(createRequest(refs).copy(deleteAfterArchive = true)) { event ->
+                if (event is OperationEvent.Journal && event.phase == JournalPhase.DELETING_SOURCE) {
+                    storage.setText(requireNotNull(storage.childRef(destination, "bundle.zip")), "replacement")
+                }
+            }
+        }.exceptionOrNull()
+        assertTrue(failure is StorageException)
+        assertTrue(refs.all(storage::exists))
+    }
+
+    @Test fun `extracted output replacement during the final source check keeps the archive`() = runBlocking {
+        assertTrue(engine.run(createRequest(sources(1))).successful)
+        val archive = requireNotNull(storage.childRef(destination, "bundle.zip"))
+        val failure = runCatching {
+            engine.run(OperationRequest(type = OperationType.EXTRACT_ARCHIVE, sources = listOf(archive),
+                destination = destination, name = "unpacked", deleteAfterArchive = true)) { event ->
+                if (event is OperationEvent.Journal && event.phase == JournalPhase.DELETING_SOURCE) {
+                    val unpacked = requireNotNull(storage.childRef(destination, "unpacked"))
+                    storage.setText(requireNotNull(storage.childRef(unpacked, "file1.txt")), "replacement")
+                }
+            }
+        }.exceptionOrNull()
+        assertTrue(failure is StorageException)
+        assertTrue(storage.exists(archive))
+    }
+
     @Test fun `source edits and new children after archiving prevent source deletion`() = runBlocking {
         val refs = sources(2)
         storage.afterCommit = { storage.file(sourceFolder, "new.txt", "new") }

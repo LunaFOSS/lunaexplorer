@@ -175,6 +175,8 @@ Open **Settings → Vaults → LunaCrypt** to create or open a local container w
 
 Use **Folder actions → Vault details** inside an unlocked LunaCrypt vault to see its container path, access mode, storage usage and encryption settings.
 
+When you delete a selection in one LunaCrypt vault, Luna checks the files and folders and removes them in one catalog update. If the catalog changes during the check, the deletion stops. If saving is interrupted, reopen the vault and check the selection before retrying. Deleting entries does not securely erase the old encrypted data.
+
 Luna checks the full container size, including the catalog and encryption overhead, against available disk space. Creation requires confirmation above 25% and is blocked at 90% or more.
 
 In the local folder containing `gocryptfs.conf`, choose **Folder actions → gocryptfs vault**. For a Cryptomator folder containing `vault.cryptomator` and `masterkey.cryptomator`, choose **Folder actions → Cryptomator vault**. An empty, writable local folder offers both formats for creation. Hidden files count when checking whether the folder is empty. Under **Settings → Vaults**, choose **gocryptfs** or **Cryptomator → Local** to browse for a folder. The picker identifies existing vaults and shows which folders can be selected. Use **New folder** to create and enter a directory. The encrypted folder must be directly accessible to Luna. An unlocked vault appears in Locations. Its tab, path bar and built-in viewers show a lock or a **Vault** label.
@@ -226,6 +228,12 @@ In **Settings → Advanced**, set **App lock timeout** in hours, minutes and sec
 Under **Playback**, app lock allows background play for audio and video and allows picture in picture by default. You can turn off either permission independently. The player’s exit settings still determine what happens when you leave. If app lock stops playback, Luna posts a notification naming the disabled setting when notifications are allowed. Vault videos cannot enter picture in picture. Locking a vault stops its playback.
 
 Tap the progress strip or the file operation notification to open **Operations**. The queue tracks the batch and the current file separately. Speed and time remaining are estimates for the current phase. Vault operations hide filenames.
+
+Luna starts up to three independent operations at once. If you move a folder, a later operation that changes a file inside it waits. An unrelated copy can still start. The queue shows why an operation is waiting. Some locations, including individual vaults, run one queued operation at a time while allowing several files within that operation to transfer together.
+
+In **Settings → Advanced → Operation performance**, choose how many jobs can run together and how many files can transfer at once per server (3), local volume (2) or vault (2). A remote vault uses both its vault and server limits. **Parallel B2 multipart uploads** lets Backblaze B2 use spare slots for parts of one large file. Choose 1 for each limit to work sequentially. Changes apply when the queue next starts. Luna keeps dependent steps, sensitive replacements and providers without known concurrency support in order.
+
+**Cancel** stops new work and interrupts active transfers where supported. A request already sent to storage may finish. Completed changes remain. If Luna has temporary files to remove, the queue shows **Cleaning up** and counts removals separately. **Stop cleanup** can leave incomplete files or folders behind. Inspect the destination before retrying. Locking a vault revokes access immediately, including during cleanup.
 
 When deleting a folder, Luna shows how many items it finds during the safety scan, then how many it has removed out of that total. Each file and folder counts once, including the selected folder. If you select several folders, the percentage applies to the current one. Folder copies count completed files as they go, without an extra scan.
 

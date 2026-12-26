@@ -14,7 +14,24 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.core.RootKind
+
+@Composable
+internal fun FullScreenDialog(
+    onDismissRequest: () -> Unit,
+    securePolicy: SecureFlagPolicy = LocalVaultWindowPolicy.current,
+    content: @Composable () -> Unit,
+) {
+    Dialog(onDismissRequest, properties = DialogProperties(
+        usePlatformDefaultWidth = false, decorFitsSystemWindows = false, securePolicy = securePolicy,
+    )) {
+        ThemeSystemBars()
+        content()
+    }
+}
 
 @Composable
 internal fun ToolBar(title: String, onDismiss: () -> Unit, actions: @Composable RowScope.() -> Unit = {}) {

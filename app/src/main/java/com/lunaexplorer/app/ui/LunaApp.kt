@@ -84,7 +84,8 @@ fun LunaApp(viewModel: BrowserViewModel, actions: LunaActions,
     val state by viewModel.state.collectAsStateWithLifecycle()
     val unlocked by viewModel.unlockedFileVaults.collectAsState()
     val exceptions by viewModel.vaultScreenshotExceptions.collectAsState()
-    val privateContent = unlocked.isNotEmpty() || state.roots.any { it.ref.isVaultEntry }
+    val privateContent = unlocked.isNotEmpty() || state.roots.any { it.ref.isVaultEntry } ||
+        state.operations.any { it.conflictVaults.isNotEmpty() }
     val screenshots = VaultScreenshots(state.preferences.blockVaultScreenshots,
         state.screenshotVault?.takeIf { it in unlocked && it in exceptions }, state.screenshotVault, unlockedVaults = unlocked)
     val secureWindow = screenshots.secureBrowser(state)
@@ -260,6 +261,8 @@ private fun LunaScaffold(
             }
             val browser: @Composable () -> Unit = {
                 Scaffold(
+                    modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
                     snackbarHost = { SnackbarHost(snackbars) },
                     topBar = {
                         Column {
@@ -310,15 +313,18 @@ private fun LunaScaffold(
                                 enter = expandVertically() + fadeIn(),
                                 exit = shrinkVertically() + fadeOut(),
                             ) { FilterStrip(state, viewModel) { filtering = false } }
-                            val shownOperation = remember { arrayOfNulls<Pair<QueueItem, Int>>(1) }
-                            state.leadOperation?.let { shownOperation[0] = it to state.activeOperations }
+                            val shownOperation = remember { arrayOfNulls<Triple<QueueItem, Int, Int>>(1) }
+                            state.leadOperation?.let {
+                                shownOperation[0] = Triple(it, state.operations.count { row -> row.status == "RUNNING" },
+                                    state.operations.count { row -> row.status == "QUEUED" })
+                            }
                             AnimatedVisibility(
                                 visible = picker == null && state.leadOperation != null,
                                 enter = expandVertically() + fadeIn(),
                                 exit = shrinkVertically() + fadeOut(),
                             ) {
-                                shownOperation[0]?.let { (operation, active) ->
-                                    OperationsStrip(operation, active, onQueue = { show(Overlay.Queue) },
+                                shownOperation[0]?.let { (operation, running, queued) ->
+                                    OperationsStrip(operation, running, queued = queued, onQueue = { show(Overlay.Queue) },
                                         onDismiss = viewModel.operations::dismissInterruption)
                                 }
                             }
@@ -370,9 +376,8 @@ private fun LunaScaffold(
                             }
                         }
                     },
-                    contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal),
                 ) { padding ->
-                    Box(Modifier.padding(padding).fillMaxSize()) {
+                    Box(Modifier.padding(padding).consumeWindowInsets(padding).fillMaxSize()) {
                         when (state.screen) {
                             Screen.PROCEDURES -> key(state.tab?.id) {
                                 ProcedureScreen(state, viewModel.procedures, viewModel.bookmarks, actions, procedureBack)
@@ -398,7 +403,10 @@ private fun LunaScaffold(
                 Row(Modifier.fillMaxSize()) {
                     Surface(Modifier.width(264.dp).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainerLow) { locations() }
                     VerticalDivider()
-                    Box(Modifier.weight(1f)) { browser() }
+                    // The sidebar already occupies the window's start edge.
+                    Box(Modifier.weight(1f).consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))) {
+                        browser()
+                    }
                 }
             } else {
                 ModalNavigationDrawer(drawerState = drawerState, drawerContent = {
@@ -550,6 +558,7 @@ private fun LunaScaffold(
                     viewModel.setPreferences(viewModel.state.value.preferences.copy(renameIncludesExtension = it))
                 },
                 onCancel = viewModel.operations::cancelOperation,
+                onStopCleanup = viewModel.operations::stopCleanup,
                 onConflict = viewModel.operations::resolveConflict,
                 onInspect = { id -> viewModel.inspectOperation(id); dismiss() },
                 onReport = actions.shareReport, onSaveReport = { savingReport = it },

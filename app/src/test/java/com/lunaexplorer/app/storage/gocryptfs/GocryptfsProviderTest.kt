@@ -6,6 +6,7 @@ import com.lunaexplorer.app.storage.PathProbe
 import com.lunaexplorer.app.storage.checkVaultDeletion
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.JournalPhase
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.OperationEngine
 import com.lunaexplorer.core.OperationEvent
 import com.lunaexplorer.core.OperationRequest
@@ -20,6 +21,11 @@ import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.security.MessageDigest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -53,7 +59,55 @@ class GocryptfsProviderTest : StorageProviderContract() {
 
     @After fun finish() = runBlocking { provider.lockAll() }
 
+    @Test fun `parallel encrypted files preserve contents and lock revokes every open handle`() = runBlocking {
+        assertTrue(provider.concurrency(root)?.write == true)
+        assertTrue(provider.concurrency(root)?.read == true)
+        val files = (1..4).map { provider.create(root, "parallel-$it", false).ref }
+        val readers = files.mapIndexed { i, ref ->
+            async(Dispatchers.IO) {
+                val data = ByteArray(280_000 + i) { (it + i).toByte() }
+                provider.openWrite(ref).use { it.write(data) }
+                assertArrayEquals(data, provider.openRead(ref).use { it.readBytes() })
+                provider.openRead(ref)
+            }
+        }.awaitAll()
+        provider.lockAll()
+        readers.forEach { reader -> reader.use { assertTrue(runCatching { it.read() }.isFailure) } }
+    }
+
     override suspend fun freshRoot(): NodeRef = provider.create(root, "work", true).ref
+
+    @Test fun `cancellation while opening a native writer leaves no busy handle`() = runBlocking {
+        val file = provider.create(root, "stage", false)
+        val opening = async(Dispatchers.Default) {
+            val task = this
+            provider.accessAllowed = { task.cancel(); true }
+            provider.openWrite(file.ref)
+        }
+        try { opening.join() } finally { provider.accessAllowed = { true } }
+        assertTrue(opening.isCancelled)
+        provider.deleteChecked(file)
+        assertNull(provider.child(root, file.name))
+    }
+
+    @Test fun `active writers reserve their ancestors and observe individual cancellation`() = runBlocking {
+        val parent = freshRoot()
+        val first = provider.create(parent, "first", false)
+        val second = provider.create(parent, "second", false)
+        val operation = OperationControl()
+        withContext(operation) { provider.openWrite(first.ref) }.use { stopped ->
+            provider.openWrite(second.ref).use { active ->
+                val move = runCatching { provider.rename(parent, "renamed") }.exceptionOrNull()
+                assertEquals(StorageError.CONFLICT, (move as? StorageException)?.reason)
+                operation.cancel()
+                assertThrows(java.util.concurrent.CancellationException::class.java) { stopped.write(1) }
+                active.write(2)
+            }
+        }
+        assertEquals(0L, provider.stat(first.ref).size)
+        assertEquals(2, provider.openRead(second.ref).use { it.read() })
+        assertEquals("renamed", provider.rename(parent, "renamed").name)
+    }
 
     @Test fun `checked deletion preserves active writes, replacements and nonempty folders`() = runBlocking {
         checkVaultDeletion(provider, root)
@@ -151,6 +205,33 @@ class GocryptfsProviderTest : StorageProviderContract() {
         provider.lockAll()
         assertThrows(StorageException::class.java) { reader.read(ByteBuffer.allocate(4)) }
         reader.close()
+    }
+
+    @Test fun `revocation during a native call withholds metadata and releases a late writer`() = runBlocking {
+        val item = provider.create(root, "stage", false)
+        fun revokeDuringCall() {
+            provider.accessAllowed = { provider.accessAllowed = { false }; true }
+        }
+        try {
+            revokeDuringCall()
+            expect(StorageError.DISCONNECTED) { provider.stat(item.ref) }
+            revokeDuringCall()
+            expect(StorageError.DISCONNECTED) { provider.openWrite(item.ref) }
+        } finally { provider.accessAllowed = { true } }
+        provider.delete(item.ref)
+        assertNull(provider.child(root, item.name))
+    }
+
+    @Test fun `revocation while reading clears only the returned plaintext in a caller buffer`() = runBlocking {
+        val item = requireNotNull(provider.child(root, "status.txt"))
+        provider.openChannel(item.ref).use { input ->
+            val bytes = ByteArray(5) { 1 }
+            val buffer = ByteBuffer.wrap(bytes, 1, 2)
+            provider.accessAllowed = { bytes[1] == 1.toByte() }
+            assertThrows(StorageException::class.java) { input.read(buffer) }
+            assertArrayEquals(byteArrayOf(1, 0, 0, 1, 1), bytes)
+            assertEquals(1, buffer.position())
+        }
     }
 
     @Test fun `an expired session rejects active readers and writers before lock cleanup`() = runBlocking {

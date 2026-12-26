@@ -17,6 +17,95 @@ import java.io.InputStream
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = LunaApplication::class)
 class OperationWorkerProgressTest : RobolectricBrowserUiTest() {
+    @Test fun cancellingASlowCopyShowsSeparateInterruptibleCleanupAndKeepsTheOriginal() {
+        awaitListing()
+        val graph = fixture.graph
+        val storage = MemoryStorageProvider("slow-storage")
+        val source = storage.file(storage.root, "sample", "contents")
+        val destination = storage.folder(storage.root, "copies")
+        val copying = CompletableDeferred<Unit>()
+        val cleaning = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val provider = object : StorageProvider by storage {
+            override suspend fun openWrite(ref: NodeRef): java.io.OutputStream {
+                copying.complete(Unit)
+                resume.await()
+                return storage.openWrite(ref)
+            }
+            override suspend fun delete(ref: NodeRef) {
+                cleaning.complete(Unit)
+                resume.await()
+                storage.delete(ref)
+            }
+        }
+        val request = OperationRequest(type = OperationType.COPY, sources = listOf(source), destination = destination)
+        fun row() = graph.database.queue.value.find { it.id == request.id }
+        graph.providers.register(provider)
+        try {
+            runBlocking { graph.queue.enqueue(request, "Copy") }
+            awaitCondition("Transfer started", 15_000) { copying.isCompleted }
+            runBlocking { graph.queue.cancel(request.id) }
+            awaitCondition("Cleanup progress after cancel", 15_000) {
+                cleaning.isCompleted && row()?.cleaning == true && row()?.progress?.counts == OperationCounts(0, 1)
+            }
+            graph.queue.stopCleanup(request.id)
+            awaitCondition("Cleanup stopped", 15_000) { row()?.status == "CANCELLED" }
+            assertEquals("sample", runBlocking { storage.stat(source).name })
+            assertNull(runBlocking { storage.child(destination, "sample") })
+        } finally {
+            resume.complete(Unit)
+            graph.providers.unregister(provider)
+        }
+    }
+
+    @Test fun unrelatedWorkStartsWhileConflictingWorkWaitsAndCancelOnlyStopsItsOwnRequest() {
+        awaitListing()
+        val graph = fixture.graph
+        val storage = MemoryStorageProvider("scheduled")
+        val slow = storage.folder(storage.root, "slow")
+        val item = storage.file(slow, "file", "data")
+        val other = storage.file(storage.root, "other", "data")
+        val started = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val provider = object : StorageProvider by storage {
+            override fun concurrency(ref: NodeRef) = StorageConcurrency("server", StorageKind.NETWORK,
+                when (ref) {
+                    slow -> listOf("slow")
+                    item -> listOf("slow", "file")
+                    else -> listOf("other")
+                })
+            override suspend fun delete(ref: NodeRef) {
+                if (ref == item) {
+                    started.complete(Unit)
+                    resume.await()
+                }
+                storage.delete(ref)
+            }
+        }
+        val first = OperationRequest(type = OperationType.DELETE, sources = listOf(slow))
+        val waiting = first.copy(id = "waiting", sources = listOf(item))
+        val fast = first.copy(id = "fast", sources = listOf(other))
+        fun status(request: OperationRequest) = graph.database.queue.value.find { it.id == request.id }?.status
+        graph.providers.register(provider)
+        try {
+            runBlocking { graph.queue.enqueue(first, "First") }
+            awaitCondition("First operation waiting on storage", 15_000) { started.isCompleted }
+            runBlocking {
+                graph.queue.enqueue(waiting, "Waiting")
+                graph.queue.enqueue(fast, "Independent")
+            }
+            awaitCondition("Independent operation can finish", 15_000) { status(fast) == "SUCCEEDED" }
+            assertEquals("QUEUED", status(waiting))
+            runBlocking { graph.queue.cancel(first.id) }
+            awaitCondition("Cancelled first request", 15_000) { status(first) == "CANCELLED" }
+            resume.complete(Unit)
+            awaitCondition("Waiting operation resumes", 15_000) { status(waiting) == "SUCCEEDED" }
+        } finally {
+            resume.complete(Unit)
+            graph.providers.unregister(provider)
+        }
+    }
+
     @Test fun showsRecursiveVaultDeleteCountsInTheStripAndQueueWithoutFilenames() {
         awaitListing()
         val graph = fixture.graph

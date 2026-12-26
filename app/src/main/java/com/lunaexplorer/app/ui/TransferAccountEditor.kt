@@ -19,8 +19,6 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.app.storage.transfer.FtpSecurity
 import com.lunaexplorer.app.storage.transfer.HostKeyRequired
 import com.lunaexplorer.app.storage.transfer.TransferAccount
@@ -145,9 +143,9 @@ internal fun TransferAccountEditor(
         }
     }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    FullScreenDialog(onDismissRequest = onDismiss) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     ToolIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", onClick = onDismiss)
                     Text(if (isNew) "Add an ${if (terminal) "SSH" else if (sftp) "SFTP" else "FTP"} server" else account.name.ifEmpty { account.host },
@@ -257,7 +255,6 @@ internal fun TransferAccountEditor(
                     }) { Text("Save") }
                     if (!isNew) TextButton(enabled = !busy, onClick = { confirmRemove = true }) { Text("Remove") }
                 }
-                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
         }
     }

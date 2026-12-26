@@ -1,5 +1,7 @@
 package com.lunaexplorer.app.storage.cryptomator
 
+import com.lunaexplorer.app.storage.storageHost
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageFailureDetail
@@ -12,6 +14,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.RandomAccessFile
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -26,6 +29,15 @@ internal interface VaultRequestAuthorization {
     fun clear()
 }
 
+// A cancelled OkHttp call may still have buffered response bytes or surface a socket error.
+internal inline fun OperationControl?.readHttpChunk(block: () -> Int): Int {
+    if (this?.cancelled == true) throw CancellationException("Operation cancelled")
+    try { return block() } catch (error: IOException) {
+        if (this?.cancelled == true) throw CancellationException("Operation cancelled")
+        throw error
+    }
+}
+
 internal abstract class RemoteVaultStore(private val stagingDirectory: File, transport: OkHttpClient,
     authorization: VaultRequestAuthorization) : CryptomatorStore {
     private class Connection(val authorization: VaultRequestAuthorization, val client: OkHttpClient)
@@ -38,11 +50,21 @@ internal abstract class RemoteVaultStore(private val stagingDirectory: File, tra
         }.build())
     private val calls = mutableSetOf<Call>()
     private val leases = mutableSetOf<Closeable>()
+    private val completingMutation = ThreadLocal<Boolean>()
     private var closed = false
     override val writable = true
 
     protected abstract fun url(path: String): HttpUrl
+    val server: String get() = storageHost(url("").host)
     protected open fun checkFilePath(path: String) = Unit
+
+    // A wrapper or a backup rename can span several requests. Vault lock still aborts all calls.
+    override fun <T> finishMutation(committed: Boolean, action: () -> T): T {
+        if (completingMutation.get() == true) return action()
+        if (!committed && OperationControl.current?.cancelled == true) throw CancellationException("Operation cancelled")
+        completingMutation.set(true)
+        try { return action() } finally { completingMutation.remove() }
+    }
 
     @Synchronized fun adoptVerifiedConnection(candidate: RemoteVaultStore) {
         check(!closed && !candidate.closed) { "Vault locked" }
@@ -57,21 +79,30 @@ internal abstract class RemoteVaultStore(private val stagingDirectory: File, tra
 
     protected fun request(method: String, url: HttpUrl, headers: Map<String, String> = emptyMap(), body: RequestBody? = null,
         missing: Boolean = false, accepted: Set<Int> = emptySet()): HttpLease {
+        val control = if (method == "UNLOCK" || completingMutation.get() == true) null else OperationControl.current
+        if (control?.cancelled == true) throw CancellationException("Operation cancelled")
         val call = synchronized(this) {
             if (closed) throw StorageException(StorageError.DISCONNECTED, "Vault locked")
+            if (control?.cancelled == true) throw CancellationException("Operation cancelled")
             val builder = Request.Builder().url(url).method(method, body).header("Accept-Encoding", "identity")
             headers.forEach { (key, value) -> builder.header(key, value) }
             if (method !in setOf("HEAD", "GET", "PROPFIND")) builder.tag(AtomicBoolean::class.java, AtomicBoolean())
             connection.authorization.authorize(builder)
             connection.client.newCall(builder.build()).also { calls.add(it) }
         }
+        // Let an issued lock or metadata mutation settle. Losing the reply can strand a token or hide a completed change.
+        val cancellation = when (method) {
+            "GET", "HEAD", "PROPFIND", "PUT" -> control?.onCancelIo(call::cancel)
+            else -> null
+        }
         try {
+            if (control?.cancelled == true) throw CancellationException("Operation cancelled")
             val response = try { call.execute() }
             catch (error: WebDavCertificateException) { throw error }
             catch (error: StorageException) { throw error }
             catch (_: java.net.SocketTimeoutException) { throw StorageException(StorageError.TIMEOUT, "Vault connection timed out") }
             catch (_: IOException) { throw StorageException(StorageError.IO, "Vault connection failed") }
-            val lease = HttpLease(response, call)
+            val lease = HttpLease(response, call, cancellation)
             synchronized(this) {
                 if (closed) { response.close(); throw StorageException(StorageError.DISCONNECTED, "Vault locked") }
                 leases.add(lease)
@@ -93,16 +124,21 @@ internal abstract class RemoteVaultStore(private val stagingDirectory: File, tra
             val detail = StorageHttpMethod.entries.find { it.name == method }?.let { StorageFailureDetail.Http(it, code) }
             throw StorageException(reason, "Vault server returned HTTP $code", detail = detail)
         } catch (error: Throwable) {
+            cancellation?.close()
             synchronized(this) { calls.remove(call) }
+            if (control?.cancelled == true && error is IOException) throw CancellationException("Operation cancelled")
             throw error
         }
     }
 
-    protected inner class HttpLease(val response: Response, private val call: Call) : Closeable {
+    protected inner class HttpLease(val response: Response, private val call: Call, private val cancellation: AutoCloseable?) : Closeable {
         fun cancel() { call.cancel(); close() }
         override fun close() {
             try { response.close() }
-            finally { synchronized(this@RemoteVaultStore) { calls.remove(call); leases.remove(this) } }
+            finally {
+                cancellation?.close()
+                synchronized(this@RemoteVaultStore) { calls.remove(call); leases.remove(this) }
+            }
         }
     }
 
@@ -147,16 +183,19 @@ internal abstract class RemoteVaultStore(private val stagingDirectory: File, tra
                 remaining = last - first + 1
                 if (contentLength >= 0 && contentLength != remaining) throw IOException("Invalid byte range length")
             }
-            return object : FilterInputStream(body.byteStream()) {
+            val operation = if (completingMutation.get() == true) null else OperationControl.current
+            val stream = body.byteStream()
+            return object : FilterInputStream(stream) {
                 override fun read(): Int {
                     if (remaining == 0L) return -1
-                    return super.read().also { if (it >= 0 && remaining > 0) remaining-- }
+                    return operation.readHttpChunk { stream.read() }.also { if (it >= 0 && remaining > 0) remaining-- }
                 }
                 override fun read(bytes: ByteArray, off: Int, len: Int): Int {
                     if (len == 0) return 0
                     if (remaining == 0L) return -1
                     val count = if (remaining < 0) len else minOf(len.toLong(), remaining).toInt()
-                    return super.read(bytes, off, count).also { if (it > 0 && remaining > 0) remaining -= it }
+                    return operation.readHttpChunk { stream.read(bytes, off, count) }
+                        .also { if (it > 0 && remaining > 0) remaining -= it }
                 }
                 override fun close() {
                     if (remaining != 0L || contentLength < 0) lease.cancel() else lease.close()
@@ -234,18 +273,19 @@ internal abstract class RemoteVaultStore(private val stagingDirectory: File, tra
     }
 
     final override fun close() {
-        val pending = synchronized(this) {
+        val revocation = VaultRevocation()
+        val (requests, pending) = synchronized(this) {
             if (closed) return
             closed = true
-            connection.authorization.clear()
-            calls.forEach { it.cancel() }
-            leases.toList()
+            revocation.release { connection.authorization.clear() }
+            calls.toList() to leases.toList()
         }
-        var failure: IOException? = null
-        for (resource in pending) try { if (resource is VaultOutputStream) resource.abort() else resource.close() }
-            catch (error: IOException) { failure = error }
-        connection.client.connectionPool.evictAll()
-        failure?.let { throw it }
+        for (call in requests) revocation.release { call.cancel() }
+        for (resource in pending) revocation.release {
+            if (resource is VaultOutputStream) resource.abort() else resource.close()
+        }
+        revocation.release { connection.client.connectionPool.evictAll() }
+        revocation.finish()
     }
 
     private companion object {

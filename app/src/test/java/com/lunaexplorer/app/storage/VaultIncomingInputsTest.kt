@@ -6,6 +6,8 @@ import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.isVaultEntry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -22,6 +24,9 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
@@ -76,11 +81,96 @@ class VaultIncomingInputsTest {
         }
     }
 
+    @Test fun `parallel vault imports overlap without reordering or sharing encrypted cursors`() = runBlocking {
+        val bothReading = CountDownLatch(2)
+        val active = AtomicInteger()
+        val items = (0..4).map { index ->
+            val uri = Uri.parse("content://other.app.share/part$index")
+            shadowOf(app.contentResolver).registerInputStreamSupplier(uri) {
+                object : ByteArrayInputStream(byteArrayOf(index.toByte())) {
+                    init { check(active.incrementAndGet() <= 2) }
+                    override fun read(buffer: ByteArray, off: Int, len: Int): Int {
+                        bothReading.countDown()
+                        check(bothReading.await(5, TimeUnit.SECONDS))
+                        return super.read(buffer, off, len)
+                    }
+                    override fun close() { active.decrementAndGet(); super.close() }
+                }
+            }
+            Entry(incoming.referenceTo(uri), "part$index", false, size = 1)
+        }
+        provider.withQueuedCopies(items, "vault-test", { emptySet() }, parallelism = 2) { sources ->
+            assertEquals(0, active.get())
+            assertEquals(items.size, sources.size)
+            for ((index, source) in sources.withIndex()) {
+                assertEquals(items[index].name, provider.stat(source.ref).name)
+                provider.openRead(source.ref).use { reader ->
+                    assertEquals(index, reader.read())
+                    try {
+                        provider.openRead(source.ref)
+                        throw AssertionError("The same cursor opened twice")
+                    } catch (_: IllegalStateException) { }
+                }
+            }
+        }
+        assertTrue(temporary.root.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test fun `vault lock closes all blocked senders before a drop can be queued`() = runBlocking {
+        val reading = CountDownLatch(2)
+        val closed = CountDownLatch(2)
+        val items = (0..1).map { index ->
+            val uri = Uri.parse("content://other.app.share/part$index")
+            shadowOf(app.contentResolver).registerInputStreamSupplier(uri) {
+                object : ByteArrayInputStream(byteArrayOf(1)) {
+                    override fun read(buffer: ByteArray, off: Int, len: Int): Int {
+                        reading.countDown()
+                        check(closed.await(10, TimeUnit.SECONDS))
+                        return -1
+                    }
+                    override fun close() { closed.countDown(); super.close() }
+                }
+            }
+            Entry(incoming.referenceTo(uri), "part$index", false)
+        }
+        var queued = false
+        val result = async(Dispatchers.IO) {
+            runCatching { provider.withQueuedCopies(items, "vault-test", { emptySet() }, parallelism = 2) { queued = true } }
+        }
+        assertTrue(reading.await(5, TimeUnit.SECONDS))
+        provider.revoke("vault-test")
+        assertTrue(closed.await(5, TimeUnit.SECONDS))
+        assertTrue(result.await().isFailure)
+        assertFalse(queued)
+        assertTrue(temporary.root.listFiles().orEmpty().isEmpty())
+    }
+
+    @Test fun `an expired vault stops an incoming copy before asynchronous cleanup runs`() = runBlocking {
+        val uri = Uri.parse("content://other.app.share/item")
+        val reads = AtomicInteger()
+        shadowOf(app.contentResolver).registerInputStreamSupplier(uri) {
+            object : ByteArrayInputStream(byteArrayOf(1, 2)) {
+                override fun read(buffer: ByteArray, off: Int, len: Int): Int {
+                    reads.incrementAndGet()
+                    unlocked = false
+                    return super.read(buffer, off, minOf(1, len))
+                }
+            }
+        }
+        val entry = Entry(incoming.referenceTo(uri), "item", false)
+        val result = runCatching {
+            provider.withQueuedCopies(listOf(entry), "vault-test", { emptySet() }) { throw AssertionError() }
+        }
+        assertTrue(result.isFailure)
+        assertEquals(1, reads.get())
+        assertTrue(temporary.root.listFiles().orEmpty().isEmpty())
+    }
+
     @Test fun `an incomplete vault batch is never queued and has no plaintext fallback`() {
         val items = listOf(source("good", byteArrayOf(1)), source("short", byteArrayOf(2)).copy(size = 3))
         var queued = false
         assertThrows(IllegalStateException::class.java) {
-            runBlocking { provider.withQueuedCopies(items, "vault-test", { emptySet() }) { queued = true } }
+            runBlocking { provider.withQueuedCopies(items, "vault-test", { emptySet() }, parallelism = 2) { queued = true } }
         }
         assertFalse(queued)
         assertTrue(temporary.root.listFiles().orEmpty().isEmpty())

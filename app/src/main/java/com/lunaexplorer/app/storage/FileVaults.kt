@@ -36,6 +36,17 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+// A vault can lock during a blocking read, after bytes have reached the caller's buffer.
+internal inline fun readVaultBytes(bytes: ByteArray, offset: Int, checkAccess: () -> Unit, read: () -> Int): Int {
+    val count = read()
+    try { checkAccess() }
+    catch (failure: Throwable) {
+        if (count > 0) bytes.fill(0, offset, offset + count)
+        throw failure
+    }
+    return count
+}
+
 interface MountedFileVault : StorageProvider, LocalVaultBacking {
     var accessAllowed: () -> Boolean
     val configName: String?
@@ -110,6 +121,7 @@ class FileVaults internal constructor(
     }
 
     internal fun withinAccessDeadline(): Boolean = elapsedMillis() < deadline
+    internal fun allowsAccess(id: String): Boolean = id in unlocked.value && withinAccessDeadline()
 
     private fun beforeDeadline(): Boolean {
         if (withinAccessDeadline()) return true
@@ -307,6 +319,12 @@ class FileVaults internal constructor(
     }
     internal suspend fun lunaCryptDetails(id: String) = checkNotNull(mounted(id) as? LunaCryptStorageProvider).details()
 
+    // Cache or alarm failures must not prevent revoking handles and queued inputs.
+    private inline fun duringLock(action: () -> Unit) {
+        try { action() }
+        catch (_: Exception) { timeoutMessage.value = "Vault locked. Check the operation queue." }
+    }
+
     private fun close(id: String?, timedOut: Boolean): Job? {
         val closing = synchronized(volumes) {
             if (id == null) generation++
@@ -319,8 +337,8 @@ class FileVaults internal constructor(
                 val ids = selected.values.map { it.id }.toSet()
                 _screenshotExceptions.value -= ids
                 _unlocked.value -= ids
-                if (ids.isNotEmpty()) clearThumbnails(ids)
-                if (!timedOut && ids.isNotEmpty() && deadline != Long.MAX_VALUE) {
+                if (ids.isNotEmpty()) duringLock { clearThumbnails(ids) }
+                if (!timedOut && ids.isNotEmpty() && deadline != Long.MAX_VALUE) duringLock {
                     if (_unlocked.value.isEmpty()) alarm?.cancel() else alarm?.schedule(deadline, _unlocked.value)
                 }
             }

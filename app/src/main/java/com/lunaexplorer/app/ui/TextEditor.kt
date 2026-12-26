@@ -43,8 +43,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.app.model.SyntaxScheme
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.isVaultEntry
@@ -112,12 +110,11 @@ internal fun TextEditorScreen(
         else fieldLayout?.let { it.getLineStart(it.getLineForVerticalPosition(vertical.value.toFloat())) } ?: 0
     }
 
-    Dialog(onDismissRequest = { if (find.open) find.hide() else requestClose() },
-        properties = DialogProperties(usePlatformDefaultWidth = false,
-            securePolicy = LocalVaultScreenshots.current.dialog(vaultId))) {
+    FullScreenDialog(onDismissRequest = { if (find.open) find.hide() else requestClose() },
+        securePolicy = LocalVaultScreenshots.current.dialog(vaultId)) {
         PrivateVaultContent(vaultContent) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 if (vaultId != null) VaultViewerLabel(vaultId)
                 ViewerBar(session.title, ::requestClose, entry = file, viewModel = viewModel,
                     // Renaming/deleting the file while its draft is open would invalidate the save.
@@ -260,7 +257,6 @@ internal fun TextEditorScreen(
                         }
                     }
                 }
-                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.ime.union(WindowInsets.navigationBars)))
             }
         }
         if (confirmExit) {
@@ -297,7 +293,7 @@ private fun FindRow(find: TextFinder, anchor: () -> Int) {
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))) {
+        Column(Modifier.fillMaxWidth()) {
             Row(Modifier.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                 BasicTextField(
                     value = find.query,

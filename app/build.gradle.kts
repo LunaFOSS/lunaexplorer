@@ -33,8 +33,8 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 33
-        versionName = "1.21.0"
+        versionCode = 34
+        versionName = "1.22.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake {
             arguments += "-DLUNA_ASS_SOURCE_CACHE=${layout.buildDirectory.dir("ass-sources").get().asFile.absolutePath}"
@@ -312,6 +312,7 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
             "list" to "(JLjava/lang/String;)[$lunaCryptEntry", "mkdir" to "(JLjava/lang/String;)V",
             "addFile" to "(JLjava/lang/String;JLjava/io/InputStream;)V", "move" to "(JLjava/lang/String;Ljava/lang/String;)V",
             "remove" to "(JLjava/lang/String;)V", "availableBytes" to "(J)J", "openReader" to "(JLjava/lang/String;)J",
+            "removeMany" to "(J[CIJ)V",
             "readerRead" to "(JJ[BII)I", "closeReader" to "(J)V", "publish" to "(JLjava/lang/String;JLjava/lang/String;J)V",
         )
         require(lunaCryptMethods.all { (name, sig) ->

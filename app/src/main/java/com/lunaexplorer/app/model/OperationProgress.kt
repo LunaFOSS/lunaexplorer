@@ -18,6 +18,10 @@ data class OperationProgress(
     val steps: Int = 0,
     val counts: OperationCounts? = null,
     val itemsPerSecond: Double? = null,
+    val cleanup: Boolean = false,
+    val activeFiles: Int = 1,
+    /** Use a phase's byte counts for its bar without announcing a private file's size. */
+    val aggregateVolume: Boolean = false,
 ) {
     private val knownSize = totalBytes?.takeIf { it > 0 && bytes != null && bytes in 0..it }
     private val knownCount = counts?.total?.takeIf { it > 0 }
@@ -35,12 +39,13 @@ data class OperationProgress(
     val secondsLeft: Long? get() {
         if (knownCount != null && counts != null && counts.completed < knownCount && itemsPerSecond != null && itemsPerSecond > 0)
             return ceil((knownCount - counts.completed) / itemsPerSecond).toLong()
-        if (knownSize == null || bytes == null || bytesPerSecond == null || bytesPerSecond <= 0 || bytes >= knownSize) return null
+        if (activeFiles > 1 || knownSize == null || bytes == null || bytesPerSecond == null || bytesPerSecond <= 0 || bytes >= knownSize) return null
         return ceil((knownSize - bytes).toDouble() / bytesPerSecond).toLong()
     }
 
     val position: String get() = listOfNotNull(
         if (step > 0 && steps > 0) "Step $step/$steps" else null,
+        if (activeFiles > 1) "$activeFiles active" else null,
         when {
             archive && totalItems > 0 -> "$completedItems/$totalItems entries"
             archive && completedItems > 0 -> if (completedItems == 1) "1 entry" else "$completedItems entries"
@@ -51,8 +56,8 @@ data class OperationProgress(
     ).joinToString(" · ")
 
     val volume: String? get() = when {
-        knownSize != null && bytes != null -> "${formatByteCount(bytes)} / ${formatByteCount(knownSize)}"
-        bytes != null && bytes > 0 -> formatByteCount(bytes)
+        !aggregateVolume && knownSize != null && bytes != null -> "${formatByteCount(bytes)} / ${formatByteCount(knownSize)}"
+        !aggregateVolume && bytes != null && bytes > 0 -> formatByteCount(bytes)
         transferred > 0 -> "${formatByteCount(transferred)} processed"
         else -> null
     }
@@ -71,6 +76,7 @@ data class OperationProgress(
         counts == null -> phase
         knownCount != null -> "$phase · ${counts.completed}/$knownCount ${if (knownCount == 1) "item" else "items"}"
         counts.files -> "$phase · ${counts.completed} ${if (counts.completed == 1) "file" else "files"} done"
+        cleanup -> "$phase · ${counts.completed} removed"
         else -> "$phase · ${counts.completed} found"
     }
     val heading: String get() = listOf(activity, position).filter(String::isNotEmpty).joinToString(" · ")

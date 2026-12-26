@@ -8,7 +8,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.core.Capability
@@ -67,9 +66,9 @@ private fun HiddenVersionsDialog(
         return
     }
 
-    Dialog(onDismissRequest = onDismiss, properties = vaultDialogProperties(usePlatformDefaultWidth = false)) {
+    FullScreenDialog(onDismissRequest = onDismiss) {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 ToolBar("Recover hidden files", onDismiss)
                 if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
                 FastLazyColumn(Modifier.weight(1f).fillMaxWidth()) {
@@ -139,9 +138,9 @@ private fun FileVersionsDialog(
             if (selected == null) onDismiss() else restoring = null
         }
     }
-    Dialog(onDismissRequest = dismiss, properties = vaultDialogProperties(usePlatformDefaultWidth = false)) {
+    FullScreenDialog(onDismissRequest = dismiss) {
         Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 ToolBar("Version history", dismiss)
                 Text(title, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
                 if (currentHistory == null && loadError == null) LinearProgressIndicator(Modifier.fillMaxWidth())

@@ -2,6 +2,7 @@ package com.lunaexplorer.app.storage.transfer
 
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.OperationControl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.isActive
 import java.io.Closeable
@@ -11,11 +12,55 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.CoroutineContext
 
+// The lease cannot interrupt a peer that has not finished its handshake yet. Stop watching
+// before handing the session to the pool, so a late cancellation can't close a new borrower's socket.
+internal fun openTransferConnection(
+    interrupt: () -> Unit, cleanup: () -> Unit = interrupt, open: () -> TransferClient,
+): TransferClient {
+    val control = OperationControl.current
+    val opening = AtomicBoolean(true)
+    val registration = control?.onCancelIo { if (opening.compareAndSet(true, false)) interrupt() }
+    try {
+        if (control?.cancelled == true) throw CancellationException("Connection cancelled")
+        val client = open()
+        opening.set(false)
+        if (control?.cancelled == true) throw CancellationException("Connection cancelled")
+        return client
+    } catch (error: Exception) {
+        try { cleanup() } catch (closing: Exception) { if (closing !== error) error.addSuppressed(closing) }
+        if (control?.cancelled == true) throw CancellationException("Connection cancelled")
+        throw error
+    } finally {
+        opening.set(false)
+        registration?.close()
+    }
+}
+
+// A probe or lookup can share its lease with later mutations. Even callbacks already
+// dispatched to an I/O worker must become harmless before the next command starts.
+internal inline fun <T> transferLookup(crossinline interrupt: () -> Unit, read: () -> T): T {
+    val control = OperationControl.current ?: return read()
+    if (control.cancelled) throw CancellationException("Lookup cancelled")
+    val pending = AtomicBoolean(true)
+    val registration = control.onCancelIo { if (pending.compareAndSet(true, false)) interrupt() }
+    val result = try {
+        read()
+    } catch (error: Exception) {
+        if (control.cancelled) throw CancellationException("Lookup cancelled")
+        throw error
+    } finally {
+        pending.set(false)
+        registration.close()
+    }
+    if (control.cancelled) throw CancellationException("Lookup cancelled")
+    return result
+}
+
 internal class TransferConnections(
     private val connector: TransferConnector,
     private val credentials: (TransferAccount) -> TransferCredentials,
-    private val reusable: Boolean,
     private val idleMillis: Long = 60_000,
+    private val validateAfterMillis: Long = 2_000,
 ) {
     private val lock = Any()
     private val sessions = mutableSetOf<Session>()
@@ -24,6 +69,7 @@ internal class TransferConnections(
 
     fun acquire(account: TransferAccount, caller: CoroutineContext): Lease {
         val generation = synchronized(lock) { generations[account.id] ?: 0 }
+        val login = credentials(account)
         while (true) {
             val session = synchronized(lock) {
                 idle.firstOrNull { it.account == account }?.also {
@@ -32,7 +78,15 @@ internal class TransferConnections(
                     it.expiry = null
                 }
             } ?: break
-            if (healthy(session)) {
+            val ready = try {
+                if (System.nanoTime() - session.idleSince < TimeUnit.MILLISECONDS.toNanos(validateAfterMillis))
+                    healthy(session)
+                else transferLookup({ close(session, abort = true) }) { healthy(session, afterIdle = true) }
+            } catch (cancelled: CancellationException) {
+                close(session, abort = true)
+                throw cancelled
+            }
+            if (ready) {
                 val accepted = synchronized(lock) {
                     session in sessions && (generations[account.id] ?: 0) == generation
                 }
@@ -40,7 +94,7 @@ internal class TransferConnections(
             }
             close(session)
         }
-        val session = Session(account, connector.connect(account, credentials(account)))
+        val session = Session(account, connector.connect(account, login))
         val accepted = synchronized(lock) {
             if ((generations[account.id] ?: 0) != generation) false else { sessions.add(session); true }
         }
@@ -60,10 +114,11 @@ internal class TransferConnections(
     }
 
     private fun release(session: Session) {
-        if (!reusable || !healthy(session)) { close(session); return }
+        if (!healthy(session)) { close(session); return }
         val retained = synchronized(lock) {
             if (session !in sessions || idle.size >= 4) false else {
                 idle.addLast(session)
+                session.idleSince = System.nanoTime()
                 val epoch = ++session.idleEpoch
                 session.expiry = reaper.schedule({ expire(session, epoch) }, idleMillis, TimeUnit.MILLISECONDS)
                 true
@@ -77,9 +132,9 @@ internal class TransferConnections(
         if (removed) closeClient(session.client)
     }
 
-    private fun close(session: Session) {
+    private fun close(session: Session, abort: Boolean = false) {
         val removed = synchronized(lock) { remove(session) }
-        if (removed) closeClient(session.client)
+        if (removed) closeClient(session.client, abort)
     }
 
     private fun remove(session: Session): Boolean {
@@ -89,8 +144,8 @@ internal class TransferConnections(
         return sessions.remove(session)
     }
 
-    private fun healthy(session: Session) = try {
-        session.client.alive()
+    private fun healthy(session: Session, afterIdle: Boolean = false) = try {
+        if (afterIdle) session.client.checkAfterIdle() else session.client.alive()
     } catch (cancelled: CancellationException) {
         close(session)
         throw cancelled
@@ -100,14 +155,24 @@ internal class TransferConnections(
 
     internal class Session(val account: TransferAccount, val client: TransferClient) {
         var expiry: ScheduledFuture<*>? = null
+        var idleSince = 0L
         var idleEpoch = 0L
     }
 
     inner class Lease internal constructor(private val session: Session, private val caller: CoroutineContext) : TransferClient by session.client {
         private val returned = AtomicBoolean()
+        private var cancellation: AutoCloseable? = null
+
+        fun cancelWithTransfer() {
+            cancellation = OperationControl.current?.onCancelIo { discard() }
+            if (returned.get()) cancellation?.close()
+        }
 
         fun discard() {
-            if (returned.compareAndSet(false, true)) close(session)
+            if (returned.compareAndSet(false, true)) {
+                cancellation?.close()
+                close(session, abort = true)
+            }
         }
 
         fun closeAfter(resource: Closeable) {
@@ -119,7 +184,9 @@ internal class TransferConnections(
 
         override fun close() {
             if (returned.compareAndSet(false, true)) {
-                if (caller.isActive) release(session) else close(session)
+                cancellation?.close()
+                if (caller.isActive && caller[OperationControl]?.cancelled != true) release(session)
+                else close(session, abort = true)
             }
         }
     }
@@ -129,8 +196,9 @@ internal class TransferConnections(
             Thread(runnable, "Transfer idle connections").apply { isDaemon = true }
         }.apply { removeOnCancelPolicy = true }
 
-        fun closeClient(client: TransferClient) {
-            try { client.close() } catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
+        fun closeClient(client: TransferClient, abort: Boolean = false) {
+            try { if (abort) client.abort() else client.close() }
+            catch (cancelled: CancellationException) { throw cancelled } catch (_: Exception) { }
         }
     }
 }

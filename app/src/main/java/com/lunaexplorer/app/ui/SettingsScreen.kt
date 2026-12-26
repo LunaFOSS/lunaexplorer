@@ -16,8 +16,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.storage.b2.B2Account
@@ -126,13 +124,11 @@ internal fun SettingsScreen(
         (virtualFolderVault || state.virtualFolders.sources.any { it.ref.isVaultEntry } ||
             state.virtualFolders.folders.any { it.vaultRefs.isNotEmpty() })
     ProtectDialogOverview(protectWindow)
-    val properties = if (protectWindow) DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)
-        else vaultDialogProperties(usePlatformDefaultWidth = false)
-    Dialog(onDismissRequest = leave, properties = properties, content = vaultDialogContent(if (protectWindow) true else null) {
-        ThemeSystemBars()
+    val policy = if (protectWindow) SecureFlagPolicy.SecureOn else LocalVaultWindowPolicy.current
+    FullScreenDialog(onDismissRequest = leave, securePolicy = policy, content = vaultDialogContent(if (protectWindow) true else null) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Box(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+            Column(Modifier.fillMaxSize()) {
                 Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     ToolIcon(Icons.AutoMirrored.Outlined.ArrowBack, "Back", onClick = leave)
                     if (searching) SettingsSearchField(query, Modifier.weight(1f)) { query = it }
@@ -259,7 +255,6 @@ internal fun SettingsScreen(
                     }
                 }
                 BackHandler(enabled = searching, onBack = leave)
-                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
 
                 if (!searching && location.detail == SettingsDetail.LICENSES) OpenSourceLicenses(leave)
                 if (!searching && location.detail == SettingsDetail.FOLDERS) {
@@ -321,7 +316,7 @@ internal fun SettingsScreen(
                     )
                 }
             }
-            SnackbarHost(messages, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+            SnackbarHost(messages, Modifier.align(Alignment.BottomCenter))
             }
         }
     })

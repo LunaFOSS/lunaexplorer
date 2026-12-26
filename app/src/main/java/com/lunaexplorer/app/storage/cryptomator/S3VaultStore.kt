@@ -30,6 +30,7 @@ internal class S3VaultStore(base: HttpUrl, region: String, bucket: String, prefi
     private val bucketUrl = base.newBuilder().addEncodedPathSegment(encodeS3(bucket)).build()
     private val folder = if (prefix.isEmpty() || prefix.endsWith('/')) prefix else "$prefix/"
     override val movable = true
+    override val parallelFiles = true
     override val movableDirectories = false
 
     private fun key(path: String): String {

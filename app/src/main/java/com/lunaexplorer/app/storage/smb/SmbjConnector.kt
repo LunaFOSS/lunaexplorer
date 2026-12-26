@@ -1,5 +1,7 @@
 package com.lunaexplorer.app.storage.smb
 
+import com.lunaexplorer.core.AbortableOutput
+
 import com.hierynomus.msdtyp.AccessMask
 import com.hierynomus.msdtyp.FileTime
 import com.hierynomus.mserref.NtStatus
@@ -280,6 +282,7 @@ class SmbjConnector : SmbConnector {
             object : SmbReader {
                 override fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int =
                     onTree("read") { file.read(into, offset, at, length) }
+                override fun abort() { runCatching { file.closeNoWait() } }
                 override fun close() { runCatching { file.close() } }
             }
         }
@@ -289,10 +292,12 @@ class SmbjConnector : SmbConnector {
                 SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OVERWRITE,
                 EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE))
             val stream = file.outputStream
-            object : OutputStream() {
+            object : OutputStream(), AbortableOutput {
                 override fun write(b: Int) = onTree("write") { stream.write(b) }
                 override fun write(b: ByteArray, off: Int, len: Int) = onTree("write") { stream.write(b, off, len) }
                 override fun flush() = onTree("write") { stream.flush() }
+                // Closing the buffered stream first would still send pending bytes after cancellation.
+                override fun abort() = onTree("write") { file.closeNoWait() }
                 override fun close() = onTree("write") { try { stream.close() } finally { file.close() } }
             }
         }

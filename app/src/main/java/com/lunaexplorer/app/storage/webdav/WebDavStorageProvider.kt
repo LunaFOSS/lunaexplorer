@@ -3,20 +3,26 @@ package com.lunaexplorer.app.storage.webdav
 import com.lunaexplorer.app.storage.NetworkDocumentRoot
 import com.lunaexplorer.app.storage.cryptomator.WebDavCertificate
 import com.lunaexplorer.app.storage.cryptomator.WebDavCertificateException
+import com.lunaexplorer.app.storage.cryptomator.readHttpChunk
 import com.lunaexplorer.app.storage.cryptomator.validSegment
 import com.lunaexplorer.app.storage.cryptomator.webDavHttpClient
+import com.lunaexplorer.app.storage.storageHost
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.RootKind
+import com.lunaexplorer.core.StorageConcurrency
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageFailureDetail
 import com.lunaexplorer.core.StorageHttpMethod
+import com.lunaexplorer.core.StorageKind
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -27,6 +33,7 @@ import java.security.cert.CertificateException
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLPeerUnverifiedException
 import kotlin.coroutines.resumeWithException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -60,6 +67,11 @@ internal class WebDavStorageProvider(
     private val certificateFor: (origin: String) -> WebDavCertificate? = { null },
 ) : StorageProvider {
     override val id = "webdav"
+    override fun concurrency(ref: NodeRef): StorageConcurrency? {
+        val item = try { place(ref) } catch (_: StorageException) { return null }
+        return StorageConcurrency(storageHost(item.folder.host), StorageKind.NETWORK, item.parts, read = true,
+            namespace = "webdav:${item.account.id}")
+    }
     override val features = setOf(Feature.STABLE_KEYS, Feature.NETWORK)
     private val client = transport.newBuilder().followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
     private val approvedClients = mutableMapOf<String, ApprovedClient>()
@@ -134,9 +146,19 @@ internal class WebDavStorageProvider(
         val item = place(ref)
         if (item.parts.isEmpty()) fail(StorageError.UNSUPPORTED, "A folder cannot be downloaded as a file")
         val request = request(item, item.url, savedLogin(item.account)).get().build()
-        return execute(connectionFor(item.folder), request, release = InputStream::close) { response ->
+        val operation = OperationControl.current
+        return execute(connectionFor(item.folder), request, release = InputStream::close) { response, registration ->
             if (response.code != 200) failHttp("GET", response.code)
-            response.body!!.byteStream()
+            val stream = response.body!!.byteStream()
+            object : FilterInputStream(stream) {
+                override fun read() = operation.readHttpChunk { stream.read() }
+                override fun read(buffer: ByteArray, off: Int, len: Int) =
+                    operation.readHttpChunk { stream.read(buffer, off, len) }
+
+                override fun close() {
+                    try { super.close() } finally { registration?.close() }
+                }
+            }
         }
     }
 
@@ -155,7 +177,7 @@ internal class WebDavStorageProvider(
         while (true) {
             val request = request(item, url, login).method("PROPFIND", PROPERTIES)
                 .header("Depth", if (children) "1" else "0").build()
-            val result = execute(transport, request) { response ->
+            val result = execute(transport, request) { response, _ ->
                 response.use {
                     when (it.code) {
                         404 -> return@use PropertiesResult.Missing
@@ -206,23 +228,38 @@ internal class WebDavStorageProvider(
         }
     }
 
-    private suspend fun <T> execute(connection: OkHttpClient, request: Request, release: (T) -> Unit = {},
-        parse: (Response) -> T): T =
+    // PROPFIND consumes the response here. GET hands the cancellation registration to the open stream.
+    private suspend fun <T> execute(connection: OkHttpClient, request: Request, release: ((T) -> Unit)? = null,
+        parse: (Response, AutoCloseable?) -> T): T =
         suspendCancellableCoroutine { continuation ->
+            val operation = continuation.context[OperationControl]
+            if (operation?.cancelled == true) {
+                continuation.cancel(CancellationException("Operation cancelled"))
+                return@suspendCancellableCoroutine
+            }
             val call = connection.newCall(request)
-            continuation.invokeOnCancellation { call.cancel() }
+            val registration = operation?.onCancelIo(call::cancel)
+            continuation.invokeOnCancellation {
+                if (operation?.cancelled != true) call.cancel()
+                registration?.close()
+            }
+            fun failed(error: Exception) {
+                registration?.close()
+                continuation.resumeWithException(if (operation?.cancelled == true)
+                    CancellationException("Operation cancelled") else error.webDavError())
+            }
             call.enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    continuation.resumeWithException(e.webDavError())
-                }
+                override fun onFailure(call: Call, e: IOException) = failed(e)
 
                 override fun onResponse(call: Call, response: Response) {
                     try {
-                        val value = parse(response)
-                        continuation.resume(value) { _, abandoned, _ -> release(abandoned) }
+                        if (operation?.cancelled == true) throw CancellationException("Operation cancelled")
+                        val value = parse(response, registration)
+                        if (release == null) registration?.close()
+                        continuation.resume(value) { _, abandoned, _ -> release?.invoke(abandoned) }
                     } catch (error: Exception) {
                         response.close()
-                        continuation.resumeWithException(error.webDavError())
+                        failed(error)
                     }
                 }
             })

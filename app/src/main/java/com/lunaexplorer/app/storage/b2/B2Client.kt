@@ -3,6 +3,7 @@ package com.lunaexplorer.app.storage.b2
 import com.lunaexplorer.app.storage.RemoteFailure
 import com.lunaexplorer.app.storage.RemoteReader
 import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.OperationControl
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
@@ -35,8 +36,13 @@ data class B2Auth(
 
 data class B2BucketInfo(val id: String, val name: String)
 
-class B2UploadSource(val length: Long, val sha1: String?, val open: () -> InputStream) {
-    constructor(file: File) : this(file.length(), null, { file.inputStream() })
+class B2UploadSource(
+    val length: Long, val sha1: String?,
+    // SDK worker threads are outside the operation's coroutine context.
+    internal val control: OperationControl? = OperationControl.current,
+    val open: () -> InputStream,
+) {
+    constructor(file: File) : this(file.length(), null, OperationControl.current, { file.inputStream() })
 }
 
 // B2 keys are whole object names; delimiters produce common prefixes separately from objects.
@@ -75,6 +81,7 @@ interface B2Bucket {
     fun cancelLarge(largeFileId: String)
     /** Server-side copy within the account; no bytes reach the device. */
     fun copy(from: B2Item, toKey: String): B2Item
+    fun copy(from: B2Item, toKey: String, maxWorkers: Int): B2Item = copy(from, toKey)
     fun delete(version: B2Version)
     /** Writes a hide marker: [key] stops being listed and its versions stay stored. */
     fun hide(key: String)

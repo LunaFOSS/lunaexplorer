@@ -67,8 +67,8 @@ internal data class VaultScreenshots(
             is Overlay.CompareFolders -> blocks(overlay.left) || blocks(overlay.right)
             is Overlay.Terminal -> blocks(overlay.directory) || overlay.entries.any { blocks(it.ref) }
             Overlay.Queue -> state.operations.any { job ->
-                // An expired vault reference in the journal is only an opaque session ID.
-                job.conflicts.any { blocks(it.ref) } || job.artifacts.any { it.provider in unlockedVaults && blocks(it) }
+                job.conflictVaults.any { it != allowed } || job.conflicts.any { blocks(it.ref) } ||
+                    job.artifacts.any { it.provider in unlockedVaults && blocks(it) }
             }
             is Overlay.Overwrite -> overlay.inVault
             is Overlay.Drop -> blocks(overlay.destination) || overlay.entries.any { blocks(it.ref) }

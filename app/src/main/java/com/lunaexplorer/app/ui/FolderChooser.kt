@@ -8,17 +8,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -68,8 +65,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.model.Bookmark
 import com.lunaexplorer.app.model.Destination
@@ -397,11 +392,11 @@ private fun FolderChooserContent(
     }
 
     val up = { if (naming) naming = false else if (trail.isEmpty()) onDismiss() else trail = trail.dropLast(1) }
-    Dialog(onDismissRequest = up, properties = DialogProperties(usePlatformDefaultWidth = false,
+    FullScreenDialog(onDismissRequest = up,
         securePolicy = if (localVault || localContainer) SecureFlagPolicy.SecureOn
-            else LocalVaultScreenshots.current.dialog(here?.takeIf { it.isVaultEntry }?.provider))) {
+            else LocalVaultScreenshots.current.dialog(here?.takeIf { it.isVaultEntry }?.provider)) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 if (here?.isVaultEntry == true) VaultViewerLabel(here.provider)
                 Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                     ToolIcon(Icons.AutoMirrored.Outlined.ArrowBack, if (trail.isEmpty()) "Back" else "Up", onClick = up)
@@ -600,7 +595,6 @@ private fun FolderChooserContent(
                             else -> "Folder unavailable"
                         }) }
                 }
-                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
         }
     }

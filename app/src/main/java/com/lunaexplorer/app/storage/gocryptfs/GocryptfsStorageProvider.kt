@@ -7,7 +7,11 @@ import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.app.storage.MountedFileVault
 import com.lunaexplorer.app.storage.VaultKind
+import com.lunaexplorer.app.storage.openRemoteHandle
+import com.lunaexplorer.app.storage.readVaultBytes
+import com.lunaexplorer.core.AbortableOutput
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageCall
@@ -17,6 +21,9 @@ import com.lunaexplorer.core.StorageFailureDetail
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
+import com.lunaexplorer.core.StorageConcurrency
+import com.lunaexplorer.core.StorageKind
+import java.io.Closeable
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -28,7 +35,12 @@ import java.nio.channels.NonWritableChannelException
 import java.nio.channels.SeekableByteChannel
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.flow
@@ -50,7 +62,11 @@ class GocryptfsStorageProvider : MountedFileVault, CheckedDeletion {
     override val acceptsOperations: Boolean get() = backingDirectory != null && accessAllowed()
     private var fileRename: Boolean? = null
     private var folderRename: Boolean? = null
-    private val guard = Any()
+    // File data uses independently locked native handles. Mount lifetime, the handle
+    // table and name mutations stay exclusive, with waiting lock requests taking priority.
+    private val guard = ReentrantReadWriteLock(true)
+    override fun concurrency(ref: NodeRef) = StorageConcurrency(vaultSettingsId ?: id,
+        StorageKind.VAULT, null, read = true, write = true)
     private val root = NodeRef(id, "root")
     private val refByPath = mutableMapOf<String, NodeRef>()
     private val pathByKey = mutableMapOf<String, String>()
@@ -60,7 +76,7 @@ class GocryptfsStorageProvider : MountedFileVault, CheckedDeletion {
 
     suspend fun unlock(directory: File, password: ByteArray, create: Boolean = false): NodeRef = try {
         withContext(Dispatchers.IO) {
-            synchronized(guard) {
+            guard.write {
                 check(!used)
                 val dir = directory.canonicalFile
                 if (!dir.isDirectory) fail(StorageError.NOT_FOUND, "Vault folder unavailable")
@@ -90,8 +106,8 @@ class GocryptfsStorageProvider : MountedFileVault, CheckedDeletion {
         lockAll()
     }
 
-    override suspend fun lockAll() = withContext(Dispatchers.IO) {
-        synchronized(guard) {
+    override suspend fun lockAll() = withContext(NonCancellable + Dispatchers.IO) {
+        guard.write {
             rememberedTitle = null
             if (mount != 0L) {
                 handles.keys.forEach { NativeVolume.close(it, false) }
@@ -109,12 +125,41 @@ class GocryptfsStorageProvider : MountedFileVault, CheckedDeletion {
     override suspend fun roots(): List<StorageRoot> =
         if (acceptsOperations) listOf(StorageRoot(root, vaultTitle)) else emptyList()
 
-    private inline fun <T> access(block: () -> T): T = synchronized(guard) {
+    private fun checkAccess() {
         if (mount == 0L || !accessAllowed()) fail(StorageError.DISCONNECTED, "Vault locked")
+    }
+
+    private inline fun <T> access(block: () -> T): T = guard.write {
+        checkAccess()
         block()
     }
 
-    private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { access(block) }
+    private inline fun <T> dataAccess(block: () -> T): T = guard.read {
+        checkAccess()
+        block()
+    }
+
+    private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) {
+        access {
+            val result = block()
+            try { checkAccess() }
+            catch (failure: Throwable) {
+                when (result) {
+                    is AbortableOutput -> result.abort()
+                    is Closeable -> result.close()
+                    is ByteArray -> result.fill(0)
+                }
+                throw failure
+            }
+            result
+        }
+    }
+
+    private suspend fun <T : Closeable> openResource(block: () -> T): T = openRemoteHandle { io(block) }
+
+    private fun OperationControl?.checkTransfer() {
+        if (this?.cancelled == true) throw CancellationException("Vault transfer cancelled")
+    }
 
     internal suspend fun verifyPassword(password: ByteArray) {
         try {
@@ -241,6 +286,10 @@ class GocryptfsStorageProvider : MountedFileVault, CheckedDeletion {
         validateName(name)
         val dest = childPath(parent, name)
         if (dest == source) return entry(source)
+        if (handles.values.any { ref ->
+                val file = ref?.let(::path) ?: return@any false
+                file == source || file == dest || file.startsWith("$source/") || file.startsWith("$dest/")
+            }) throw StorageException(StorageError.CONFLICT, "Vault file is being written", detail = StorageFailureDetail.Delete.BUSY)
         val directory = entry(source).directory
         if (directory && (parent == source || parent.startsWith("$source/"))) {
             fail(StorageError.CONFLICT, "Cannot move a folder into itself")
@@ -291,24 +340,20 @@ class GocryptfsStorageProvider : MountedFileVault, CheckedDeletion {
         return h to size[0]
     }
 
-    private fun close(handle: Long) = synchronized(guard) {
-        if (handle in handles) checked(NativeVolume.close(handle, handles.remove(handle) != null), StorageCall.CLOSE)
+    private fun close(handle: Long, sync: Boolean = true) = guard.write {
+        if (handle in handles) checked(NativeVolume.close(handle, handles.remove(handle) != null && sync), StorageCall.CLOSE)
         Unit
     }
 
-    private fun transfer(handle: Long, bytes: ByteArray, off: Int, count: Int, offset: Long, write: Boolean): Int = access {
-        if (handle !in handles) throw ClosedChannelException()
-        checked(NativeVolume.transfer(handle, bytes, off, count, offset, write),
-            if (write) StorageCall.WRITE else StorageCall.READ).toInt()
-    }
-
-    override suspend fun openChannel(ref: NodeRef): SeekableByteChannel = io {
+    override suspend fun openChannel(ref: NodeRef): SeekableByteChannel = openResource {
+        val operation = OperationControl.current
+        operation.checkTransfer()
         val (h, size) = open(ref, false)
         object : SeekableByteChannel {
             private var at = 0L
             private var open = true
-            override fun isOpen(): Boolean = synchronized(guard) { open && h in handles && accessAllowed() }
-            override fun close() { synchronized(guard) { open = false; close(h) } }
+            override fun isOpen(): Boolean = guard.write { open && h in handles && accessAllowed() }
+            override fun close() { guard.write { open = false; close(h) } }
             override fun size(): Long = access { checkOpen(); size }
             override fun position(): Long = access { checkOpen(); at }
             override fun position(newPosition: Long): SeekableByteChannel = access {
@@ -319,45 +364,67 @@ class GocryptfsStorageProvider : MountedFileVault, CheckedDeletion {
             }
             override fun truncate(size: Long): SeekableByteChannel = throw NonWritableChannelException()
             override fun write(src: ByteBuffer): Int = throw NonWritableChannelException()
-            override fun read(dst: ByteBuffer): Int = access {
+            @Synchronized override fun read(dst: ByteBuffer): Int = dataAccess {
                 checkOpen()
-                if (!dst.hasRemaining()) return@access 0
-                if (at >= size) return@access -1
+                if (!dst.hasRemaining()) return@dataAccess 0
+                if (at >= size) return@dataAccess -1
+                if (dst.isReadOnly) throw java.nio.ReadOnlyBufferException()
                 val n = minOf(dst.remaining().toLong(), BLOCK.toLong(), size - at).toInt()
-                val count = if (dst.hasArray() && !dst.isReadOnly) {
-                    val read = transfer(h, dst.array(), dst.arrayOffset() + dst.position(), n, at, false)
+                fun readInto(bytes: ByteArray, offset: Int) = readVaultBytes(bytes, offset, {
+                    checkAccess()
+                    operation.checkTransfer()
+                }) {
+                    checked(NativeVolume.transfer(h, bytes, offset, n, at, false), StorageCall.READ).toInt()
+                }
+                val count = if (dst.hasArray()) {
+                    val read = readInto(dst.array(), dst.arrayOffset() + dst.position())
                     dst.position(dst.position() + read)
                     read
                 } else {
                     val buf = ByteArray(n)
-                    try { transfer(h, buf, 0, n, at, false).also { dst.put(buf, 0, it) } } finally { buf.fill(0) }
+                    try { readInto(buf, 0).also { dst.put(buf, 0, it) } } finally { buf.fill(0) }
                 }
                 if (count == 0) fail(StorageError.IO, "Vault file changed while reading")
                 at += count
                 count
             }
-            private fun checkOpen() { if (!open || h !in handles) throw ClosedChannelException() }
+            private fun checkOpen() {
+                if (!open || h !in handles) throw ClosedChannelException()
+                operation.checkTransfer()
+            }
         }
     }
 
     override suspend fun openRead(ref: NodeRef): InputStream = Channels.newInputStream(openChannel(ref))
 
-    override suspend fun openWrite(ref: NodeRef): OutputStream = io {
+    override suspend fun openWrite(ref: NodeRef): OutputStream = openResource {
+        val operation = OperationControl.current
+        operation.checkTransfer()
         val (h, _) = open(ref, true)
-        object : OutputStream() {
+        object : OutputStream(), AbortableOutput {
             private var at = 0L
-            override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
-            override fun write(b: ByteArray, off: Int, len: Int) {
+            override fun write(b: Int) {
+                val byte = byteArrayOf(b.toByte())
+                try { write(byte, 0, 1) } finally { byte.fill(0) }
+            }
+            @Synchronized override fun write(b: ByteArray, off: Int, len: Int) {
                 require(off >= 0 && len >= 0 && off <= b.size - len)
                 var done = 0
                 while (done < len) {
-                    val count = transfer(h, b, off + done, minOf(BLOCK, len - done), at, true)
+                    operation.checkTransfer()
+                    val count = dataAccess {
+                        if (h !in handles) throw ClosedChannelException()
+                        val n = minOf(BLOCK, len - done)
+                        checked(NativeVolume.transfer(h, b, off + done, n, at, true), StorageCall.WRITE)
+                            .toInt().also { checkAccess() }
+                    }
                     if (count <= 0) fail(StorageError.IO, "Cannot write vault file")
                     done += count
                     at += count
                 }
             }
             override fun close() = close(h)
+            override fun abort() = close(h, sync = false)
         }
     }
 

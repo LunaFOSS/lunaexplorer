@@ -20,6 +20,33 @@ import org.junit.rules.TemporaryFolder
 class LocalStorageProviderTest {
     @get:Rule val temporary = TemporaryFolder()
 
+    @Test fun `checked local removal fails closed on a changed sibling`() = runTest {
+        val folder = temporary.newFolder()
+        val provider = LocalStorageProvider(confined("workspace", folder))
+        val root = provider.root("workspace")
+        val stale = provider.create(root, "stale", false)
+        val original = provider.create(root, "original", false)
+        folder.resolve("stale").writeText("new content")
+        assertTrue(provider.concurrency(root)?.delete == true)
+        expectStorageError(StorageError.CONFLICT) { provider.deleteChecked(stale) }
+        provider.deleteChecked(original)
+        assertEquals("new content", folder.resolve("stale").readText())
+        assertFalse(folder.resolve("original").exists())
+    }
+
+    @Test fun `a followed shortcut cannot bypass queued work on its target`() {
+        val folder = temporary.newFolder()
+        folder.resolve("real").mkdir()
+        folder.resolve("real/file").writeText("new content")
+        Files.createSymbolicLink(folder.resolve("alias").toPath(), folder.resolve("real").toPath())
+        val provider = LocalStorageProvider(listOf(LocalRoot("primary", "Internal storage", folder, followLinks = true)))
+        val plan = OperationScheduling(ProviderRegistry(listOf(provider)))
+        fun remove(path: String) = OperationRequest(type = OperationType.DELETE,
+            sources = listOf(requireNotNull(provider.referenceTo(folder.resolve(path).absolutePath))))
+        assertTrue(plan.reserve(remove("real")))
+        assertFalse(plan.reserve(remove("alias/file")))
+    }
+
     @Test fun `child lookup keeps distinct case-sensitive names and exact hardlink names`() = runTest {
         val folder = temporary.newFolder()
         folder.resolve("3H.xml").writeText("upper")

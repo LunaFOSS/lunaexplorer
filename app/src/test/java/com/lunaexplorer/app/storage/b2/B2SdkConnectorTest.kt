@@ -2,6 +2,12 @@ package com.lunaexplorer.app.storage.b2
 
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.OperationControl
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.util.concurrent.CancellationException
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import kotlinx.serialization.json.Json
@@ -31,7 +37,10 @@ import java.net.ServerSocket
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class B2SdkConnectorTest {
     @get:Rule val temporary = TemporaryFolder()
@@ -153,6 +162,55 @@ class B2SdkConnectorTest {
         assertNull("Hidden from listings", bucket.stat("notes.txt"))
     }
 
+    @Test fun `cancel interrupts B2 listing backoff without retrying or invalidating the session`() = runBlocking {
+        val sent = CountDownLatch(1)
+        val done = CountDownLatch(1)
+        val remote = B2SdkConnector(b2.url, backoffSeconds = listOf(5)).connect(account)
+            .also { sessions += it }.bucket("photos")
+        b2.failNext("b2_list_file_names", Fault.Refuse(503, "service_unavailable", sent))
+        val control = OperationControl()
+        val lookup = async(Dispatchers.IO + control) {
+            try { remote.stat("cancelled") } finally { done.countDown() }
+        }
+        assertTrue(sent.await(5, TimeUnit.SECONDS))
+        control.cancel()
+        assertTrue(done.await(2, TimeUnit.SECONDS))
+        try { lookup.await(); fail("Lookup completed") } catch (_: CancellationException) { }
+        assertEquals(1, b2.calls("b2_list_file_names"))
+        assertNull(remote.stat("still connected"))
+    }
+
+    @Test fun `B2 range reads keep their cancellation scope between calls`() = runBlocking {
+        val id = b2.store("photos", "clip.bin", BYTES)
+        val remote = photos()
+        val control = OperationControl()
+        val reader = withContext(control) { remote.openReader(B2Item("clip.bin", id, BYTES.size.toLong(), 0)) }
+        reader.use {
+            control.cancel()
+            try { it.read(0, ByteArray(1), 0, 1); fail("Read after cancellation") } catch (_: CancellationException) { }
+        }
+        assertEquals(0, b2.calls("b2_download_file_by_id"))
+        assertEquals(id, remote.stat("clip.bin")?.fileId)
+    }
+
+    @Test fun `cancelling an open B2 response leaves the shared bucket and other readers intact`() = runBlocking {
+        val id = b2.store("photos", "clip.bin", BYTES)
+        val item = B2Item("clip.bin", id, BYTES.size.toLong(), 0)
+        val remote = photos()
+        val control = OperationControl()
+        val first = withContext(control) { remote.open(item) }
+        remote.open(item).use { second ->
+            first.use {
+                assertEquals(BYTES[0].toInt() and 255, it.read())
+                control.cancel()
+                try { it.read(); fail("Read after cancellation") } catch (_: CancellationException) { }
+            }
+            assertArrayEquals(BYTES, second.readBytes())
+        }
+        assertEquals(id, remote.stat("clip.bin")!!.fileId)
+        assertEquals(2, b2.calls("b2_download_file_by_id"))
+    }
+
     @Test fun `a read from an offset gets the rest of the file in one request`() {
         val id = b2.store("photos", "clip.bin", BYTES)
         val item = B2Item("clip.bin", id, BYTES.size.toLong(), 0)
@@ -213,6 +271,22 @@ class B2SdkConnectorTest {
         assertNull(b2.uploads.single().headers["X-bz-info-src_last_modified_millis"])
     }
 
+    @Test fun `a cancelled part never reaches B2 and other transfers remain usable`() = runBlocking {
+        val bucket = photos()
+        val large = bucket.startLarge("large", null, "application/octet-stream")
+        val control = OperationControl()
+        val data = staged("part".toByteArray())
+        val source = withContext(control) { B2UploadSource(data) }
+        control.cancel()
+        try {
+            bucket.uploadPart(large, 1, source)
+            fail("Cancelled part was sent")
+        } catch (_: CancellationException) { }
+        assertTrue(b2.parts.isEmpty())
+        assertEquals(sha1(data.readBytes()), bucket.uploadPart(large, 1, data))
+        bucket.cancelLarge(large)
+    }
+
     @Test fun `a large file's parts arrive in order and the finish names their SHA-1s`() {
         val parts = listOf("first part ".toByteArray(), "second part ".toByteArray(), "end".toByteArray())
         val bucket = photos()
@@ -227,6 +301,25 @@ class B2SdkConnectorTest {
         val finish = b2.bodies("b2_finish_large_file").single()
         assertEquals(sha1s, finish["partSha1Array"]!!.jsonArray.map { it.jsonPrimitive.content })
         assertEquals(B2Item("video.mkv", large, parts.sumOf { it.size }.toLong(), 1_600_000_000_000, "video/x-matroska"), item)
+    }
+
+    @Test fun `parallel SDK parts retry from independent encrypted files and commit in byte order`() {
+        val directory = temporary.newFolder()
+        val bucket = photos()
+        val spare = AtomicBoolean(true)
+        b2.failNext("part", Fault.Drop)
+        B2UploadStream(directory, 300, "clip", "application/octet-stream", privateSource = true,
+            bucket = { bucket }, onPublished = {}, extraPart = {
+                if (spare.compareAndSet(true, false)) AutoCloseable { spare.set(true) } else null
+            }).use { it.write(BYTES) }
+        assertTrue(spare.get())
+        assertTrue(directory.listFiles()!!.isEmpty())
+        assertEquals(5, b2.calls("part"))
+        assertEquals(1, b2.calls("b2_finish_large_file"))
+        val finish = b2.bodies("b2_finish_large_file").single()
+        assertEquals(b2.parts.sortedBy { it.number }.map { sha1(it.body) },
+            finish["partSha1Array"]!!.jsonArray.map { it.jsonPrimitive.content })
+        assertArrayEquals(BYTES, bucket.open(bucket.stat("clip")!!).use { it.readBytes() })
     }
 
     @Test fun `a cancelled large file is cancelled on the server`() {
@@ -441,7 +534,7 @@ class B2SdkConnectorTest {
     }
 
     private sealed interface Fault {
-        data class Refuse(val status: Int, val code: String) : Fault
+        data class Refuse(val status: Int, val code: String, val sent: CountDownLatch? = null) : Fault
         /** Takes the request, then closes the connection without answering. */
         data object Drop : Fault
         data object Stall : Fault
@@ -515,7 +608,7 @@ class B2SdkConnectorTest {
             seen += api to exchange
             val body = exchange.requestBody.readBytes()
             when (val fault = synchronized(this) { faults[api]?.removeFirstOrNull() }) {
-                is Fault.Refuse -> return refuse(exchange, fault.status, fault.code)
+                is Fault.Refuse -> return refuse(exchange, fault.status, fault.code).also { fault.sent?.countDown() }
                 Fault.Drop -> return exchange.close()
                 Fault.Stall -> { Thread.sleep(2_500); return exchange.close() }
                 null -> Unit
@@ -660,8 +753,10 @@ class B2SdkConnectorTest {
         }
 
         private fun take(exchange: HttpExchange, raw: ByteArray, name: String, number: Int): Received? {
-            val body = raw.copyOfRange(0, raw.size - 40)
-            val trailer = raw.copyOfRange(raw.size - 40, raw.size).decodeToString()
+            val provided = exchange.requestHeaders.getFirst("X-Bz-Content-Sha1")
+            val appended = provided == "hex_digits_at_end"
+            val body = if (appended) raw.copyOfRange(0, raw.size - 40) else raw
+            val trailer = if (appended) raw.copyOfRange(raw.size - 40, raw.size).decodeToString() else provided
             if (trailer != sha1(body)) { refuse(exchange, 400, "bad_request"); return null }
             val headers = exchange.requestHeaders.mapValues { it.value.first() }
             return Received(name, headers, body, trailer, number)

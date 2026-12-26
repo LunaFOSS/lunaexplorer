@@ -55,6 +55,31 @@ class OperationNotificationsTest {
         assertEquals(OperationNotifications.ACTION, shadowOf(notice.contentIntent).savedIntent.action)
     }
 
+    @Test fun `mixed vault progress shows aggregate transferred bytes through parallel work and cleanup`() {
+        val first = NodeRef("vault-private", "private-key")
+        val second = NodeRef("local", "private-local")
+        val request = OperationRequest(type = OperationType.MOVE, sources = listOf(first, second))
+        val tracker = OperationProgressTracker(request)
+        val copying = OperationEvent.Progress(request.id, first, "private-name", 50, 200, 0, 2, activeFiles = 2)
+        tracker.record(copying)
+        tracker.record(copying.copy(source = second, currentName = "private-local", bytesCopied = 100,
+            phaseBytes = 100, phaseTotal = 400))
+        val progress = tracker.updates.value
+        assertEquals(25, progress.percent)
+        assertEquals("150 B processed", progress.volume)
+        tracker.record(copying.copy(phase = ProgressPhase.CLEANING_UP, currentName = "private-staging"))
+        val cleanup = tracker.updates.value
+        assertEquals("150 B processed", cleanup.volume)
+        for (notice in listOf(notifications.build(progress), notifications.build(listOf(progress, cleanup)), notifications.build(cleanup))) {
+            val extras = notice.extras
+            val text = listOf(Notification.EXTRA_TITLE, Notification.EXTRA_TEXT, Notification.EXTRA_BIG_TEXT)
+                .joinToString { extras.getCharSequence(it).toString() } + extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)?.joinToString()
+            assertFalse("private" in text)
+            assertFalse("400 B" in text)
+            assertFalse("200 B" in text)
+        }
+    }
+
     @Test fun `unknown sizes show transferred bytes without claiming a percentage`() {
         val ref = NodeRef("local", "abc")
         val tracker = OperationProgressTracker(OperationRequest(type = OperationType.COPY))

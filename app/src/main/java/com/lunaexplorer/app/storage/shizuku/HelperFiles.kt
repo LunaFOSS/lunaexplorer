@@ -10,6 +10,9 @@ import com.lunaexplorer.app.storage.RemoteFailure
 import com.lunaexplorer.app.storage.RemoteInputStream
 import com.lunaexplorer.app.storage.RemoteReader
 import com.lunaexplorer.app.storage.RemoteReading
+import com.lunaexplorer.app.storage.cancellableReadChannel
+import com.lunaexplorer.core.AbortableOutput
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.RetainedObjects
@@ -30,6 +33,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.channels.SeekableByteChannel
+import java.util.concurrent.atomic.AtomicBoolean
 
 // Both processes use the same local roots so references keep their meaning.
 internal class HelperFiles(private val id: String, private val helper: IFileHelper) {
@@ -44,6 +48,7 @@ internal class HelperFiles(private val id: String, private val helper: IFileHelp
     }
 
     suspend fun stat(ref: NodeRef): Entry = asking { decoded(helper.stat(ref.key)) }
+    suspend fun child(parent: NodeRef, name: String): Entry? = asking { helper.child(parent.key, name)?.let(::decoded) }
 
     fun list(parent: NodeRef, complete: Boolean): Flow<List<Entry>> = flow {
         val listing = holding({ helper.list(parent.key, complete) }) { helper.done(it) }
@@ -65,6 +70,10 @@ internal class HelperFiles(private val id: String, private val helper: IFileHelp
     suspend fun rename(ref: NodeRef, name: String): Entry = asking { decoded(helper.rename(ref.key, name)) }
 
     suspend fun delete(ref: NodeRef) = asking { helper.delete(ref.key) }
+
+    suspend fun deleteChecked(entry: Entry) = asking {
+        helper.deleteChecked(Wire.json.encodeToString(Wire.Item.serializer(), Wire.item(entry)))
+    }
 
     suspend fun checkOverwrite(entry: Entry) = asking {
         helper.checkOverwrite(Wire.json.encodeToString(Wire.Item.serializer(), Wire.item(entry)))
@@ -104,15 +113,20 @@ internal class HelperFiles(private val id: String, private val helper: IFileHelp
 
     // A real descriptor on the file itself, so it seeks; closing the channel closes the stream and the descriptor with it.
     suspend fun openChannel(ref: NodeRef): SeekableByteChannel {
-        descriptor(ref, writing = false)?.let { return ParcelFileDescriptor.AutoCloseInputStream(it).channel }
+        descriptor(ref, writing = false)?.let { return ParcelFileDescriptor.AutoCloseInputStream(it).channel.cancellableReadChannel() }
         val size = stat(ref).size ?: 0L
         return RemoteChannel(blocks(ref), size, Wire.BLOCK)
     }
 
     suspend fun openWrite(ref: NodeRef): OutputStream {
         val descriptor = descriptor(ref, writing = true)
-        if (descriptor != null) return object : FileOutputStream(descriptor.fileDescriptor) {
+        if (descriptor != null) return object : FileOutputStream(descriptor.fileDescriptor), AbortableOutput {
             private var closed = false
+            override fun abort() {
+                if (closed) return
+                closed = true
+                try { super.close() } finally { descriptor.close() }
+            }
             // A sync that fails must fail the close: the engine rereads from the page cache, which would still look whole.
             override fun close() {
                 if (closed) return
@@ -121,18 +135,37 @@ internal class HelperFiles(private val id: String, private val helper: IFileHelp
             }
         }
         val handle = holding({ helper.open(ref.key, true) }) { helper.close(it, false) }
-        return BufferedOutputStream(object : OutputStream() {
+        val released = AtomicBoolean()
+        fun release(sync: Boolean) {
+            if (released.compareAndSet(false, true)) told { helper.close(handle, sync) }
+        }
+        val control = OperationControl.current
+        val cancel = control?.onCancelIo { release(false) }
+        val writer = object : OutputStream() {
             override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
             override fun write(b: ByteArray, off: Int, len: Int) {
                 var from = off
                 while (from < off + len) {
+                    if (control?.cancelled == true) throw kotlinx.coroutines.CancellationException("Write cancelled")
                     val n = minOf(Wire.BLOCK, off + len - from)
                     told { helper.append(handle, b.copyOfRange(from, from + n)) }
                     from += n
                 }
             }
-            override fun close() = told { helper.close(handle, true) }
-        }, Wire.BLOCK)
+        }
+        return object : BufferedOutputStream(writer, Wire.BLOCK), AbortableOutput {
+            override fun abort() {
+                cancel?.close()
+                release(false)
+            }
+            override fun close() {
+                if (released.get()) return
+                try {
+                    flush()
+                    release(control?.cancelled != true)
+                } finally { abort() }
+            }
+        }
     }
 
     // Some devices refuse descriptor transfer despite a live binder; use bounded byte transactions after that refusal.
@@ -154,20 +187,32 @@ internal class HelperFiles(private val id: String, private val helper: IFileHelp
 
     private suspend fun blocks(ref: NodeRef): RemoteReading {
         val first = holding({ Blocks(helper.open(ref.key, false)) }) { it.close() }
-        return RemoteReading(first, ref.key, null, TAG, StorageError.DISCONNECTED) { told { Blocks(helper.open(ref.key, false)) } }
+        val control = OperationControl.current
+        return RemoteReading(first, ref.key, null, TAG, StorageError.DISCONNECTED) {
+            if (control?.cancelled == true) throw kotlinx.coroutines.CancellationException("Read cancelled")
+            told { Blocks(helper.open(ref.key, false), control) }
+        }
     }
 
-    private inner class Blocks(private val handle: Long) : RemoteReader {
+    private inner class Blocks(private val handle: Long, private val control: OperationControl? = OperationControl.current) : RemoteReader {
+        private val closed = AtomicBoolean()
+        private fun release() {
+            if (closed.compareAndSet(false, true)) runCatching { helper.close(handle, false) }
+        }
+        private val cancel = control?.onCancelIo(::release)
         override fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int = told {
+            if (control?.cancelled == true) throw kotlinx.coroutines.CancellationException("Read cancelled")
             val bytes = helper.readAt(handle, offset, minOf(length, Wire.BLOCK))
             if (bytes.isEmpty()) -1 else { bytes.copyInto(into, at); bytes.size }
         }
-        override fun close() { runCatching { helper.close(handle, false) } }
+        override fun close() { cancel?.close(); release() }
     }
 
     /** For the blocking streams: a failure becomes one a stream's reader expects. */
     private fun <T> told(block: () -> T): T = try {
         block()
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
     } catch (failed: IllegalStateException) {
         val known = Wire.failure(failed)
         throw RemoteFailure(known?.reason ?: StorageError.IO, known?.message ?: failed.message ?: "The helper failed", failed)

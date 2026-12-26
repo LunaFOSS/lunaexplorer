@@ -14,7 +14,7 @@ import java.io.File
 /** What crosses between Luna and its helper process. Both ends are this same build, so the format need not be stable. */
 internal object Wire {
     /** Raised with any change to IFileHelper or to what its strings hold. */
-    const val PROTOCOL = 2
+    const val PROTOCOL = 3
 
     /** Bytes in one call of the descriptor-free transport. Every call in flight in a process shares one 1 MB binder buffer. */
     const val BLOCK = 64 * 1024

@@ -283,6 +283,16 @@ object SettingsRegistry {
             { it.newSystemFilesWindow }, { p, v -> p.copy(newSystemFilesWindow = v) }))
         add(flag("advanced.verifyTransfers", "Advanced", "Verify transfers by default",
             { it.verifyTransfers }, { p, v -> p.copy(verifyTransfers = v) }))
+        add(int("advanced.simultaneousOperations", "Advanced", "Simultaneous operations", 1..8,
+            { it.simultaneousOperations }, { p, v -> p.copy(simultaneousOperations = v) }))
+        add(int("advanced.networkTransfers", "Advanced", "Transfers per server", 1..8,
+            { it.networkTransfers }, { p, v -> p.copy(networkTransfers = v) }))
+        add(int("advanced.localTransfers", "Advanced", "Transfers per local volume", 1..8,
+            { it.localTransfers }, { p, v -> p.copy(localTransfers = v) }))
+        add(int("advanced.vaultTransfers", "Advanced", "Transfers per vault", 1..8,
+            { it.vaultTransfers }, { p, v -> p.copy(vaultTransfers = v) }))
+        add(flag("advanced.parallelUploads", "Advanced", "Parallel B2 multipart uploads",
+            { it.parallelUploads }, { p, v -> p.copy(parallelUploads = v) }))
         add(choice("advanced.overwriteDeleteDefault", "Advanced", "Overwrite before deleting by default", OverwriteDeleteDefault.entries,
             { it.overwriteDeleteDefault }, { p, v -> p.copy(overwriteDeleteDefault = v) }))
         add(unit("advanced.operationHistoryLimit", "Advanced", "Operation history limit",

@@ -145,6 +145,11 @@ data class Preferences(
     val overwriteDeleteDefault: OverwriteDeleteDefault = OverwriteDeleteDefault.VAULT_IMPORTS,
     val operationHistoryLimit: Int? = null,
     val verifyTransfers: Boolean = false,
+    val simultaneousOperations: Int = 3,
+    val networkTransfers: Int = 3,
+    val localTransfers: Int = 2,
+    val vaultTransfers: Int = 2,
+    val parallelUploads: Boolean = true,
     /** Applies even when [confirmDelete] is off. */
     val warnLargeDelete: Boolean = false,
     val largeDeleteGb: Int = 10,
@@ -200,6 +205,9 @@ data class Preferences(
     val explorerMenus: ExplorerMenus = ExplorerMenus(),
 ) {
     val overwriteBeforeDelete: Boolean get() = overwriteDeleteDefault == OverwriteDeleteDefault.EVERYWHERE
+
+    internal fun transferLimits() = com.lunaexplorer.core.TransferLimits(simultaneousOperations,
+        networkTransfers, localTransfers, vaultTransfers, parallelUploads)
 
     fun thumbnailsOn(provider: String): NetworkThumbnails = networkThumbnails.on(provider)
 

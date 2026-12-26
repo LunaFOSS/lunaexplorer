@@ -119,6 +119,36 @@ class StreamProviderTest {
         } finally { shares.revoke(uri) }
     }
 
+    @Test fun `prepared bytes cannot be granted against a replacement vault mount`() = runBlocking {
+        val original = MemoryStorageProvider("vault-test")
+        val entry = original.stat(original.file(original.root, "original", "secret"))
+        val registry = ProviderRegistry(listOf(original))
+        val shares = VaultShares(RuntimeEnvironment.getApplication(), registry)
+        val payload = bytes.copyOf()
+        val channel = MetadataMemoryChannel(payload)
+        registry.register(MemoryStorageProvider(original.id))
+        assertThrows(FileNotFoundException::class.java) { shares.createPrepared(entry, channel, original) }
+        assertFalse(channel.isOpen)
+        assertArrayEquals(ByteArray(payload.size), payload)
+    }
+
+    @Test fun `a selection cannot start reading a remounted vault while pinning an earlier file`(): Unit = runBlocking {
+        val first = LocalStorageProvider(listOf(LocalRoot("test", "Test", temporary.root)), id = "vault-one")
+        val second = LocalStorageProvider(listOf(LocalRoot("test", "Test", temporary.root)), id = "vault-two")
+        val file = temporary.newFile("original")
+        val one = first.stat(requireNotNull(first.referenceTo(file.path)))
+        val two = second.stat(requireNotNull(second.referenceTo(file.path)))
+        val registry = ProviderRegistry(listOf(second))
+        registry.register(object : StorageProvider by first {
+            override suspend fun openChannel(ref: NodeRef): SeekableByteChannel {
+                registry.register(object : StorageProvider by second {})
+                return first.openChannel(ref)
+            }
+        })
+        val shares = VaultShares(RuntimeEnvironment.getApplication(), registry)
+        assertThrows(FileNotFoundException::class.java) { runBlocking { shares.create(listOf(one, two)) } }
+    }
+
     @Test
     @Config(shadows = [CapturedStreamProxy::class])
     fun `a prepared vault share stops publishing as soon as its mount is removed`(): Unit = runBlocking {
@@ -128,15 +158,17 @@ class StreamProviderTest {
         val entry = provider.stat(requireNotNull(provider.referenceTo(temporary.newFile().path)))
         val memory = MetadataMemoryChannel(bytes.copyOf())
         var lockDuringRead = false
+        var failDuringRead = false
         val channel = object : SeekableByteChannel by memory {
             override fun read(dst: ByteBuffer): Int {
                 val count = memory.read(dst)
+                if (failDuringRead) throw IllegalStateException("private filename")
                 if (lockDuringRead) registry.unregister(provider)
                 return count
             }
         }
         val shares = VaultShares(context, registry)
-        val uri = shares.createPrepared(entry, channel)
+        val uri = shares.createPrepared(entry, channel, provider)
         val handler = Handler(Looper.getMainLooper())
         val storage = Shadow.extract<CapturedStreamProxy>(context.getSystemService(StorageManager::class.java))
         try {
@@ -147,6 +179,10 @@ class StreamProviderTest {
                     assertEquals(bytes.size, callback.onRead(0, actual.size, actual))
                     assertArrayEquals(bytes, actual)
 
+                    failDuringRead = true
+                    assertThrows(ErrnoException::class.java) { callback.onRead(0, actual.size, actual) }
+                    assertArrayEquals(ByteArray(bytes.size), actual)
+                    failDuringRead = false
                     lockDuringRead = true
                     assertThrows(ErrnoException::class.java) { callback.onRead(0, actual.size, actual) }
                     assertArrayEquals(ByteArray(bytes.size), actual)
@@ -168,7 +204,7 @@ class StreamProviderTest {
         val vaults = FileVaults(registry, { false }, {}, elapsedMillis = { elapsed })
         val shares = VaultShares(RuntimeEnvironment.getApplication(), registry, vaults::withinAccessDeadline) { elapsed }
         val channel = MetadataMemoryChannel(bytes.copyOf())
-        val uri = shares.createPrepared(entry, channel)
+        val uri = shares.createPrepared(entry, channel, provider)
         try {
             vaults.background(1)
             elapsed = 59_999L

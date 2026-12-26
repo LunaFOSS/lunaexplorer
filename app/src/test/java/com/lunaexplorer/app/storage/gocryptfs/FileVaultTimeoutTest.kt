@@ -132,6 +132,21 @@ class FileVaultTimeoutTest {
         } finally { volumes.lock() }
     }
 
+    @Test fun `a failed thumbnail cleanup cannot skip interrupting vault work`() = runBlocking {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        val registry = ProviderRegistry(emptyList())
+        val interrupted = CompletableDeferred<String>()
+        val volumes = FileVaults(registry, { interrupted.complete(it); true }, {}, { 0L },
+            clearThumbnails = { throw IllegalStateException() })
+        val root = volumes.open(temp.newFolder(), "password".encodeToByteArray(), create = true).root
+        val provider = registry.provider(root.ref)
+        volumes.lock()
+        assertTrue(provider.roots().isEmpty())
+        assertTrue(registry.all.isEmpty())
+        assertTrue(volumes.unlocked.value.isEmpty())
+        assertEquals(root.ref.provider, withTimeout(10_000) { interrupted.await() })
+    }
+
     @Test fun `returning early keeps a vault open and expiry revokes access even before the timer runs`() = runBlocking {
         assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
         val main = StandardTestDispatcher()
@@ -157,7 +172,15 @@ class FileVaultTimeoutTest {
             volumes.background(2)
             elapsed += 90_000
             volumes.background(2)
-            elapsed += 30_000
+            val inputs = com.lunaexplorer.app.storage.VaultSubtitleInputs(volumes::allowsAccess)
+            inputs.withQueuedSubtitle(root.ref.provider, "private", { emptySet() }) { ref ->
+                inputs.openRead(ref).use { stream ->
+                    assertEquals('p'.code, stream.read())
+                    elapsed += 30_000
+                    assertFalse(volumes.allowsAccess(root.ref.provider))
+                    assertThrows(StorageException::class.java) { stream.read() }
+                }
+            }
             assertThrows(StorageException::class.java) { runBlocking { provider.stat(root.ref) } }
             assertTrue(volumes.unlocked.value.isEmpty())
             volumes.foreground()

@@ -90,11 +90,12 @@ internal fun ArchiveOpeningStrip(opening: ArchiveOpening, onCancel: () -> Unit) 
 }
 
 @Composable
-internal fun OperationsStrip(operation: QueueItem, active: Int, onQueue: () -> Unit, onDismiss: (String) -> Unit) {
+internal fun OperationsStrip(operation: QueueItem, active: Int, onQueue: () -> Unit, onDismiss: (String) -> Unit,
+    queued: Int = 0) {
     val status = operation.status.uppercase()
     val interrupted = status == "INTERRUPTED"
     val waiting = status == "CONFLICT" || interrupted
-    val progress = operation.progress.takeIf { status == "RUNNING" }
+    val progress = operation.progress.takeIf { status == "RUNNING" && !operation.cancelling }
     val fraction = progress?.fraction
     val colors = MaterialTheme.colorScheme
     val accent = if (waiting) colors.onErrorContainer else colors.primary
@@ -113,15 +114,19 @@ internal fun OperationsStrip(operation: QueueItem, active: Int, onQueue: () -> U
                     else CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
-                        Text(operation.title, style = MaterialTheme.typography.bodyLarge,
+                        val title = if (active + queued > 1) listOfNotNull(
+                            "$active running".takeIf { active > 0 }, "$queued queued".takeIf { queued > 0 }, operation.title
+                        ).joinToString(" · ") else operation.title
+                        Text(title, style = MaterialTheme.typography.bodyLarge,
                             color = if (waiting) colors.onErrorContainer else colors.onSurface,
                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
                             if (waiting) status.lowercase().replaceFirstChar { it.uppercase() }
+                            else if (operation.cancelling) "Cancelling…"
                             else if (progress != null) listOfNotNull(progress.heading, progress.speed ?: progress.volume,
                                 progress.remaining).joinToString(" · ")
-                            else listOfNotNull(if (status == "QUEUED") "Queued" else "Running",
-                                "$active active".takeIf { active > 1 }, operation.bytes.takeIf { it > 0 }?.let { formatBytes(it) })
+                            else listOfNotNull(if (status == "QUEUED") operation.waitingFor ?: "Queued" else "Running",
+                                operation.bytes.takeIf { it > 0 }?.let { formatBytes(it) })
                                 .joinToString("  ·  "),
                             style = MaterialTheme.typography.bodySmall, color = muted,
                             maxLines = if (progress?.counts != null) 2 else 1, overflow = TextOverflow.Ellipsis,

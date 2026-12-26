@@ -43,13 +43,16 @@ import com.backblaze.b2.client.structures.B2UploadListener
 import com.backblaze.b2.util.B2ByteRange
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.OperationControl
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.function.Supplier
 
@@ -138,13 +141,18 @@ class B2SdkConnector(
             throw failed
         }
 
-        private fun <T> repeating(operation: String, request: (B2AccountAuthorization) -> T): T {
+        private fun <T> repeating(
+            operation: String, control: OperationControl? = OperationControl.current,
+            request: (B2AccountAuthorization) -> T,
+        ): T {
             val repeats = Repeats(backoffSeconds)
             var attempts = 0
             while (true) {
+                if (control?.cancelled == true) throw CancellationException("B2 request cancelled")
                 attempts++
                 try {
-                    return request(client.accountAuthorization)
+                    val authorization = client.accountAuthorization
+                    return transport.transferring(control) { request(authorization) }
                 } catch (error: B2UnauthorizedException) {
                     if (error.requestCategory == B2UnauthorizedException.RequestCategory.ACCOUNT_AUTHORIZATION) throw error
                     // A key that lacks the capability keeps its authorization; only a spent token is worth a new one.
@@ -154,7 +162,11 @@ class B2SdkConnector(
                     if (!error.mayClear()) throw error
                     val wait = repeats.gotRetryableAfterDelay(operation, attempts, 0, error) ?: throw error
                     try {
-                        Thread.sleep(wait * 1000L)
+                        if (control == null) Thread.sleep(wait * 1000L)
+                        else {
+                            val wake = CountDownLatch(1)
+                            control.onCancel(wake::countDown).use { wake.await(wait.toLong(), TimeUnit.SECONDS) }
+                        }
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
                         throw error
@@ -164,15 +176,33 @@ class B2SdkConnector(
         }
 
         /** [block] is given a flag that is set once a part has failed or the caller has left; parts check it before sending. */
-        private fun <T> onWorkers(count: Int, block: (ExecutorService, AtomicBoolean) -> T): T {
+        private fun <T> onWorkers(
+            count: Int, control: OperationControl? = OperationControl.current,
+            block: (ExecutorService, AtomicBoolean) -> T,
+        ): T {
             val threads = ConcurrentHashMap.newKeySet<Thread>()
             val executor = Executors.newFixedThreadPool(count) { task ->
-                Thread(task, "b2-parts").apply { isDaemon = true }.also { threads += it }
+                Thread({ transport.transferring(control) { task.run() } }, "b2-parts").apply {
+                    isDaemon = true
+                    threads += this
+                }
             }
             val stopped = AtomicBoolean()
+            val registration = control?.onCancel {
+                stopped.set(true)
+                // Stop SDK retry sleeps as well as the transport's active sockets.
+                threads.forEach { it.interrupt() }
+            }
             try {
-                return block(executor, stopped)
+                if (control?.cancelled == true) throw CancellationException("B2 transfer cancelled")
+                return block(executor, stopped).also {
+                    if (control?.cancelled == true) throw CancellationException("B2 transfer cancelled")
+                }
+            } catch (error: Exception) {
+                if (control?.cancelled == true) throw CancellationException("B2 transfer cancelled")
+                throw error
             } finally {
+                registration?.close()
                 stopped.set(true)
                 executor.shutdownNow()
                 // An interrupt does not end a socket write, so a part still in flight is cut off.
@@ -235,12 +265,13 @@ class B2SdkConnector(
             }
 
             override fun openReader(item: B2Item): B2Reader = object : B2Reader {
+                private val control = OperationControl.current
                 override fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int {
                     if (length == 0) return 0
                     if (offset >= item.size) return -1
                     val wanted = minOf(length.toLong(), item.size - offset).toInt()
                     return calling("read ${where(item.key)} at $offset") {
-                        val reply = fetch(item, "bytes=$offset-${offset + wanted - 1}")
+                        val reply = fetch(item, "bytes=$offset-${offset + wanted - 1}", control ?: OperationControl.current)
                         try {
                             skipTo(offset, reply, item)
                             var filled = 0
@@ -261,7 +292,8 @@ class B2SdkConnector(
                 override fun close() = Unit
             }
 
-            private fun fetch(item: B2Item, range: String?): B2HttpTransport.Reply = repeating("b2_download_file_by_id") { auth ->
+            private fun fetch(item: B2Item, range: String?, control: OperationControl? = OperationControl.current):
+                B2HttpTransport.Reply = repeating("b2_download_file_by_id", control) { auth ->
                 val headers = B2HeadersImpl.builder()
                     .set(B2Headers.AUTHORIZATION, auth.authorizationToken)
                     .set(B2Headers.USER_AGENT, USER_AGENT)
@@ -298,9 +330,12 @@ class B2SdkConnector(
 
             override fun upload(key: String, source: B2UploadSource, modified: Long?, contentType: String): B2Item =
                 calling("upload ${where(key)}") {
-                    client.uploadSmallFile(
-                        B2UploadFileRequest.builder(bucket.id, key, contentType, Staged(source, modified)).build()
-                    ).item()
+                    // Creation placeholders need a definitive version ID for cleanup.
+                    transport.transferring(source.control?.takeIf { source.length > 0 }) {
+                        client.uploadSmallFile(
+                            B2UploadFileRequest.builder(bucket.id, key, contentType, Staged(source, modified)).build()
+                        ).item()
+                    }
                 }
 
             override fun startLarge(key: String, modified: Long?, contentType: String): String =
@@ -312,7 +347,7 @@ class B2SdkConnector(
 
             override fun uploadPart(largeFileId: String, number: Int, source: B2UploadSource): String =
                 calling("upload part $number to ${bucket.name}") {
-                    onWorkers(1) { executor, stopped ->
+                    onWorkers(1, source.control) { executor, stopped ->
                         client.storePartsForLargeFile(
                             B2StoreLargeFileRequest.builder(largeFileId).build(),
                             listOf<B2PartStorer>(Stopping(B2UploadingPartStorer(number, Staged(source, null, stopped)), stopped)), null, executor,
@@ -329,17 +364,19 @@ class B2SdkConnector(
                 client.cancelLargeFile(largeFileId)
             }
 
-            override fun copy(from: B2Item, toKey: String): B2Item = calling("copy ${where(from.key)} to ${where(toKey)}") {
+            override fun copy(from: B2Item, toKey: String): B2Item = copy(from, toKey, COPY_WORKERS)
+
+            override fun copy(from: B2Item, toKey: String, maxWorkers: Int): B2Item = calling("copy ${where(from.key)} to ${where(toKey)}") {
                 if (from.size <= COPIED_WHOLE_AT_MOST) {
                     client.copySmallFile(
                         B2CopyFileRequest.builder(from.fileId, toKey).setDestinationBucketId(bucket.id).build()
                     ).item()
                 } else {
-                    copyInParts(from, toKey)
+                    copyInParts(from, toKey, maxWorkers)
                 }
             }
 
-            private fun copyInParts(from: B2Item, toKey: String): B2Item {
+            private fun copyInParts(from: B2Item, toKey: String, maxWorkers: Int): B2Item {
                 // A part copy carries no metadata across, so it is read from the source first.
                 val source = client.getFileInfo(B2GetFileInfoRequest.builder(from.fileId).build())
                 val large = client.startLargeFile(
@@ -352,7 +389,7 @@ class B2SdkConnector(
                     B2CopyingPartStorer(index + 1, from.fileId, B2ByteRange.between(start, minOf(start + partSize, from.size) - 1))
                 }
                 val sha1s = try {
-                    onWorkers(COPY_WORKERS) { executor, stopped ->
+                    onWorkers(maxWorkers.coerceIn(1, COPY_WORKERS)) { executor, stopped ->
                         val parts = ranges.map<B2PartStorer, B2PartStorer> { Stopping(it, stopped) }
                         client.storePartsForLargeFile(B2StoreLargeFileRequest.builder(large).build(), parts, null, executor)
                     }.sortedBy { it.partNumber }.map { it.contentSha1 }

@@ -46,8 +46,9 @@ class SshjConnector internal constructor(private val newClient: () -> SSHClient)
     constructor() : this(::newSshClient)
 
     override fun connect(account: TransferAccount, credentials: TransferCredentials): TransferClient = sshFailure {
-        val ssh = authenticatedSsh(account, credentials, newClient)
-        try {
+        val ssh = newClient()
+        openTransferConnection({ ssh.socket?.close() }, { closeSshResource(ssh) }) {
+            authenticatedSsh(account, credentials) { ssh }
             val sftp = ssh.newSFTPClient()
             try {
                 sftp.sftpEngine.timeoutMs = account.timeoutSeconds * 1_000
@@ -60,9 +61,6 @@ class SshjConnector internal constructor(private val newClient: () -> SSHClient)
                 closeSshResource(sftp)
                 throw error
             }
-        } catch (error: Exception) {
-            closeSshResource(ssh)
-            throw error
         }
     }
 }
@@ -301,6 +299,12 @@ private class ConnectedSftp(
         val attributes = wire.attributes!!
         sftp.setattr(wire.path, FileAttributes.Builder().withAtimeMtime(attributes.atime, millis / 1_000).build())
         true
+    }
+
+    override fun abort() {
+        // Waiting for the SFTP subsystem to acknowledge close can block behind the request
+        // being cancelled. No other borrower can share this SSH transport.
+        try { ssh.socket?.close() } finally { close() }
     }
 
     override fun close() {

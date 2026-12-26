@@ -6,6 +6,8 @@ import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.test.core.app.ApplicationProvider
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationControl
+import com.lunaexplorer.core.useForWrite
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageProviderContract
 import kotlinx.coroutines.flow.toList
@@ -51,7 +53,52 @@ class SafStorageProviderContractTest : StorageProviderContract() {
         provider.create(provider.rootForTree(tree).ref, "root${counter++}", directory = true).ref
 
     private fun idOf(ref: NodeRef) = DocumentsContract.getDocumentId(Uri.parse(ref.key))
+
+    @Test fun `cancelling one queued document stream does not revoke its tree or a sibling`() = runBlocking {
+        val root = freshRoot()
+        val file = provider.create(root, "document", false).ref
+        OperationControl().runCancellable {
+            provider.openWrite(file).useForWrite { it.write("contents".toByteArray()) }
+        }
+        val first = OperationControl()
+        first.runCancellable {
+            provider.openRead(file).use { reader ->
+                OperationControl().runCancellable {
+                    provider.openRead(file).use { sibling ->
+                        first.cancel()
+                        assertTrue(runCatching { reader.read() }.isFailure)
+                        assertEquals("contents", sibling.readBytes().decodeToString())
+                    }
+                }
+            }
+        }
+        assertEquals(listOf("document"), names(root))
+    }
     private suspend fun names(ref: NodeRef, complete: Boolean = false) = provider.list(ref, complete).toList().flatten().map { it.name }
+
+    @Test fun `a changed document with the same id cannot be replaced by a staged copy`() = runBlocking {
+        val root = freshRoot()
+        val destination = provider.create(root, "original", false)
+        val staged = provider.create(root, "stage", false)
+        provider.openWrite(staged.ref).use { it.write("incoming".toByteArray()) }
+        provider.openWrite(destination.ref).use { it.write("later edit".toByteArray()) }
+        expect(StorageError.CONFLICT) { provider.commit(staged.ref, root, destination.name, destination) }
+        assertEquals("later edit", provider.openRead(destination.ref).use { it.readBytes().decodeToString() })
+        assertEquals("incoming", provider.openRead(staged.ref).use { it.readBytes().decodeToString() })
+    }
+
+    @Test fun `a cancelled document channel stops reading without revoking the grant`() = runBlocking {
+        val root = freshRoot()
+        val file = provider.create(root, "channel", false).ref
+        provider.openWrite(file).use { it.write("bytes".toByteArray()) }
+        OperationControl().runCancellable { control ->
+            requireNotNull(provider.openChannel(file)).use { channel ->
+                control.cancel()
+                assertTrue(runCatching { channel.read(java.nio.ByteBuffer.allocate(1)) }.isFailure)
+            }
+        }
+        assertEquals("bytes", provider.openRead(file).use { it.readBytes().decodeToString() })
+    }
 
     @Test fun `checked delete protects changed documents and nonempty folders after a provider restart`() = runBlocking {
         val root = freshRoot()

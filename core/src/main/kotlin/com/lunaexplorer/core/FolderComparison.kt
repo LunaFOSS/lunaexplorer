@@ -84,10 +84,15 @@ class FolderComparison(
                 "Choose folders that don’t contain one another"
             }
         }
-        val leftRoot = leftProvider.stat(left)
-        val rightRoot = rightProvider.stat(right)
-        val leftEntries = readTree(leftProvider, leftRoot, includeHidden, recursive, excluded)
-        val rightEntries = readTree(rightProvider, rightRoot, includeHidden, recursive, excluded)
+        val filterLock = Any()
+        val exclude: (List<String>) -> Boolean = { path -> synchronized(filterLock) { excluded(path) } }
+        suspend fun side(provider: StorageProvider, ref: NodeRef): Pair<Entry, Map<List<String>, Entry>> {
+            val root = readWithSlot(ref) { provider.stat(ref) }
+            return root to readTree(provider, root, includeHidden, recursive, exclude)
+        }
+        val (leftSide, rightSide) = readBoth(left, right, { side(leftProvider, left) }, { side(rightProvider, right) })
+        val (leftRoot, leftEntries) = leftSide
+        val (rightRoot, rightEntries) = rightSide
         val paths = (leftEntries.keys + rightEntries.keys).sortedBy { it.joinToString("/") }
         val rows = paths.mapNotNull { path ->
             currentCoroutineContext().ensureActive()
@@ -127,16 +132,18 @@ class FolderComparison(
                 throw StorageException(StorageError.UNSUPPORTED, "Cyclic or excessively deep folder tree")
             }
             val folders = mutableListOf<Pair<List<String>, NodeRef>>()
-            provider.list(directory, complete = true).collect { batch ->
-                for (child in batch) {
-                    currentCoroutineContext().ensureActive()
-                    if (!includeHidden && child.hidden) continue
-                    val path = parentPath + child.name
-                    if (excluded(path)) continue
-                    if (entries.put(path, child) != null) {
-                        throw StorageException(StorageError.UNSUPPORTED, "Duplicate name: ${path.joinToString("/")}")
+            readWithSlot(directory) {
+                provider.list(directory, complete = true).collect { batch ->
+                    for (child in batch) {
+                        currentCoroutineContext().ensureActive()
+                        if (!includeHidden && child.hidden) continue
+                        val path = parentPath + child.name
+                        if (excluded(path)) continue
+                        if (entries.put(path, child) != null) {
+                            throw StorageException(StorageError.UNSUPPORTED, "Duplicate name: ${path.joinToString("/")}")
+                        }
+                        if (recursive && child.directory && !child.link) folders += path to child.ref
                     }
-                    if (recursive && child.directory && !child.link) folders += path to child.ref
                 }
             }
             for ((path, folder) in folders) read(folder, path)
@@ -149,8 +156,7 @@ class FolderComparison(
     private suspend fun compareFiles(path: List<String>, left: Entry, right: Entry, verifyContents: Boolean): FolderDifference {
         val kind = when {
             verifyContents -> {
-                val leftHash = hash(left)
-                val rightHash = hash(right)
+                val (leftHash, rightHash) = readBoth(left.ref, right.ref, { hash(left) }, { hash(right) })
                 return FolderDifference(path, if (leftHash == rightHash) FolderDifferenceKind.MATCH else FolderDifferenceKind.CHANGED,
                     left, right, leftHash, rightHash)
             }
@@ -162,7 +168,7 @@ class FolderComparison(
         return FolderDifference(path, kind, left, right)
     }
 
-    internal suspend fun hash(entry: Entry): String {
+    internal suspend fun hash(entry: Entry): String = readWithSlot(entry.ref) {
         registry.protectVaultBacking(entry.ref)
         val provider = registry.provider(entry.ref)
         val expected = ExpectedOperationSource(entry)
@@ -172,7 +178,7 @@ class FolderComparison(
         val after = provider.stat(entry.ref)
         if (after.name != before.name || !ExpectedOperationSource(before).matches(after) ||
             (after.size != null && after.size != digest.bytesRead)) changedDuringComparison(entry)
-        return digest.results.single().value
+        digest.results.single().value
     }
 
     private fun changedDuringComparison(entry: Entry): Nothing =

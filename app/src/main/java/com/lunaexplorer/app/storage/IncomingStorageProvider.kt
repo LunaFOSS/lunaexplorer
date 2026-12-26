@@ -19,6 +19,10 @@ import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.StorageConcurrency
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
@@ -42,9 +46,29 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.UUID
 import kotlin.coroutines.resume
 
+// Sender grants can be pipes. Bound concurrent readers, preserve selection order and join
+// all readers before the caller can release grants or discard incomplete inputs.
+internal suspend fun <T> mapInputs(size: Int, parallelism: Int, block: suspend (Int) -> T): List<T> = coroutineScope {
+    val results = ArrayList<T>(size)
+    val width = parallelism.coerceIn(1, 4)
+    for (start in 0 until size step width) {
+        ensureActive()
+        val end = minOf(start + width, size)
+        if (end == start + 1) results.add(block(start))
+        else results.addAll((start until end).map { async(Dispatchers.IO) { block(it) } }.awaitAll())
+    }
+    results
+}
+
 // Incoming URI grants last only as long as the task, so their references must not be persisted.
 class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddressable {
     override val id = "incoming"
+    override fun concurrency(ref: NodeRef) = queuedFile(ref)?.let {
+        localConcurrency(it.absolutePath, direct = true, writable = false)
+    }
+    override fun schedulingLocation(ref: NodeRef, location: StorageConcurrency) = queuedFile(ref)?.let {
+        localConcurrency(it.canonicalPath, direct = true, writable = false)
+    }
     override val features = setOf(Feature.RANGE_READ)
     private val resolver = context.applicationContext.contentResolver
     private val application = context.applicationContext
@@ -156,7 +180,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
 
     // A sender's grant can expire while the copy is queued or waiting for a conflict decision.
     internal suspend fun withQueuedCopies(entries: List<Entry>, pending: suspend () -> Set<NodeRef>,
-        verify: Boolean = false, enqueue: suspend (List<ExpectedOperationSource>) -> Unit) {
+        verify: Boolean = false, parallelism: Int = 1, enqueue: suspend (List<ExpectedOperationSource>) -> Unit) {
         require(entries.isNotEmpty() && entries.all { !it.directory && it.ref.provider == id && queuedFile(it.ref) == null })
         val types = MimeTypeMap.getSingleton()
         val inputs = entries.map { entry ->
@@ -164,7 +188,8 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
             val mime = extension?.let(types::getMimeTypeFromExtension) ?: "application/octet-stream"
             QueuedInput(SAVED, mime, entry.name)
         }
-        withStagedInputs(inputs, pending, enqueue) { index, file ->
+        val readers = if (entries.distinctBy { it.ref }.size == entries.size) parallelism else 1
+        withStagedInputs(inputs, pending, enqueue, readers) { index, file ->
             val entry = entries[index]
             prepareInput(entry.size, verify, { openRead(entry.ref) }, file::outputStream, file::length)
         }
@@ -186,8 +211,8 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
     }
 
     internal suspend fun withGeneratedImages(images: List<Pair<String, String>>, pending: suspend () -> Set<NodeRef>,
-        enqueue: suspend (List<NodeRef>) -> Unit, encode: suspend (Int, OutputStream) -> Unit) {
-        withInputFiles(images.map { (name, mime) -> QueuedInput(IMAGE, mime, name) }, pending, enqueue) { index, file ->
+        enqueue: suspend (List<NodeRef>) -> Unit, parallelism: Int = 1, encode: suspend (Int, OutputStream) -> Unit) {
+        withInputFiles(images.map { (name, mime) -> QueuedInput(IMAGE, mime, name) }, pending, enqueue, parallelism) { index, file ->
             file.outputStream().buffered().use { encode(index, it) }
             check(file.length() > 0) { "This image could not be encoded" }
         }
@@ -226,11 +251,12 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
 
     // Compare the sender's digest during the final copy, without rereading the temporary file here.
     private suspend fun withStagedInputs(inputs: List<QueuedInput>, pending: suspend () -> Set<NodeRef>,
-        enqueue: suspend (List<ExpectedOperationSource>) -> Unit, prepare: suspend (Int, File) -> String?) {
-        val digests = ArrayList<String?>(inputs.size)
+        enqueue: suspend (List<ExpectedOperationSource>) -> Unit, parallelism: Int = 1,
+        prepare: suspend (Int, File) -> String?) {
+        val digests = arrayOfNulls<String>(inputs.size)
         withInputFiles(inputs, pending, { refs ->
             enqueue(refs.mapIndexed { index, ref -> ExpectedOperationSource(stat(ref)).copy(sha256 = digests[index]) })
-        }) { index, file -> digests += prepare(index, file) }
+        }, parallelism) { index, file -> digests[index] = prepare(index, file) }
     }
 
     internal suspend fun prepareInput(size: Long?, verify: Boolean, open: suspend () -> InputStream,
@@ -250,10 +276,12 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         withInputFiles(listOf(QueuedInput(prefix, mime)), pending, { enqueue(it.single()) }) { _, file -> prepare(file) }
 
     private suspend fun withInputFiles(inputs: List<QueuedInput>, pending: suspend () -> Set<NodeRef>,
-        enqueue: suspend (List<NodeRef>) -> Unit, prepare: suspend (Int, File) -> Unit) = withContext(Dispatchers.IO) {
+        enqueue: suspend (List<NodeRef>) -> Unit, parallelism: Int = 1,
+        prepare: suspend (Int, File) -> Unit) = withContext(Dispatchers.IO) {
         val files = mutableSetOf<File>()
         try {
-            val refs = inputs.mapIndexed { index, input ->
+            val refs = mapInputs(inputs.size, parallelism) { index ->
+                val input = inputs[index]
                 val token = UUID.randomUUID().toString()
                 val file = File(queued, "$FILE_PREFIX$token")
                 copyLock.withLock {
@@ -358,27 +386,27 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
     }
 
     @SuppressLint("Recycle") // The caller closes the stream.
-    override suspend fun openRead(ref: NodeRef): InputStream = withContext(Dispatchers.IO) {
-        queuedFile(ref)?.let { return@withContext access { it.inputStream() } }
+    override suspend fun openRead(ref: NodeRef): InputStream = openStorageHandle {
+        queuedFile(ref)?.let { return@openStorageHandle access { it.inputStream() } }
         val uri = uriOf(ref)
-        if (uri.scheme == ContentResolver.SCHEME_FILE) return@withContext access { fileStream(uri) }
+        if (uri.scheme == ContentResolver.SCHEME_FILE) return@openStorageHandle access { fileStream(uri) }
         access { resolver.openInputStream(uri) } ?: fail(StorageError.DISCONNECTED, NOT_OPENED)
     }
 
     /** Null when the descriptor is not seekable, e.g. a sender that streams through a pipe. */
-    override suspend fun openChannel(ref: NodeRef): SeekableByteChannel? = withContext(Dispatchers.IO) {
-        queuedFile(ref)?.let { return@withContext access { it.inputStream().channel } }
+    override suspend fun openChannel(ref: NodeRef): SeekableByteChannel? = openStorageHandle {
+        queuedFile(ref)?.let { return@openStorageHandle access { it.inputStream().channel } }
         val uri = uriOf(ref)
-        if (uri.scheme == ContentResolver.SCHEME_FILE) return@withContext access { fileStream(uri).channel }
+        if (uri.scheme == ContentResolver.SCHEME_FILE) return@openStorageHandle access { fileStream(uri).channel }
         val descriptor = try {
             resolver.openFileDescriptor(uri, "r")
         } catch (_: FileNotFoundException) {
             null
         } catch (denied: SecurityException) {
             fail(StorageError.PERMISSION, NO_GRANT, denied)
-        } ?: return@withContext null
+        } ?: return@openStorageHandle null
         val channel = ParcelFileDescriptor.AutoCloseInputStream(descriptor).channel
-        if (runCatching { channel.position() }.isSuccess) channel else { runCatching { channel.close() }; null }
+        if (runCatching { channel.position() }.isSuccess) channel.cancellableReadChannel() else { runCatching { channel.close() }; null }
     }
 
     override suspend fun isDescendant(candidate: NodeRef, ancestor: NodeRef): Boolean = false

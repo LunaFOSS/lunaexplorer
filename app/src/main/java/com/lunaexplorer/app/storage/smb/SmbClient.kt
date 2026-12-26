@@ -49,7 +49,9 @@ interface SmbShare : Closeable {
 }
 
 /** Holds one open file handle, so a read does not cost an open/close round trip. */
-interface SmbReader : RemoteReader
+interface SmbReader : RemoteReader {
+    fun abort() = close()
+}
 
 data class SmbItem(
     val name: String,

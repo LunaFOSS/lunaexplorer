@@ -65,6 +65,7 @@ class FileHelperService() : IFileHelper.Stub() {
     }
 
     override fun stat(key: String): String = answering { encoded(files.stat(ref(key))) }
+    override fun child(parent: String, name: String): String? = answering { files.child(ref(parent), name)?.let(::encoded) }
 
     override fun list(key: String, complete: Boolean): Long = answering {
         val batches = Channel<List<Entry>>(1)
@@ -97,6 +98,10 @@ class FileHelperService() : IFileHelper.Stub() {
     override fun rename(key: String, name: String): String = answering { encoded(files.rename(ref(key), name)) }
 
     override fun delete(key: String) = answering { files.delete(ref(key)) }
+
+    override fun deleteChecked(item: String) = answering {
+        files.deleteChecked(Wire.entry(files.id, Wire.json.decodeFromString<Wire.Item>(item)))
+    }
 
     override fun checkOverwrite(item: String) = answering {
         files.checkOverwrite(Wire.entry(files.id, Wire.json.decodeFromString<Wire.Item>(item)))

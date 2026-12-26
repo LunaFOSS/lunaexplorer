@@ -6,7 +6,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.StoredProcedure
@@ -83,7 +82,7 @@ internal fun ChooseProcedureFolder(
         return
     }
     val back = remember { ProcedureScreenBack() }
-    Dialog(onDismissRequest = { (back.action ?: onDismiss)() }, properties = vaultDialogProperties(usePlatformDefaultWidth = false)) {
+    FullScreenDialog(onDismissRequest = { (back.action ?: onDismiss)() }) {
         Surface(Modifier.fillMaxSize()) {
             Column(Modifier.safeDrawingPadding().padding(horizontal = 16.dp)) {
                 ToolBar("Choose folder", { (back.action ?: onDismiss)() })

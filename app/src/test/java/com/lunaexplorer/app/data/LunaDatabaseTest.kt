@@ -88,6 +88,7 @@ class LunaDatabaseTest {
             conflictName = privateName)), vault = true)
         database.finish(job.id, "CONFLICT", "1 conflict")
         assertEquals(privateName, database.queue.value.single().conflictNames.single())
+        assertEquals(setOf(vault.provider), database.queue.value.single().conflictVaults)
         database.readableDatabase.rawQuery("SELECT payload,title,detail,conflicts FROM operations", null).use { cursor ->
             assertTrue(cursor.moveToFirst())
             assertTrue((0 until cursor.columnCount).none { privateName in cursor.getString(it) })
@@ -96,6 +97,25 @@ class LunaDatabaseTest {
         assertNull(database.request(job.id))
         assertNull(database.resolveConflict(job.id, ConflictPolicy.REPLACE))
         assertEquals("INTERRUPTED", database.queue.value.single().status)
+    }
+
+    @Test fun `cancel and a late conflict callback cannot expose names in a vault history entry`() = runBlocking {
+        val vault = NodeRef("vault-private", "private-folder")
+        val job = operation().copy(destination = vault)
+        database.enqueue(job, "Private copy")
+        database.claimNext()
+        val conflicts = listOf(conflicted(source, name = "private-document"))
+        database.saveConflicts(job.id, conflicts, vault = true)
+        database.cancel(job.id)
+        database.finish(job.id, "CONFLICT", "1 conflict")
+        assertEquals("CANCELLED", database.queue.value.single().status)
+        assertTrue(database.queue.value.single().conflicts.isEmpty())
+        database.closeVault(vault.provider)
+        database.saveConflicts(job.id, conflicts)
+        database.readableDatabase.rawQuery("SELECT conflicts FROM operations WHERE id=?", arrayOf(job.id)).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("[]", cursor.getString(0))
+        }
     }
 
     @Test fun `narrowing a mixed vault conflict keeps the retry private and bound to the open vault`() = runBlocking {
@@ -326,13 +346,30 @@ class LunaDatabaseTest {
         database = LunaDatabase(context, databaseName)
     }
 
+    @Test fun `late cleanup stores no references for closed vault jobs`() = runBlocking {
+        val vault = NodeRef("vault-private", "private-location")
+        val job = operation().copy(destination = vault)
+        database.enqueue(job, "Vault operation")
+        database.closeVault(vault.provider)
+        database.journal(job.id, "cleaning up", listOf(source, vault), source = source, destination = vault)
+        database.readableDatabase.rawQuery("SELECT artifacts,source,destination FROM operation_events WHERE operation_id=?",
+            arrayOf(job.id)).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            assertEquals("[]", cursor.getString(0))
+            assertTrue(cursor.isNull(1) && cursor.isNull(2))
+        }
+    }
+
     @Test fun `legacy vault references do not appear in exported history`() = runBlocking {
         val root = NodeRef("vault-test", "secret-ref")
         val request = OperationRequest(type = OperationType.DELETE, sources = listOf(root), vaultConfirmed = true)
         database.enqueue(request, "Private selection")
-        database.journal(request.id, "deleting source", listOf(root), source = root)
+        database.writableDatabase.execSQL("INSERT INTO operation_events(operation_id,message,artifacts) VALUES(?,?,?)",
+            arrayOf(request.id, "deleting source", SessionCodec.json.encodeToString(listOf(root))))
         database.finish(request.id, "FAILED", "1 failed")
         reopen()
+        database.refreshQueue()
+        assertTrue(database.queue.value.single().artifacts.isEmpty())
         val output = java.io.StringWriter()
         database.exportReport(request.id, output)
         assertTrue("deleting source" in output.toString())
@@ -414,7 +451,7 @@ class LunaDatabaseTest {
         val saved = state.operations.single()
         assertEquals(request.id, saved.id)
         assertEquals("INTERRUPTED", saved.status)
-        assertEquals(listOf(artifact), saved.artifacts)
+        assertTrue(saved.artifacts.isEmpty())
         assertEquals(listOf("Staging recorded"), saved.results)
     }
 

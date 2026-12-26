@@ -2,6 +2,12 @@ package com.lunaexplorer.app.storage.transfer
 
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
+import com.lunaexplorer.core.OperationControl
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import org.apache.commons.net.ftp.FTP
 import org.apache.commons.net.ftp.FTPClient
 import org.apache.commons.net.ftp.FTPFile
@@ -10,10 +16,96 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class FtpConnectorTest {
     private val account = TransferAccount(protocol = TransferProtocol.FTP, host = "files.example", rootPath = " /exact root/ ",
         username = " user ", security = FtpSecurity.PLAIN)
+
+    @Test fun `FTP reuses a completed control session but discards one with an unfinished response`() = runBlocking {
+        val connections = mutableListOf<FakeFtp>()
+        val provider = TransferStorageProvider("ftp", { listOf(account) }, { TransferCredentials() },
+            FtpConnector { FakeFtp().also(connections::add) })
+        val root = provider.roots().single().ref
+        try {
+            val entry = provider.child(root, " file[*] ")!!
+            provider.openRead(entry.ref).use { assertEquals("abc", it.readBytes().decodeToString()) }
+            provider.stat(entry.ref)
+            assertEquals(1, connections.size)
+            assertEquals(1, connections.single().completions)
+            provider.openRead(entry.ref).use { assertEquals('a'.code, it.read()) }
+            assertTrue(connections.single().closed)
+            provider.stat(entry.ref)
+            assertEquals(2, connections.size)
+        } finally {
+            provider.disconnect(account.id)
+        }
+        assertTrue(connections.all { it.closed })
+    }
+
+    @Test fun `cancelling a directory listing closes the separate FTP data socket`() = runBlocking {
+        fun listener() = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 5_000 }
+        listener().use { server ->
+            listener().use { data ->
+                val local = account.copy(host = "127.0.0.1", port = server.localPort, rootPath = "/")
+                val provider = TransferStorageProvider("ftp", { listOf(local) }, { TransferCredentials() }, FtpConnector())
+                val folder = provider.roots().single().ref
+                val control = OperationControl()
+                val reading = async(Dispatchers.IO + control) { provider.list(folder).toList() }
+                server.accept().use { peer ->
+                    peer.soTimeout = 5_000
+                    val input = peer.getInputStream().bufferedReader()
+                    val output = peer.getOutputStream().bufferedWriter()
+                    fun reply(line: String) { output.write("$line\r\n"); output.flush() }
+                    reply("220 Ready")
+                    val port = data.localPort
+                    while (true) {
+                        when (input.readLine()?.substringBefore(' ') ?: error("Unexpected disconnect")) {
+                            "USER", "PASS" -> reply("230 Logged in")
+                            "PWD" -> reply("257 \"/\"")
+                            "EPSV" -> reply("229 Entering Extended Passive Mode (|||$port|)")
+                            "PASV" -> reply("227 Entering Passive Mode (127,0,0,1,${port / 256},${port % 256})")
+                            "MLSD", "LIST" -> {
+                                data.accept().use { listing ->
+                                    listing.soTimeout = 3_000
+                                    reply("150 Listing")
+                                    control.cancel()
+                                    assertEquals(-1, listing.getInputStream().read())
+                                }
+                                break
+                            }
+                            else -> reply("200 OK")
+                        }
+                    }
+                }
+                try { reading.await(); fail("Expected cancellation") } catch (_: CancellationException) { }
+            }
+        }
+    }
+
+    @Test fun `cancellation interrupts FTP authentication before a lease exists`() = runBlocking {
+        val control = OperationControl()
+        val waiting = CountDownLatch(1)
+        val disconnected = CountDownLatch(1)
+        val ftp = FakeFtp().apply {
+            beforeLogin = {
+                waiting.countDown()
+                check(disconnected.await(5, TimeUnit.SECONDS))
+                throw IOException("Disconnected")
+            }
+            onDisconnect = { disconnected.countDown() }
+        }
+        val opening = async(Dispatchers.IO + control) {
+            FtpConnector { ftp }.connect(account, TransferCredentials())
+        }
+        assertTrue(waiting.await(5, TimeUnit.SECONDS))
+        control.cancel()
+        try { opening.await(); fail("Authentication should have stopped") } catch (_: CancellationException) { }
+        assertTrue(ftp.closed)
+    }
 
     @Test fun `connection preserves credentials and root and selects binary passive transfers`() {
         val ftp = FakeFtp()
@@ -167,6 +259,8 @@ class FtpConnectorTest {
         var retrieved: String? = null
         var dataClosed = false
         var failLogin = false
+        var beforeLogin: (() -> Unit)? = null
+        var onDisconnect: (() -> Unit)? = null
         var entries = arrayOf(file(" file[*] "))
         val uploaded = mutableMapOf<String, ByteArray>()
         var uploadAttempts = 0
@@ -174,9 +268,12 @@ class FtpConnectorTest {
         val removedFolders = mutableListOf<String>()
 
         override fun connect(host: String, port: Int) { responseCode = 220 }
+        override fun isConnected() = !closed
+        override fun sendNoOp() = !closed
         override fun setSoTimeout(timeout: Int) { }
         override fun getReplyCode() = responseCode
         override fun login(username: String, password: String): Boolean {
+            beforeLogin?.invoke()
             if (failLogin) throw IOException(password)
             loggedIn = username to password
             return true
@@ -230,7 +327,7 @@ class FtpConnectorTest {
             responseCode = if (transferComplete) 226 else 426
             return transferComplete
         }
-        override fun disconnect() { closed = true }
+        override fun disconnect() { closed = true; onDisconnect?.invoke() }
     }
 
     companion object {

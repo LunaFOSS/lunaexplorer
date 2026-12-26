@@ -43,7 +43,7 @@ class ArchiveProvider(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     // Readers that need to seek can stage streams here. Null uses the JVM temporary directory.
     private val stagingDirectory: File? = null,
-) : StorageProvider, BudgetedReads, DeferredWrites {
+) : ContainerStorage, BudgetedReads, DeferredWrites {
     override val id = "archive"
 
     private class Opened(
@@ -178,7 +178,7 @@ class ArchiveProvider(
     private fun current(handle: String, version: String?): Opened? =
         synchronized(opened) { opened[handle] }?.takeIf { it.version == version && it.reader?.usable != false }
 
-    fun sourceOf(ref: NodeRef): NodeRef? {
+    override fun sourceOf(ref: NodeRef): NodeRef? {
         val handle = decode(ref).first
         return synchronized(opened) { opened[handle] }?.source
     }

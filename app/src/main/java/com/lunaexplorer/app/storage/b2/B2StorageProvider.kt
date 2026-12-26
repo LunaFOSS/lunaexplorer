@@ -22,6 +22,11 @@ import com.lunaexplorer.core.HiddenVersionPage
 import com.lunaexplorer.core.KeepVersions
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.OperationRequest
+import com.lunaexplorer.core.OperationControl
+import com.lunaexplorer.core.ServerSideCopy
+import com.lunaexplorer.core.VersionedInputs
+import com.lunaexplorer.core.StorageConcurrency
+import com.lunaexplorer.core.StorageKind
 import com.lunaexplorer.core.OperationType
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.RetainedObjects
@@ -36,6 +41,10 @@ import com.lunaexplorer.core.StoredFileVersion
 import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -54,6 +63,7 @@ import java.net.URLConnection
 import java.nio.channels.SeekableByteChannel
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 
 internal fun b2DocumentRoot(accounts: List<B2Account>, ref: NodeRef): NetworkDocumentRoot? {
@@ -79,7 +89,7 @@ class B2StorageProvider(
     private val staging: File,
     /** Objects per listing request. B2 allows 10000 but bills each 1000 as one class C call. */
     private val pageSize: Int = 1000,
-) : CheckedDeletion, BudgetedReads, CachedListings, DeepListing, StorageVersionHistory {
+) : CheckedDeletion, BudgetedReads, CachedListings, DeepListing, StorageVersionHistory, ServerSideCopy {
     override val id = "b2"
     override val features = setOf(Feature.STABLE_KEYS, Feature.RANGE_READ, Feature.NETWORK, Feature.VERSIONED, Feature.PREFIX_FOLDERS)
 
@@ -88,6 +98,14 @@ class B2StorageProvider(
     private val sweepPage = (pageSize * 10).coerceAtMost(LARGEST_PAGE)
     /** Ref key to the id of the empty version [create] uploaded, which the first write then removes. */
     private val placeholders = ConcurrentHashMap<String, String>()
+
+    override fun concurrency(ref: NodeRef): StorageConcurrency? {
+        val place = try { place(ref) } catch (_: StorageException) { return null }
+        val path = if (place.atAccount) emptyList() else listOf(place.bucket) +
+            if (place.path.isEmpty()) emptyList() else place.path.split('/')
+        return StorageConcurrency(id, StorageKind.NETWORK, path, read = true, write = true, delete = true,
+            inferredName = if (place.path.isEmpty() && !place.account.wholeAccount) null else path.lastOrNull())
+    }
 
     // Android's createDocument publishes a real empty file. A later save is a separate version.
     internal fun finishDocumentCreation(ref: NodeRef) {
@@ -190,6 +208,11 @@ class B2StorageProvider(
     @Serializable
     private data class VersionRef(val file: NodeRef, val fileId: String)
 
+    private fun versionRef(ref: NodeRef): VersionRef? =
+        if (ref.provider != versionFiles.id) null else try {
+            Json.decodeFromString<VersionRef>(ref.key)
+        } catch (_: IllegalArgumentException) { null }
+
     private fun versionEntry(place: Place, item: B2Item, auth: B2Auth?): Entry =
         fileEntry(place, item.listed(), auth).let { entry ->
             entry.copy(
@@ -198,15 +221,17 @@ class B2StorageProvider(
             )
         }
 
-    private inner class VersionFiles : StorageProvider, BudgetedReads {
+    private inner class VersionFiles : StorageProvider, BudgetedReads, VersionedInputs {
         override val id = "b2-versions"
         override val features = setOf(Feature.NETWORK)
 
+        override fun concurrency(ref: NodeRef): StorageConcurrency? =
+            versionRef(ref)?.file?.let { this@B2StorageProvider.concurrency(it) }?.let {
+                StorageConcurrency(it.endpoint, it.kind, it.path, read = true)
+            }
+
         private suspend fun <T> version(ref: NodeRef, read: (Place, B2Bucket, B2Item, B2Auth) -> T): T {
-            val reference = if (ref.provider != id) null else try {
-                Json.decodeFromString<VersionRef>(ref.key)
-            } catch (_: IllegalArgumentException) { null }
-            val file = reference ?: fail(StorageError.NOT_FOUND, "Invalid file version")
+            val file = versionRef(ref) ?: fail(StorageError.NOT_FOUND, "Invalid file version")
             val place = place(file.file)
             return reading(place, "read file version") { bucket, auth ->
                 val found = bucket.listVersions(place.path, B2VersionCursor(place.path, file.fileId), 1).versions
@@ -534,38 +559,53 @@ class B2StorageProvider(
                     if (!auth.can(READ_FILES)) fail(StorageError.PERMISSION, "Verifying B2 copies requires read access")
                     MoveVerification(bucket, caller)
                 } else null
-                fun removeSource(source: B2Item) = remove(bucket, auth, source.key, keepVersions,
-                    expectedHead = source.fileId.takeIf { checks != null })
+                fun removeSource(source: B2Item, copied: B2Item) {
+                    caller.checkMove()
+                    // SHA verification already rechecks the pinned copies. Even without it,
+                    // losing a destination during the batch must leave its original intact.
+                    if (checks == null && bucket.stat(copied.key)?.fileId != copied.fileId)
+                        throw B2Failure(StorageError.CONFLICT, "The destination changed before removal")
+                    caller.checkMove()
+                    remove(bucket, auth, source.key, keepVersions, expectedHead = source.fileId, caller = caller)
+                }
                 val file = bucket.stat(from.path)
                 if (file != null) {
-                    if (checks != null) caller.ensureActive()
-                    val copied = bucket.copy(file, to.path)
+                    caller.checkMove()
+                    val copied = bucket.copyWithin(file, to)
                     checks?.verify(file, copied)
                     checks?.beforeRemoval()
-                    try { removeSource(file) } catch (failure: B2Failure) {
+                    try { removeSource(file, copied) } catch (failure: B2Failure) {
                         throw B2Failure(failure.reason, "${to.name} is complete, but ${from.name} could not be removed: ${failure.message}", failure)
                     }
                     return@writing fileEntry(to, copied.listed(), auth)
                 }
-                val sources = everythingUnder(bucket, from.folderPrefix)
+                val sources = everythingUnder(bucket, from.folderPrefix, caller)
                 if (sources.isEmpty()) fail(StorageError.NOT_FOUND, "Not found on ${from.account.name}")
-                sources.forEachIndexed { done, source ->
-                    if (checks != null) caller.ensureActive()
-                    val copied = try {
-                        bucket.copy(source, to.folderPrefix + source.key.removePrefix(from.folderPrefix))
-                    } catch (failure: B2Failure) {
-                        // The copies already made are left in place and named, not deleted.
-                        throw B2Failure(failure.reason, "Copied $done of ${sources.size} items to ${to.name} before failing: " +
-                            "${failure.message}. Nothing was removed from ${from.name}.", failure)
+                val done = AtomicInteger()
+                val copies = ConcurrentHashMap<String, B2Item>()
+                try {
+                    moveObjects(sources, refOf(from), caller) { source ->
+                        val copied = bucket.copyWithin(source, to.child(source.key.removePrefix(from.folderPrefix)))
+                        copies[source.key] = copied
+                        done.incrementAndGet()
+                        checks?.verify(source, copied)
                     }
-                    checks?.verify(source, copied)
+                } catch (failure: B2Failure) {
+                    // Wait for every in-flight mutation before reporting how many copies landed.
+                    throw B2Failure(failure.reason, "Copied ${done.get()} of ${sources.size} items to ${to.name} before failing: " +
+                        "${failure.message}. Nothing was removed from ${from.name}.", failure)
                 }
+                caller.checkMove()
                 checks?.beforeRemoval()
-                sources.forEachIndexed { done, source ->
-                    try { removeSource(source) } catch (failure: B2Failure) {
-                        throw B2Failure(failure.reason, "${to.name} is complete, but only $done of ${sources.size} items " +
-                            "were removed from ${from.name}: ${failure.message}", failure)
+                done.set(0)
+                try {
+                    moveObjects(sources, refOf(from), caller) { source ->
+                        removeSource(source, copies.getValue(source.key))
+                        done.incrementAndGet()
                     }
+                } catch (failure: B2Failure) {
+                    throw B2Failure(failure.reason, "${to.name} is complete, but only ${done.get()} of ${sources.size} items " +
+                        "were removed from ${from.name}: ${failure.message}", failure)
                 }
                 folderEntry(to, auth)
             }
@@ -578,19 +618,50 @@ class B2StorageProvider(
         }
     }
 
+    // A prefix move bypasses the engine's individual file transfers. Acquire their usual
+    // per-endpoint slots here, keeping copy and removal as two strictly separate phases.
+    private suspend fun moveObjects(
+        objects: List<B2Item>, folder: NodeRef, caller: CoroutineContext, action: (B2Item) -> Unit,
+    ) {
+        val control = caller[OperationControl]
+        if (control == null) {
+            objects.forEach { caller.checkMove(); action(it) }
+            return
+        }
+        coroutineScope {
+            val next = AtomicInteger()
+            List(minOf(objects.size, control.limits.network)) {
+                async {
+                    while (true) {
+                        caller.checkMove()
+                        val item = objects.getOrNull(next.getAndIncrement()) ?: break
+                        control.file {
+                            control.transfer(folder) {
+                                caller.checkMove()
+                                action(item)
+                            }
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
     private class MoveVerification(private val bucket: B2Bucket, private val caller: CoroutineContext) {
-        private val buffer = ByteArray(128 * 1024)
         private val pinned = ArrayList<B2Item>()
 
         fun verify(source: B2Item, copied: B2Item) {
-            if (source.size != copied.size || !sha256(source).contentEquals(sha256(copied))) {
+            val buffer = ByteArray(128 * 1024)
+            if (source.size != copied.size || !sha256(source, buffer).contentEquals(sha256(copied, buffer))) {
                 throw B2Failure(StorageError.IO, "SHA-256 verification failed for ${copied.key}. The copy remains and all sources were kept.")
             }
-            pinned += source
-            pinned += copied
+            synchronized(pinned) {
+                pinned += source
+                pinned += copied
+            }
         }
 
-        private fun sha256(item: B2Item): ByteArray {
+        private fun sha256(item: B2Item, buffer: ByteArray): ByteArray {
             caller.ensureActive()
             val digest = MessageDigest.getInstance("SHA-256")
             var remaining = item.size
@@ -621,42 +692,56 @@ class B2StorageProvider(
         }
     }
 
-    private fun everythingUnder(bucket: B2Bucket, prefix: String): List<B2Item> = buildList {
+    private fun everythingUnder(bucket: B2Bucket, prefix: String, caller: CoroutineContext): List<B2Item> = buildList {
         var after: String? = null
         do {
+            caller.checkMove()
             val page = bucket.list(prefix, null, after, 1000)
+            if (page.next != null && page.next == after) fail(StorageError.IO, "Folder listing did not advance")
             addAll(page.items)
             after = page.next
         } while (after != null)
     }
 
-    private fun purge(bucket: B2Bucket, key: String, expectedHead: String? = null) {
+    private fun purge(bucket: B2Bucket, key: String, expectedHead: String, caller: CoroutineContext) {
         val versions = bucket.versions(key)
-        if (expectedHead != null && versions.firstOrNull()?.fileId != expectedHead) {
+        if (versions.firstOrNull()?.fileId != expectedHead) {
             throw B2Failure(StorageError.CONFLICT, "$key changed before removal")
         }
-        purgeVersions(bucket, versions)
+        purgeVersions(bucket, versions, caller)
     }
 
-    private fun purgeVersions(bucket: B2Bucket, versions: List<B2Version>, caller: CoroutineContext? = null) {
+    private fun purgeVersions(bucket: B2Bucket, versions: List<B2Version>, caller: CoroutineContext) {
         // Keep the current file (or hide marker) in place until the very last request.
         // A denied or interrupted purge must not make old contents current again.
         for (version in versions.asReversed()) {
-            caller?.ensureActive()
+            caller.checkMove()
             bucket.delete(version)
         }
     }
 
     /** A key that may write but not delete can only hide. */
-    private fun remove(bucket: B2Bucket, auth: B2Auth, key: String, keepVersions: Boolean, expectedHead: String? = null) =
-        if (keepVersions || !auth.can(DELETE_FILES)) bucket.hide(key) else purge(bucket, key, expectedHead)
+    private fun remove(
+        bucket: B2Bucket, auth: B2Auth, key: String, keepVersions: Boolean, expectedHead: String,
+        caller: CoroutineContext, headJustRead: Boolean = false,
+    ) {
+        caller.checkMove()
+        if (!keepVersions && auth.can(DELETE_FILES)) return purge(bucket, key, expectedHead, caller)
+        // deleteObject has just read the head. A move may have spent minutes copying
+        // additional files since its listing, and hide operates by name, not by ID.
+        if (!headJustRead && bucket.stat(key)?.fileId != expectedHead)
+            throw B2Failure(StorageError.CONFLICT, "$key changed before removal")
+        caller.checkMove()
+        bucket.hide(key)
+    }
 
     private fun B2Item.isMarker(place: Place) = key == place.folderPrefix || key == place.folderPrefix + MARKER
 
     override suspend fun delete(ref: NodeRef) = deleteObject(ref, null)
     override suspend fun deleteChecked(entry: Entry) = deleteObject(entry.ref, entry)
+    override suspend fun deleteStaged(entry: Entry) = deleteObject(entry.ref, entry, staged = true)
 
-    private suspend fun deleteObject(ref: NodeRef, expected: Entry?) {
+    private suspend fun deleteObject(ref: NodeRef, expected: Entry?, staged: Boolean = false) {
         val place = place(ref)
         if (place.path.isEmpty()) fail(StorageError.UNSUPPORTED, if (place.atAccount) "An account is removed in Settings" else "A bucket cannot be deleted from here")
         val caller = currentCoroutineContext()
@@ -669,6 +754,8 @@ class B2StorageProvider(
                     // The version list needed for a purge already contains the current metadata.
                     // Delete only those IDs, so an upload arriving after this check survives.
                     val versions = bucket.versions(place.path)
+                    if (staged && versions.size > 1)
+                        fail(StorageError.CONFLICT, "Staging data has additional versions and was kept")
                     val head = versions.firstOrNull()?.item ?: fail(StorageError.CONFLICT, "The file is no longer current")
                     expected.requireSameForDeletion(fileEntry(place, head.listed(), auth))
                     purgeVersions(bucket, versions, caller)
@@ -679,8 +766,7 @@ class B2StorageProvider(
                     expected?.requireSameForDeletion(fileEntry(place, file.listed(), auth))
                     if (expected == null && cache.has(ref.key))
                         fail(StorageError.CONFLICT, "A file now has this folder's name. Refresh before deleting")
-                    caller.ensureActive()
-                    remove(bucket, auth, place.path, keepVersions, expectedHead = file.fileId)
+                    remove(bucket, auth, place.path, keepVersions, file.fileId, caller, headJustRead = true)
                     return@writing
                 }
                 val folder = folderEntry(place, auth)
@@ -691,8 +777,7 @@ class B2StorageProvider(
                 if (page.next != null || page.folders.isNotEmpty() || page.items.any { !it.isMarker(place) || it.size != 0L })
                     fail(StorageError.CONFLICT, "The folder is not empty")
                 // Without a marker the folder went when its last object did, which is what was asked for.
-                caller.ensureActive()
-                page.items.forEach { remove(bucket, auth, it.key, keepVersions, expectedHead = it.fileId) }
+                page.items.forEach { remove(bucket, auth, it.key, keepVersions, it.fileId, caller) }
             }
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
@@ -740,16 +825,54 @@ class B2StorageProvider(
         val auth = reading(place, "authorize") { _, auth -> auth }
         val options = place.account.options
         val partSize = (options.partMegabytes.toLong() * 1_000_000).coerceIn(auth.minimumPartSize, MAX_SINGLE_UPLOAD)
+        val control = OperationControl.current?.takeIf { it.limits.multipart }
+        val placeholder = placeholders[ref.key]
         return B2UploadStream(staging, partSize, place.path, typeFor(place.name, "application/octet-stream"),
             privateSource = currentCoroutineContext()[StorageRun]?.sourcesContainVaultData == true,
             bucket = { unwrapped { sessions.bucket(place.account, place.bucket, withKey) } },
-            onPublished = {
-                // Only the placeholder goes. Content this write covers stays beneath it as an older version.
-                placeholders.remove(ref.key)?.let { empty ->
-                    runCatching { sessions.bucket(place.account, place.bucket, withKey).delete(B2Version(place.path, empty)) }
-                }
-                cache.forget(refOf(place.account.id, place.bucket, place.parentPath).key)
-            })
+            onPublished = { completeWrite(place, ref, placeholder) },
+            extraPart = { control?.tryExtra(ref) })
+    }
+
+    private fun completeWrite(place: Place, ref: NodeRef, placeholder: String?) {
+        // Only the placeholder goes. Content this write covers stays beneath it as an older version.
+        if (placeholder != null && placeholders.remove(ref.key, placeholder)) {
+            runCatching { sessions.bucket(place.account, place.bucket, withKey).delete(B2Version(place.path, placeholder)) }
+        }
+        cache.forget(refOf(place.account.id, place.bucket, place.parentPath).key)
+    }
+
+    override suspend fun copyToStage(source: Entry, staged: Entry): Boolean {
+        val sourceId = source.version ?: return false
+        val size = source.size ?: return false
+        val from = when (source.ref.provider) {
+            id -> place(source.ref)
+            versionFiles.id -> place(versionRef(source.ref)?.takeIf { it.fileId == sourceId }?.file ?: return false)
+            else -> return false
+        }
+        val to = place(staged.ref)
+        if (from.account.id != to.account.id || from.bucket != to.bucket || from.path == to.path ||
+            staged.version == null || placeholders[staged.ref.key] != staged.version) return false
+        val pinned = B2Item(from.path, sourceId, size, source.modified ?: 0L, source.mimeType)
+        writing(to, "copy") { bucket, _ ->
+            bucket.copyWithin(pinned, to)
+            completeWrite(to, staged.ref, staged.version)
+        }
+        return true
+    }
+
+    private fun B2Bucket.copyWithin(source: B2Item, to: Place): B2Item {
+        val control = OperationControl.current
+        if (source.size <= MAX_SINGLE_UPLOAD || control == null) return copy(source, to.path)
+        val permits = mutableListOf<AutoCloseable>()
+        try {
+            if (control.limits.multipart) {
+                while (permits.size < 3) permits += control.tryExtra(refOf(to)) ?: break
+            }
+            return copy(source, to.path, permits.size + 1)
+        } finally {
+            permits.forEach { it.close() }
+        }
     }
 
     override suspend fun isDescendant(candidate: NodeRef, ancestor: NodeRef): Boolean {
@@ -783,8 +906,28 @@ class B2StorageProvider(
                 val source = bucket.stat(from.path)
                     ?: fail(StorageError.UNSUPPORTED, "Only a file can be published under another name; a folder is written where it belongs")
                 // The copy becomes the name's current version in one step; whatever it covers stays stored beneath it.
-                val copied = bucket.copy(source, to.path)
-                try { remove(bucket, auth, from.path, keepVersions = false) } catch (failure: B2Failure) {
+                val copied = bucket.copyWithin(source, to)
+                fun clearStaging() {
+                    // Only the exact object just copied belongs to this commit. An external
+                    // uploader may have published a new version under the same staging key.
+                    if (auth.can(DELETE_FILES)) {
+                        val stagedVersion = bucket.versions(from.path).singleOrNull()
+                        if (stagedVersion?.fileId != source.fileId)
+                            throw B2Failure(StorageError.CONFLICT, "The staged versions changed")
+                        bucket.delete(stagedVersion)
+                    } else {
+                        if (bucket.stat(from.path)?.fileId != source.fileId)
+                            throw B2Failure(StorageError.CONFLICT, "The staged version changed")
+                        bucket.hide(from.path)
+                    }
+                }
+                try {
+                    // Publication already succeeded. A late cancellation can stop cleanup,
+                    // but must not turn that known result into a failed publication.
+                    val control = OperationControl.current
+                    if (control == null) clearStaging()
+                    else if (!control.cleanup { clearStaging() }) retained += "Staging cleanup stopped"
+                } catch (failure: B2Failure) {
                     retained += "The staged copy ${from.name} could not be removed: ${failure.message}"
                 }
                 fileEntry(to, copied.listed(), auth)
@@ -792,7 +935,7 @@ class B2StorageProvider(
         } finally {
             changed(to)
         }
-        retained.forEach { onRetained?.invoke(published.ref, it) }
+        retained.forEach { onRetained?.invoke(staged, it) }
         return published
     }
 
@@ -912,15 +1055,16 @@ class B2StorageProvider(
         timed(what, where(place)) { mapped { block(sessions.session(place.account, withKey)) } }
     }
 
-    private suspend fun <T> reading(place: Place, what: String, block: (B2Bucket, B2Auth) -> T): T = io(place, what, block)
+    private suspend fun <T> reading(place: Place, what: String, block: (B2Bucket, B2Auth) -> T): T =
+        io(place, what) { bucket, auth -> block(bucket, auth) }
 
     /** A change is never cut short by cancellation once sent, so its outcome is always known. */
-    private suspend fun <T> writing(place: Place, what: String, block: (B2Bucket, B2Auth) -> T): T {
+    private suspend fun <T> writing(place: Place, what: String, block: suspend (B2Bucket, B2Auth) -> T): T {
         currentCoroutineContext().ensureActive()
         return withContext(NonCancellable) { io(place, what, block) }
     }
 
-    private suspend fun <T> io(place: Place, what: String, block: (B2Bucket, B2Auth) -> T): T = withContext(Dispatchers.IO) {
+    private suspend fun <T> io(place: Place, what: String, block: suspend (B2Bucket, B2Auth) -> T): T = withContext(Dispatchers.IO) {
         if (place.atAccount) fail(StorageError.UNSUPPORTED, "The account itself holds only buckets; open one")
         timed(what, where(place)) {
             mapped {
@@ -967,6 +1111,12 @@ class B2StorageProvider(
     private fun fail(reason: StorageError, message: String): Nothing = throw StorageException(reason, message)
 
     private companion object {
+        fun CoroutineContext.checkMove() {
+            ensureActive()
+            if (get(OperationControl)?.cancelled == true || OperationControl.current?.cancelled == true)
+                throw CancellationException("B2 operation cancelled")
+        }
+
         const val TAG = "B2"
         const val MARKER = ".bzEmpty"
         const val BATCH = 256

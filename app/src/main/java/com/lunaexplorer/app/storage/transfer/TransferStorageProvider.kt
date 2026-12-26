@@ -5,16 +5,21 @@ import com.lunaexplorer.app.storage.RemoteFailure
 import com.lunaexplorer.app.storage.RemoteReader
 import com.lunaexplorer.app.storage.ShellAddressable
 import com.lunaexplorer.app.storage.ShellLocation
+import com.lunaexplorer.app.storage.storageHost
 import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.CheckedDeletion
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.RootKind
 import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.StorageConcurrency
+import com.lunaexplorer.core.StorageKind
+import com.lunaexplorer.core.AbortableOutput
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.requireSameForDeletion
@@ -68,7 +73,19 @@ class TransferStorageProvider(
         if (seekable) { add(Feature.RANGE_READ); add(Feature.SET_TIMES) }
         else add(Feature.UNGUARDED_REPLACE)
     }
-    private val connections = TransferConnections(connector, credentials, seekable)
+    private val connections = TransferConnections(connector, credentials)
+
+    override fun concurrency(ref: NodeRef): StorageConcurrency? {
+        val place = try { place(ref) } catch (_: StorageException) { return null }
+        val host = storageHost(place.account.host)
+        val path = when {
+            place.path.isEmpty() -> emptyList()
+            '\\' in place.path -> null
+            else -> place.path.split('/')
+        }
+        return StorageConcurrency(host, StorageKind.NETWORK, path, read = true, write = true, delete = true,
+            namespace = "$id:$host:${place.account.port}:${place.account.id}")
+    }
 
     init { require(TransferProtocol.entries.any { it.providerId == id }) }
 
@@ -77,7 +94,7 @@ class TransferStorageProvider(
     override suspend fun shellLocation(ref: NodeRef): ShellLocation? {
         if (!supportsShell) return null
         val place = place(ref)
-        return io(place) { client ->
+        return metadata(place) { client ->
             client.shellPath(place.path)?.let { ShellLocation(place.account.id, it) }
         }
     }
@@ -104,12 +121,12 @@ class TransferStorageProvider(
 
     override suspend fun stat(ref: NodeRef): Entry {
         val place = place(ref)
-        return io(place, deletionSession = true) { client -> entry(place, found(client, place.path)) }
+        return metadata(place, deletionSession = true) { client -> entry(place, found(client, place.path)) }
     }
 
     override fun list(parent: NodeRef, complete: Boolean): Flow<List<Entry>> = flow {
         val place = place(parent)
-        val listed = io(place, deletionSession = true) { client ->
+        val listed = metadata(place, deletionSession = true) { client ->
             client.list(place.path).map { item -> entry(place.child(item.name), item) }
         }
         listed.chunked(256).forEach { emit(it) }
@@ -118,7 +135,7 @@ class TransferStorageProvider(
     override suspend fun child(parent: NodeRef, name: String): Entry? {
         val place = place(parent)
         val at = place.child(name)
-        return io(place) { client ->
+        return metadata(place) { client ->
             requireFolder(found(client, place.path))
             client.stat(at.path)?.let { entry(at, it) }
         }
@@ -302,6 +319,7 @@ class TransferStorageProvider(
         return holding { caller ->
             val client = connect(place.account, caller)
             try {
+                client.cancelWithTransfer()
                 requireFile(found(client, place.path))
                 val stream = client.openStream(place.path)
                 object : InputStream() {
@@ -345,6 +363,7 @@ class TransferStorageProvider(
             budget?.checkCancelled()
             val client = connect(place.account, caller)
             try {
+                client.cancelWithTransfer()
                 val item = found(client, place.path)
                 requireFile(item)
                 val reading = TransferReading(client.openReader(place.path), client, budget)
@@ -365,11 +384,12 @@ class TransferStorageProvider(
         return holding { caller ->
             val client = connect(place.account, caller)
             try {
+                client.cancelWithTransfer()
                 val item = found(client, place.path)
                 requireFile(item)
                 if (item.size != 0L) fail(StorageError.CONFLICT, "Refusing to truncate a nonempty file")
                 val stream = client.write(place.path)
-                object : OutputStream() {
+                object : OutputStream(), AbortableOutput {
                     private var closed = false
                     private fun writing(action: () -> Unit) = try {
                         if (closed) throw ClosedChannelException()
@@ -381,6 +401,12 @@ class TransferStorageProvider(
                     override fun write(value: Int) = writing { stream.write(value) }
                     override fun write(bytes: ByteArray, offset: Int, length: Int) = writing { stream.write(bytes, offset, length) }
                     override fun flush() = writing { stream.flush() }
+                    override fun abort() {
+                        if (closed) return
+                        closed = true
+                        client.discard()
+                        closeQuietly(stream)
+                    }
                     override fun close() {
                         if (closed) return
                         closed = true
@@ -462,12 +488,12 @@ class TransferStorageProvider(
         return connections.acquire(account, caller)
     }
 
-    // FTP logins are normally not pooled. Reuse one control channel for the metadata
-    // and removals of a single recursive delete, never for streams or another job.
+    // Keep the same FTP working directory context throughout a checked deletion.
     private class FtpDeletion(val provider: TransferStorageProvider) : AbstractCoroutineContextElement(Key) {
         companion object Key : CoroutineContext.Key<FtpDeletion>
         val mutex = Mutex()
-        var account: TransferAccount? = null
+        val accounts = mutableMapOf<String, TransferAccount>()
+        val roots = mutableMapOf<String, String>()
         var client: TransferConnections.Lease? = null
     }
 
@@ -481,28 +507,46 @@ class TransferStorageProvider(
         }
     }
 
+    private suspend fun <T> metadata(place: Place, deletionSession: Boolean = false,
+        read: (TransferClient) -> T): T = io(place, deletionSession) { client ->
+        transferLookup(client::discard) { read(client) }
+    }
+
     private suspend fun <T> io(place: Place, deletionSession: Boolean = false,
-        action: suspend (TransferClient) -> T): T = withContext(Dispatchers.IO) {
+        action: suspend (TransferConnections.Lease) -> T): T = withContext(Dispatchers.IO) {
         val caller = currentCoroutineContext()
         mapped {
-            val session = caller[FtpDeletion]
-            if (deletionSession && session != null && session.provider === this@TransferStorageProvider) {
+            val session = caller[FtpDeletion]?.takeIf { deletionSession && it.provider === this@TransferStorageProvider }
+            if (session != null) {
                 session.mutex.withLock {
-                    // A move or archive can also consult another account. Use its own connection below.
-                    val bound = session.account
-                    if (bound != null && bound.id != place.account.id) return@withLock
-                    if (bound != null && bound != place.account)
+                    val bound = session.accounts.getOrPut(place.account.id) { place.account }
+                    if (bound != place.account)
                         fail(StorageError.CONFLICT, "The server settings changed during deletion")
+                    // Concurrent siblings need independent control channels. The pool keeps one
+                    // authenticated connection per active request and reuses only completed ones.
+                    if ((caller[OperationControl]?.limits?.network ?: 1) > 1 ||
+                        session.accounts.keys.first() != place.account.id) return@withLock
                     val client = session.client ?: connect(place.account, caller).also {
-                        session.account = place.account
                         session.client = it
                     }
                     caller.ensureActive()
-                    return@mapped action(client).also { caller.ensureActive() }
+                    try {
+                        return@mapped action(client).also { caller.ensureActive() }
+                    } catch (error: Throwable) {
+                        client.discard()
+                        throw error
+                    }
                 }
             }
             val client = connect(place.account, caller)
             try {
+                if (session != null) client.workingRoot?.let { root ->
+                    session.mutex.withLock {
+                        if (session.roots.getOrPut(place.account.id) { root } != root)
+                            fail(StorageError.CONFLICT, "The FTP working directory changed during deletion")
+                    }
+                }
+                caller.ensureActive()
                 action(client).also { caller.ensureActive() }
             } catch (error: Throwable) {
                 client.discard()

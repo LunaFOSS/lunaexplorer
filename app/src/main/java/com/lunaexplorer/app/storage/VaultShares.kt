@@ -22,6 +22,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.SeekableByteChannel
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -62,7 +63,7 @@ internal class VaultShares(private val context: Context, private val providers: 
                 }
                 checkOpen()
                 return target.position()
-            } catch (error: IOException) {
+            } catch (error: Throwable) {
                 bytes.fill(0, 0, target.limit())
                 throw error
             }
@@ -74,13 +75,14 @@ internal class VaultShares(private val context: Context, private val providers: 
 
     suspend fun create(entry: Entry): Uri = create(listOf(entry)).single()
 
-    fun createPrepared(entry: Entry, channel: SeekableByteChannel): Uri {
+    // A remounted vault may have the same ID. The caller captures the mount before
+    // producing the bytes so a new unlock cannot grant access to an old buffer.
+    fun createPrepared(entry: Entry, channel: SeekableByteChannel, provider: StorageProvider): Uri {
         val uri = Uri.Builder().scheme("content").authority("${context.packageName}.stream")
             .appendPath(UUID.randomUUID().toString()).build()
         try {
             require(entry.ref.isVaultEntry && !entry.directory && Capability.READ in entry.capabilities)
-            if (!withinVaultDeadline()) throw FileNotFoundException("Vault locked")
-            val provider = providers.provider(entry.ref)
+            if (!stillMounted(entry, provider)) throw FileNotFoundException("Vault locked")
             val size = channel.size()
             val grant = Grant(entry.copy(size = size), channel, size) { stillMounted(entry, provider) }
             synchronized(grants) {
@@ -98,15 +100,16 @@ internal class VaultShares(private val context: Context, private val providers: 
 
     suspend fun create(entries: List<Entry>): List<Uri> {
         val uris = ArrayList<Uri>(entries.size)
+        val mounts = entries.map { providers.provider(it.ref) }
         try {
             withContext(Dispatchers.IO) {
-                for (entry in entries) {
+                for ((index, entry) in entries.withIndex()) {
                     ensureActive()
                     require(entry.ref.isVaultEntry && !entry.directory && Capability.READ in entry.capabilities)
                     val uri = Uri.Builder().scheme("content").authority("${context.packageName}.stream")
                         .appendPath(UUID.randomUUID().toString()).build()
                     uris.add(uri)
-                    pin(uri, entry)
+                    pin(uri, entry, mounts[index])
                 }
                 uris.map(::lookup).forEach(Grant::checkOpen)
                 synchronized(grants) {
@@ -124,9 +127,8 @@ internal class VaultShares(private val context: Context, private val providers: 
     private fun stillMounted(entry: Entry, provider: StorageProvider): Boolean =
         withinVaultDeadline() && try { providers.provider(entry.ref) === provider } catch (_: StorageException) { false }
 
-    private suspend fun pin(uri: Uri, entry: Entry) {
-        if (!withinVaultDeadline()) throw FileNotFoundException("Vault locked")
-        val provider = providers.provider(entry.ref)
+    private suspend fun pin(uri: Uri, entry: Entry, provider: StorageProvider) {
+        if (!stillMounted(entry, provider)) throw FileNotFoundException("Vault locked")
         suspend fun checkVersion() {
             if (entry.version == null || provider.stat(entry.ref).version != entry.version) {
                 throw FileNotFoundException("Vault file changed. Select it again.")
@@ -213,7 +215,8 @@ internal class VaultShares(private val context: Context, private val providers: 
                 override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
                     if (released.get()) throw ErrnoException("read", OsConstants.EBADF)
                     return try { grant.read(offset, size, data) }
-                        catch (_: IOException) { throw ErrnoException("read", OsConstants.EIO) }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { throw ErrnoException("read", OsConstants.EIO) }
                 }
 
                 override fun onRelease() = finished()

@@ -24,7 +24,12 @@ data class TransferItem(
 
 // Paths are relative to the configured root; an empty path names the root itself.
 interface TransferClient : Closeable {
+    /** The resolved login directory for protocols that address files relative to it. */
+    val workingRoot: String? get() = null
+    /** Abandon this dedicated client, including any in-flight data channel. */
+    fun abort() = close()
     fun alive(): Boolean = false
+    fun checkAfterIdle(): Boolean = alive()
     fun shellPath(path: String): String? = null
     fun stat(path: String): TransferItem?
     fun list(path: String): List<TransferItem>

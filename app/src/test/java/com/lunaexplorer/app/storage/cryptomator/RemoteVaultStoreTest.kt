@@ -1,16 +1,20 @@
 package com.lunaexplorer.app.storage.cryptomator
 
 import com.lunaexplorer.app.storage.FileVaults
-import com.lunaexplorer.core.ProviderRegistry
-import com.lunaexplorer.core.StorageError
-import com.lunaexplorer.core.StorageException
-import com.lunaexplorer.core.StorageFailureDetail
-import com.lunaexplorer.core.StorageHttpMethod
-import com.lunaexplorer.core.storageFailureDetail
+import com.lunaexplorer.core.*
 import java.io.IOException
 import java.time.Instant
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.Credentials
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -19,6 +23,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import okio.buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -34,7 +39,7 @@ import org.robolectric.RobolectricTestRunner
 class RemoteVaultStoreTest {
     @get:Rule val temporary = TemporaryFolder()
     private val folder = "https://dav.example/remote.php/dav/files/me/a%20vault".toHttpUrl()
-    private val requests = mutableListOf<Request>()
+    private val requests = CopyOnWriteArrayList<Request>()
 
     private fun transport(handle: (Request) -> Response) = OkHttpClient.Builder().addInterceptor { chain ->
         requests += chain.request()
@@ -108,6 +113,180 @@ class RemoteVaultStoreTest {
         }
     }
 
+    @Test fun `revoking DAV still discards all pending uploads when a response close is cancelled`() {
+        val store = dav { request ->
+            val bytes = object : okio.ForwardingSource(Buffer().writeByte(1)) {
+                override fun close() { throw CancellationException() }
+            }.buffer()
+            reply(request, 200).newBuilder().body(object : okhttp3.ResponseBody() {
+                override fun contentType() = null
+                override fun contentLength() = 1L
+                override fun source() = bytes
+            }).build()
+        }
+        store.read("reader")
+        val pending = List(2) { store.write("writer$it", false) }
+        assertThrows(CancellationException::class.java) { store.close() }
+        pending.forEach { output -> assertThrows(IOException::class.java) { output.write(1) } }
+        assertEquals(listOf("GET"), requests.map { it.method })
+    }
+
+    @Test fun `cancelling a DAV upload aborts only its own call and releases its lock`() = runBlocking {
+        val started = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val transport = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            requests += request
+            when (request.method) {
+                "LOCK" -> reply(request, 200, "", "Lock-Token" to "<urn:test:token>")
+                "PROPFIND" -> reply(request, 404)
+                "PUT" -> {
+                    started.countDown()
+                    if (request.url.pathSegments.last() == "stopping") {
+                        val start = System.nanoTime()
+                        while (!chain.call().isCanceled()) {
+                            check(System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10))
+                            Thread.sleep(5)
+                        }
+                        throw IOException("cancelled")
+                    }
+                    check(release.await(10, TimeUnit.SECONDS))
+                    assertFalse(chain.call().isCanceled())
+                    reply(request, 201)
+                }
+                "UNLOCK" -> reply(request, 204)
+                else -> error(request.method)
+            }
+        }.build()
+        WebDavVaultStore(folder, "", "", temporary.root, transport).use { store ->
+            val stopping = OperationControl()
+            val first = async(Dispatchers.IO + stopping) {
+                store.write("first/stopping", false).use { it.write(1) }
+            }
+            val second = async(Dispatchers.IO + OperationControl()) {
+                store.write("second/active", false).use { it.write(2) }
+            }
+            try {
+                assertTrue(started.await(5, TimeUnit.SECONDS))
+                stopping.cancel()
+                try {
+                    first.await()
+                    throw AssertionError("Upload did not stop")
+                } catch (_: CancellationException) {
+                    assertTrue(first.isCancelled)
+                }
+                assertEquals(1, requests.count { it.method == "UNLOCK" })
+                assertFalse(second.isCompleted)
+            } finally { release.countDown() }
+            second.await()
+            assertEquals(2, requests.count { it.method == "UNLOCK" })
+            assertEquals(2, requests.count { it.method == "PUT" })
+            assertTrue(temporary.root.list().orEmpty().isEmpty())
+        }
+    }
+
+    @Test fun `DAV sibling uploads or deletes share a lock and finish before a competing MOVE`() = runBlocking {
+        for (method in listOf("PUT", "DELETE")) {
+            requests.clear()
+            val started = CountDownLatch(2)
+            val release = CountDownLatch(1)
+            dav { request ->
+                when (request.method) {
+                    "LOCK" -> reply(request, 200, "", "Lock-Token" to "<urn:test:token>")
+                    "PROPFIND" -> if (method == "PUT") reply(request, 404) else
+                        reply(request, 207, multistatus(davEntry(request.url.encodedPath, false)))
+                    method -> {
+                        assertEquals("<$folder/parent/> (<urn:test:token>)", request.header("If"))
+                        started.countDown()
+                        check(release.await(10, TimeUnit.SECONDS))
+                        reply(request, if (method == "PUT") 201 else 204)
+                    }
+                    "UNLOCK" -> reply(request, 204)
+                    "MOVE" -> reply(request, 201)
+                    else -> error(request.method)
+                }
+            }.use { store ->
+                store.DeletionLocks().use { locks ->
+                    withContext(OperationControl()) {
+                        val tasks = (0..1).map { index -> async(Dispatchers.IO) {
+                            val path = "parent/file$index"
+                            if (method == "PUT") store.write(path, false).use { it.write(index) }
+                            else locks.withFileLock(path) { store.delete(path, false, "\"v1\"") }
+                        } }
+                        val move = try {
+                            assertTrue(started.await(5, TimeUnit.SECONDS))
+                            assertEquals(1, requests.count { it.method == "LOCK" })
+                            assertFalse(requests.any { it.method == "UNLOCK" })
+                            async(Dispatchers.IO) { store.move("parent/staged", "parent/published") }
+                        } finally { release.countDown() }
+                        tasks.forEach { it.await() }
+                        move.await()
+                    }
+                }
+                assertEquals(1, requests.count { it.method == "UNLOCK" })
+                assertEquals(listOf("UNLOCK", "MOVE"), requests.takeLast(2).map { it.method })
+            }
+        }
+    }
+
+    @Test fun `parallel operation workers share the DAV lock across child cancellation scopes`() = runBlocking {
+        val deleting = CountDownLatch(2)
+        dav { request ->
+            when (request.method) {
+                "LOCK" -> reply(request, 200, "", "Lock-Token" to "<urn:test:token>")
+                "PROPFIND" -> reply(request, 207, multistatus(davEntry(request.url.encodedPath, false)))
+                "DELETE" -> {
+                    deleting.countDown()
+                    check(deleting.await(5, TimeUnit.SECONDS))
+                    reply(request, 204)
+                }
+                "UNLOCK" -> reply(request, 204)
+                else -> error(request.method)
+            }
+        }.use { store ->
+            val memory = MemoryStorageProvider("provider")
+            val files = List(2) { memory.file(memory.root, "file$it", "data") }
+            store.DeletionLocks().use { locks ->
+                val provider = object : StorageProvider by memory, CheckedDeletion {
+                    override fun concurrency(ref: NodeRef) =
+                        StorageConcurrency(id, StorageKind.VAULT, null, delete = true, server = store.server)
+                    override suspend fun deleteChecked(entry: Entry) {
+                        val path = "parent/${entry.name}"
+                        locks.withFileLock(path) { store.delete(path, false, "\"v1\"") }
+                    }
+                }
+                val registry = ProviderRegistry(listOf(provider))
+                withContext(OperationControl(registry)) {
+                    val result = OperationEngine(registry).run(OperationRequest(type = OperationType.DELETE, sources = files))
+                    assertTrue(result.outcomes.toString(), result.successful)
+                }
+            }
+            assertEquals(2, requests.count { it.method == "DELETE" })
+            assertEquals(1, requests.count { it.method == "LOCK" })
+            assertEquals(1, requests.count { it.method == "UNLOCK" })
+        }
+    }
+
+    @Test fun `cancelling a DAV backup rename cannot interrupt the second half or start a new change`() = runBlocking {
+        val control = OperationControl()
+        dav { request ->
+            assertEquals("MOVE", request.method)
+            control.cancel()
+            reply(request, 201)
+        }.use { store ->
+            withContext(control) {
+                store.finishMutation {
+                    store.move("old", "backup")
+                    store.finishMutation { store.move("stage", "old") }
+                }
+                assertThrows(CancellationException::class.java) {
+                    store.finishMutation { store.move("next", "backup2") }
+                }
+                assertEquals(2, requests.size)
+            }
+        }
+    }
+
     @Test fun `DAV sibling deletes share bounded locks and release on failure without retrying`() {
         var deleted = 0
         dav { request ->
@@ -157,6 +336,35 @@ class RemoteVaultStoreTest {
         }
         assertEquals(2, requests.count { it.method == "LOCK" })
         assertEquals(2, requests.count { it.method == "UNLOCK" })
+    }
+
+    @Test fun `DAV cannot remove a different sized upload when the server supplies only weak etags`() {
+        var locked = false
+        dav { request ->
+            when (request.method) {
+                "LOCK" -> {
+                    locked = true
+                    reply(request, 200, "", "Lock-Token" to "<urn:test:token>")
+                }
+                "PROPFIND" -> reply(request, 207,
+                    multistatus(davEntry(request.url.encodedPath, false, if (locked) 97 else 94, "W/\"same\"")))
+                "UNLOCK" -> reply(request, 204)
+                else -> error(request.method)
+            }
+        }.use { store ->
+            val error = assertThrows(StorageException::class.java) { store.delete("entry.c9r", false) }
+            assertEquals(StorageFailureDetail.Delete.CHANGED, error.detail)
+            locked = false
+            requests.clear()
+            val node = CryptomatorNode("private", "entry.c9r", null, 94, 0, null)
+            store.DeletionLocks().use { locks ->
+                val failed = assertThrows(StorageException::class.java) {
+                    locks.withFileLock(node.path) { store.deleteFile(node) }
+                }
+                assertEquals(StorageFailureDetail.Delete.CHANGED, failed.detail)
+            }
+            assertEquals(listOf("LOCK", "PROPFIND", "UNLOCK"), requests.map { it.method })
+        }
     }
 
     @Test fun `a versioned DAV delete checks the version under the lock with one property request`() {
@@ -409,6 +617,31 @@ class RemoteVaultStoreTest {
             tag = "W/\"v1\""
             publish(null)
             assertEquals(2, requests.count { it.method == "PUT" })
+        }
+    }
+
+    @Test fun `S3 cancellation retains control of live responses only until the stream closes`() = runBlocking {
+        val calls = mutableListOf<okhttp3.Call>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            calls += chain.call()
+            reply(chain.request(), 200, "data")
+        }.build()
+        S3VaultStore("https://objects.example".toHttpUrl(), "us-east-1", "archive", "", "id", "secret", "",
+            temporary.root, client).use { store ->
+            val control = OperationControl()
+            withContext(control) {
+                store.read("closed").use { assertEquals(4, it.readBytes().size) }
+                store.read("live").use { body ->
+                    control.cancel()
+                    withTimeout(5_000) { while (!calls.last().isCanceled()) delay(5) }
+                    assertFalse(calls.first().isCanceled())
+                    assertTrue(calls.last().isCanceled())
+                    assertThrows(CancellationException::class.java) { body.read() }
+                    assertThrows(CancellationException::class.java) { store.read("unused") }
+                }
+            }
+            store.read("unrelated").use { assertEquals(4, it.readBytes().size) }
+            assertEquals(3, calls.size)
         }
     }
 

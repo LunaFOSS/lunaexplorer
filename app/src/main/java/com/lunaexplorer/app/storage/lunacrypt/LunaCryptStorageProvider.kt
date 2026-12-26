@@ -2,13 +2,15 @@ package com.lunaexplorer.app.storage.lunacrypt
 
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.storage.MountedFileVault
+import com.lunaexplorer.app.storage.readVaultBytes
 import com.lunaexplorer.app.storage.RememberedVault
 import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.core.Capability
-import com.lunaexplorer.core.CheckedDeletion
+import com.lunaexplorer.core.AtomicTreeDeletion
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
@@ -19,6 +21,10 @@ import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import java.io.ByteArrayInputStream
 import java.io.File
+import com.lunaexplorer.core.AbortableOutput
+import com.lunaexplorer.core.StorageConcurrency
+import com.lunaexplorer.core.StorageKind
+import java.util.concurrent.ConcurrentHashMap
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.io.OutputStream
@@ -30,6 +36,7 @@ import java.nio.channels.NonWritableChannelException
 import java.nio.channels.SeekableByteChannel
 import java.util.UUID
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -66,7 +73,7 @@ internal class LunaCryptStorageProvider private constructor(
     private val cache: File,
     private var mount: Long,
     override val vaultSettingsId: String,
-) : MountedFileVault, CheckedDeletion {
+) : MountedFileVault, AtomicTreeDeletion {
     override val id = "$VAULT_PROVIDER_PREFIX${UUID.randomUUID()}"
     override val features = setOf(Feature.STABLE_KEYS, Feature.RANGE_READ)
     override val backingDirectory: File? = null
@@ -84,7 +91,9 @@ internal class LunaCryptStorageProvider private constructor(
     private val refs = mutableMapOf("" to root)
     private val paths = mutableMapOf(root.key to "")
     private val created = mutableMapOf<String, Long>()
-    private val writers = mutableMapOf<String, VaultWriter>()
+    private val writers = ConcurrentHashMap<String, VaultWriter>()
+    override fun concurrency(ref: NodeRef) = StorageConcurrency(vaultSettingsId, StorageKind.VAULT,
+        null, read = true, write = !readOnly)
 
     override fun namesEqual(first: String, second: String): Boolean = NativeLunaCrypt.namesEqual(first, second)
 
@@ -219,6 +228,48 @@ internal class LunaCryptStorageProvider private constructor(
 
     override suspend fun deleteChecked(entry: Entry) = remove(entry.ref, entry)
 
+    override suspend fun deletionGeneration(): Long = io {
+        checkWritable()
+        native { NativeLunaCrypt.details(mount)[12] }
+    }
+
+    override suspend fun deleteTreesChecked(roots: List<Entry>, generation: Long) {
+        require(roots.isNotEmpty())
+        val caller = currentCoroutineContext()
+        fun checkActive() {
+            caller.ensureActive()
+            if (caller[OperationControl]?.cancelled == true) throw CancellationException("Vault deletion cancelled")
+            checkWritable()
+        }
+        io {
+            val selected = LinkedHashSet<String>()
+            var length = roots.size.toLong() - 1
+            for (root in roots) {
+                checkActive()
+                val location = mutablePath(root.ref)
+                if ('\u0000' in location || !selected.add(location)) fail(StorageError.CONFLICT, "Invalid vault selection")
+                checkNoWriters(location)
+                root.requireSameForDeletion(entry(location))
+                length += location.length
+            }
+            if (length > Int.MAX_VALUE) fail(StorageError.UNSUPPORTED, "Too many vault items selected")
+            // One erasable buffer avoids a JNI local reference for every selected path.
+            val packed = CharArray(length.toInt())
+            try {
+                var at = 0
+                for (location in selected) {
+                    location.toCharArray(packed, at)
+                    at += location.length + 1
+                }
+                checkActive()
+                native { NativeLunaCrypt.removeMany(mount, packed, selected.size, generation) }
+            } finally { packed.fill('\u0000') }
+            created.keys.removeAll { path ->
+                generateSequence(path) { it.substringBeforeLast('/', "").ifEmpty { null } }.any { it in selected }
+            }
+        }
+    }
+
     private suspend fun remove(ref: NodeRef, expected: Entry?) = io {
         checkWritable()
         val location = mutablePath(ref)
@@ -244,7 +295,7 @@ internal class LunaCryptStorageProvider private constructor(
             val location = mutablePath(ref)
             val item = requireEntry(location)
             val revision = created[location]
-            if (item.directory || item.size != 0L || revision == null || revision != item.revision || location in writers) {
+            if (item.directory || item.size != 0L || revision == null || revision != item.revision || writers.containsKey(location)) {
                 fail(StorageError.CONFLICT, "Only a newly created vault file can be written")
             }
             val maximum = native { NativeLunaCrypt.availableBytes(mount) }
@@ -256,6 +307,7 @@ internal class LunaCryptStorageProvider private constructor(
     }
 
     private inner class VaultReader(private val item: LunaCryptNativeEntry, private var reader: Long) : SeekableByteChannel {
+        private val operation = OperationControl.current
         private var at = 0L
         override fun isOpen(): Boolean = synchronized(guard) { reader != 0L && accessible() }
         override fun close() = synchronized(guard) {
@@ -291,7 +343,10 @@ internal class LunaCryptStorageProvider private constructor(
             read
         }
 
-        private fun readInto(buffer: ByteArray, offset: Int, length: Int): Int = native {
+        private fun readInto(buffer: ByteArray, offset: Int, length: Int): Int =
+            readVaultBytes(buffer, offset, ::checkAccess) { nativeRead(buffer, offset, length) }
+
+        private fun nativeRead(buffer: ByteArray, offset: Int, length: Int): Int = native {
             try { NativeLunaCrypt.readerRead(reader, at, buffer, offset, length) }
             catch (failure: LunaCryptNativeException) {
                 if (failure.code != LunaCryptNativeException.READ_REVOKED) throw failure
@@ -305,8 +360,13 @@ internal class LunaCryptStorageProvider private constructor(
             }
         }
 
-        private inline fun <T> readerAccess(block: () -> T): T = synchronized(guard) {
+        private fun checkAccess() {
             if (reader == 0L || !accessible()) throw ClosedChannelException()
+            if (operation?.cancelled == true) throw CancellationException("Vault transfer cancelled")
+        }
+
+        private inline fun <T> readerAccess(block: () -> T): T = synchronized(guard) {
+            checkAccess()
             block()
         }
     }
@@ -317,37 +377,48 @@ internal class LunaCryptStorageProvider private constructor(
         private val caller: CoroutineContext,
         private val maximum: Long,
         private val buffer: LunaCryptWriteBuffer,
-    ) : OutputStream() {
+    ) : OutputStream(), AbortableOutput {
         override fun write(b: Int) {
             val byte = byteArrayOf(b.toByte())
             try { write(byte, 0, 1) } finally { byte.fill(0) }
         }
 
-        override fun write(b: ByteArray, off: Int, len: Int) = synchronized(guard) {
+        // Writers encrypt to independent scratch files. Only close enters the native
+        // container. If both locks are needed, always take guard first (also in lockAll).
+        override fun write(b: ByteArray, off: Int, len: Int) = synchronized(this) {
             if (writers[location] !== this) throw ClosedChannelException()
             try {
                 checkActive()
                 if (len.toLong() > maximum - buffer.size) fail(StorageError.NO_SPACE, "Vault does not have enough free space")
                 buffer.write(b, off, len)
             } catch (failure: Throwable) {
-                writers.remove(location)
+                writers.remove(location, this)
                 try { discard() } catch (closing: Exception) { failure.addSuppressed(closing) }
                 throw failure
             }
         }
 
-        override fun close() = synchronized(guard) {
-            if (!writers.remove(location, this)) return@synchronized
-            buffer.use {
-                checkActive()
-                if (buffer.size > 0) save()
+        override fun close() {
+            synchronized(guard) {
+                synchronized(this) {
+                    if (!writers.remove(location, this)) return
+                    buffer.use {
+                        checkActive()
+                        if (buffer.size > 0) save()
+                    }
+                }
             }
         }
 
-        fun discard() = buffer.close()
+        @Synchronized override fun abort() {
+            if (writers.remove(location, this)) discard()
+        }
+
+        @Synchronized fun discard() = buffer.close()
 
         private fun checkActive() {
             caller.ensureActive()
+            if (caller[OperationControl]?.cancelled == true) throw CancellationException("Vault transfer cancelled")
             if (Thread.currentThread().isInterrupted) throw InterruptedIOException()
             checkWritable()
         }
@@ -427,7 +498,12 @@ internal class LunaCryptStorageProvider private constructor(
 
     private inline fun <T> access(block: () -> T): T = synchronized(guard) {
         if (!accessible()) fail(StorageError.DISCONNECTED, "Vault locked or unavailable")
-        block()
+        val result = block()
+        if (!accessible()) {
+            if (result is ByteArray) result.fill(0)
+            fail(StorageError.DISCONNECTED, "Vault locked or unavailable")
+        }
+        result
     }
 
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { access(block) }
@@ -437,7 +513,7 @@ internal class LunaCryptStorageProvider private constructor(
         return try { io { open().also { resource = it } } }
         catch (failure: Throwable) {
             withContext(NonCancellable + Dispatchers.IO) {
-                try { resource?.close() }
+                try { resource?.let { if (it is AbortableOutput) it.abort() else it.close() } }
                 catch (closing: Exception) { if (closing !== failure) failure.addSuppressed(closing) }
             }
             throw failure
@@ -532,5 +608,6 @@ private fun LunaCryptNativeException.storageFailure(creating: Boolean = false): 
         LunaCryptNativeException.BACKING_BUSY -> StorageError.CONFLICT to "The vault file is in use"
         else -> StorageError.IO to (phase?.let { "Could not ${it.description}" } ?: "LunaCrypt storage operation failed")
     }
-    return StorageException(reason, message, this)
+    return StorageException(reason, message, this, detail = if (!creating && code == LunaCryptNativeException.COMMIT_UNCERTAIN)
+        StorageFailureDetail.UncertainVaultCommit else null)
 }

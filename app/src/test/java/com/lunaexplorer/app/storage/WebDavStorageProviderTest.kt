@@ -7,11 +7,24 @@ import com.lunaexplorer.app.storage.webdav.WebDavStorageProvider
 import com.lunaexplorer.app.storage.webdav.folder
 import com.lunaexplorer.app.storage.webdav.scope
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.StorageKind
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageProviderContract
+import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import okhttp3.Call
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -19,6 +32,9 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -48,6 +64,65 @@ class WebDavStorageProviderTest : StorageProviderContract() {
     @Test fun `discovering configured roots does not contact the server`() = runBlocking {
         assertTrue(provider.roots().single().readOnly)
         assertTrue(server.requests.isEmpty())
+    }
+
+    @Test fun `downloads overlap and cancelling before headers also stops pending metadata without affecting another job`() = runBlocking {
+        val root = freshRoot()
+        val stopping = seedFile(root, "stopping", "cancel")
+        val sibling = seedFile(root, "sibling", "also cancel")
+        val active = seedFile(root, "active", "continue")
+        val storage = requireNotNull(provider.concurrency(stopping))
+        assertEquals("dav.example", storage.endpoint)
+        assertEquals(StorageKind.NETWORK, storage.kind)
+        assertEquals(listOf("stopping"), storage.path)
+        assertTrue(storage.read)
+        assertFalse(storage.write || storage.delete)
+        val started = CountDownLatch(3)
+        server.beforeReply = { call ->
+            if (call.request().url.pathSegments.last() != "active") {
+                started.countDown()
+                for (i in 0..1000) {
+                    if (call.isCanceled()) break
+                    Thread.sleep(5)
+                }
+                throw IOException("Interrupted")
+            }
+        }
+        val operation = OperationControl()
+        val calls = listOf(
+            async(Dispatchers.IO + operation) { runCatching { provider.openRead(stopping).close() }.exceptionOrNull() },
+            async(Dispatchers.IO + operation) { runCatching { provider.openRead(sibling).close() }.exceptionOrNull() },
+            async(Dispatchers.IO + operation) { runCatching { provider.stat(stopping) }.exceptionOrNull() },
+        )
+        try {
+            assertTrue(started.await(5, TimeUnit.SECONDS))
+            assertEquals("continue", provider.openRead(active).use { it.readBytes().decodeToString() })
+        } finally { operation.cancel() }
+        for (pending in calls) assertTrue(pending.await() is CancellationException)
+        val count = server.requests.size
+        withContext(operation) {
+            assertTrue(runCatching { provider.openRead(stopping).close() }.exceptionOrNull() is CancellationException)
+        }
+        assertEquals(count, server.requests.size)
+    }
+
+    @Test fun `download remains cancellable after headers until its stream closes`() = runBlocking {
+        val item = seedFile(freshRoot(), "item", "data")
+        val calls = CopyOnWriteArrayList<Call>()
+        server.beforeReply = { calls += it }
+        val control = OperationControl()
+        withContext(control) {
+            provider.openRead(item).use { assertEquals(4, it.readBytes().size) }
+            provider.openRead(item).use { stream ->
+                control.cancel()
+                withTimeout(5_000) { while (!calls.last().isCanceled()) delay(5) }
+                assertFalse(calls.first().isCanceled())
+                assertTrue(calls.last().isCanceled())
+                assertThrows(CancellationException::class.java) { stream.read() }
+            }
+            Unit
+        }
+        assertEquals(4, provider.openRead(item).use { it.readBytes().size })
     }
 
     @Test fun `encoded names use the real DAV path and foreign hrefs stay out of a listing`() = runBlocking {
@@ -87,6 +162,7 @@ class WebDavStorageProviderTest : StorageProviderContract() {
         login = WebDavLogin(account.scope(), "application password")
         val old = freshRoot()
         account = account.copy(url = "https://other.example/remote.php/dav/files/user/")
+        assertNull(provider.concurrency(old))
         expect(StorageError.NOT_FOUND) { provider.stat(old) }
         expect(StorageError.AUTH) { provider.stat(freshRoot()) }
         assertTrue(server.requests.isEmpty())
@@ -96,13 +172,15 @@ class WebDavStorageProviderTest : StorageProviderContract() {
         val base = requireNotNull(account.folder())
         private val prefix = base.pathSegments.dropLast(1)
         val data = linkedMapOf<List<String>, String?>(emptyList<String>() to null)
-        val requests = mutableListOf<Request>()
+        val requests = CopyOnWriteArrayList<Request>()
+        var beforeReply: (Call) -> Unit = {}
         var redirect: String? = null
         var addSlash = false
         var extraListing = ""
         val transport = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             requests += request
+            beforeReply(chain.call())
             val parts = request.url.pathSegments.dropLastWhile(String::isEmpty).drop(prefix.size)
             val payload = data[parts]
             val location = redirect ?: if (addSlash && payload == null && !request.url.encodedPath.endsWith('/'))

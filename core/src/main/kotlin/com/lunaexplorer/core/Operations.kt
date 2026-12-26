@@ -3,13 +3,20 @@ package com.lunaexplorer.core
 import java.security.MessageDigest
 import kotlinx.serialization.Serializable
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 enum class OperationType { COPY, MOVE, DELETE, RENAME, CREATE_FOLDER, CREATE_ARCHIVE, EXTRACT_ARCHIVE, PROCEDURE }
@@ -125,7 +132,7 @@ data class OperationResult(val requestId: String, val outcomes: List<ItemOutcome
 enum class JournalPhase { STAGING, IN_PLACE, VERIFIED, COMMITTING, PUBLISHED, DELETING_SOURCE, CLEANUP, RETAINED_ARTIFACT }
 enum class ProgressPhase {
     COPYING, VERIFYING, CHECKING_ORIGINAL, CHECKING_DESTINATION, SCANNING, DELETING, OVERWRITING,
-    MOVING, RENAMING, CREATING, COMPRESSING, EXTRACTING, UPDATING_ARCHIVE,
+    MOVING, RENAMING, CREATING, COMPRESSING, EXTRACTING, UPDATING_ARCHIVE, CLEANING_UP,
 }
 
 // Work inside one selected source, separate from the original selection and current file bytes.
@@ -147,6 +154,7 @@ sealed interface OperationEvent {
         val phaseBytes: Long = bytesCopied,
         val phaseTotal: Long? = totalBytes,
         val counts: OperationCounts? = null,
+        val activeFiles: Int = 1,
     ) : OperationEvent
     data class Journal(
         override val requestId: String,
@@ -156,6 +164,7 @@ sealed interface OperationEvent {
         val destination: NodeRef? = null,
         val message: String = "",
         val stagingName: String? = null,
+        val atomicDeleteCount: Int? = null,
     ) : OperationEvent
     data class SourceChanged(
         override val requestId: String,
@@ -175,11 +184,11 @@ sealed interface OperationEvent {
 private const val DELETE_LIST_PASSES = 64
 
 /** Keep a bounded number of complete first passes. Larger trees fall back to fresh listings. */
-private class DeletePlan(val folder: Boolean) {
+private class DeletePlan(val folder: Boolean, val staged: Map<NodeRef, ExpectedOperationSource?>? = null) {
     private val children = mutableMapOf<NodeRef, List<Entry>>()
     private val uncached = mutableMapOf<NodeRef, Int>()
     private var remaining = 16_384
-    var total = 1 // Include the selected folder, removed last.
+    var total = staged?.size ?: 1 // Include the selected folder, removed last.
     private var removed = 0
     val counts get() = if (folder) OperationCounts(removed, total) else null
 
@@ -278,6 +287,14 @@ class OperationEngine(
             }
         }
         onEvent(OperationEvent.Started(request.id, sources.size))
+        if (request.type == OperationType.DELETE && !request.overwriteSource && !request.keepVersions &&
+            request.emptyFolderRoot == null) {
+            val roots = sources.requireNoNulls()
+            val provider = registry.find(roots.first())
+            if (provider is AtomicTreeDeletion && provider !is DeferredWrites && roots.all { it.provider == provider.id }) {
+                return@withContext deleteSelection(provider, request, roots, expectedSources, onEvent)
+            }
+        }
         // DeferredWrites providers read this context element to group the run's writes until flush.
         val run = StorageRun(sourcesContainVaultData = request.sources.any { it.isVaultEntry }, verify = request.verify == true) { name ->
             onEvent(OperationEvent.Progress(request.id, null, name, 0L, null, 0, 0, ProgressPhase.UPDATING_ARCHIVE))
@@ -285,49 +302,85 @@ class OperationEngine(
         // Verification and source removal must see the finished archive, including deferred member edits.
         val afterFlush = mutableListOf<suspend () -> Unit>()
         var applied = false
-        val outcomes = mutableListOf<ItemOutcome>()
-        val lastProgressAt = LongArray(ProgressPhase.entries.size)
+        val batch = Batch(sources.size, onEvent)
+        val outcomes = arrayOfNulls<ItemOutcome>(sources.size)
         // (folder, isDirectory) pairs found unable to rename what they create; later items skip the staging probe.
-        val inPlaceDestinations = mutableSetOf<Pair<NodeRef, Boolean>>()
+        val inPlaceDestinations = ConcurrentHashMap.newKeySet<Pair<NodeRef, Boolean>>()
+        val control = currentCoroutineContext()[OperationControl]
+        val deletionScope = sharedDeletionProvider(request, control)
+
+        suspend fun process(index: Int, source: NodeRef?, selected: Entry?, failure: Exception? = null) {
+            ensureOperationActive()
+            val session = Session(request, source, ItemProgress(source, batch), batch::emit,
+                inPlaceDestinations = inPlaceDestinations, password = password,
+                afterFlush = afterFlush, expectedSources = expectedSources)
+            val outcome = try {
+                if (failure != null) throw failure
+                when (request.type) {
+                    OperationType.COPY, OperationType.MOVE -> requireNotNull(source).let { session.transfer(it, folderCopyTargets[it], selected) }
+                    OperationType.DELETE -> session.delete(requireNotNull(source), selected, deletionScope)
+                    OperationType.RENAME -> session.rename(requireNotNull(source))
+                    OperationType.CREATE_FOLDER -> session.createFolder()
+                    OperationType.CREATE_ARCHIVE -> session.createArchive()
+                    OperationType.EXTRACT_ARCHIVE -> session.extractArchive(requireNotNull(source))
+                    OperationType.PROCEDURE -> throw IllegalArgumentException("Procedures must run through the operation queue")
+                }
+            } catch (failure: Exception) {
+                val artifacts = withContext(NonCancellable) { session.cleanup() }
+                // An aborted provider call can surface as an I/O error instead of a cancellation.
+                if (failure is CancellationException || !currentCoroutineContext().isActive || control?.cancelled == true) {
+                    withContext(NonCancellable) {
+                        batch.emit(OperationEvent.ItemFinished(request.id, ItemOutcome(source, session.published,
+                            ItemStatus.CANCELLED, "Cancelled. Completed changes are retained; review any published destination.",
+                            artifacts = artifacts)))
+                    }
+                    if (failure is CancellationException) throw failure
+                    throw CancellationException("Operation cancelled", failure)
+                }
+                val reason = classify(failure)
+                val conflict = failure as? NameConflictException
+                ItemOutcome(source, session.published, if (conflict != null) ItemStatus.CONFLICT else ItemStatus.FAILED,
+                    failure.message ?: "Storage operation failed", reason, artifacts,
+                    sourceDirectory = conflict?.directory == true, conflictName = conflict?.name,
+                    canMerge = conflict?.canMerge != false,
+                    errno = (failure as? StorageException)?.errno, detail = failure.storageFailureDetail)
+            }
+            outcomes[index] = outcome
+            batch.lock.withLock {
+                batch.completed++
+                onEvent(OperationEvent.ItemFinished(request.id, outcome))
+            }
+        }
+
+        suspend fun execute() = coroutineScope {
+            val files = OperationFiles(this)
+            for ((index, source) in sources.withIndex()) {
+                ensureOperationActive()
+                val candidate = try {
+                    if (source != null && control != null && sources.size > 1)
+                        parallelFile(request, source, control, deletionScope) else null
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    files.finish()
+                    process(index, source, null, failure)
+                    continue
+                }
+                if (candidate == null || candidate.entry.directory || candidate.entry.link) {
+                    files.finish()
+                    process(index, source, candidate?.entry)
+                } else {
+                    files.submit(candidate.width, candidate.entry.name, candidate.target) {
+                        process(index, source, candidate.entry)
+                    }
+                }
+            }
+            files.finish()
+        }
+
         try {
             withContext(run) {
-                for (source in sources) {
-                    currentCoroutineContext().ensureActive()
-                    val progress = ItemProgress(source, outcomes.size, sources.size, lastProgressAt)
-                    val session = Session(request, source, progress, onEvent,
-                        inPlaceDestinations = inPlaceDestinations, password = password,
-                        afterFlush = afterFlush, expectedSources = expectedSources)
-                    val outcome = try {
-                        when (request.type) {
-                            OperationType.COPY, OperationType.MOVE -> requireNotNull(source).let { session.transfer(it, folderCopyTargets[it]) }
-                            OperationType.DELETE -> session.delete(requireNotNull(source))
-                            OperationType.RENAME -> session.rename(requireNotNull(source))
-                            OperationType.CREATE_FOLDER -> session.createFolder()
-                            OperationType.CREATE_ARCHIVE -> session.createArchive()
-                            OperationType.EXTRACT_ARCHIVE -> session.extractArchive(requireNotNull(source))
-                            OperationType.PROCEDURE -> throw IllegalArgumentException("Procedures must run through the operation queue")
-                        }
-                    } catch (cancelled: CancellationException) {
-                        withContext(NonCancellable) {
-                            val artifacts = session.cleanup()
-                            onEvent(OperationEvent.ItemFinished(request.id, ItemOutcome(source, session.published,
-                                ItemStatus.CANCELLED, "Cancelled. Completed changes are retained; review any published destination.",
-                                artifacts = artifacts)))
-                        }
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        val artifacts = withContext(NonCancellable) { session.cleanup() }
-                        val reason = classify(failure)
-                        val conflict = failure as? NameConflictException
-                        ItemOutcome(source, session.published, if (conflict != null) ItemStatus.CONFLICT else ItemStatus.FAILED,
-                            failure.message ?: "Storage operation failed", reason, artifacts,
-                            sourceDirectory = conflict?.directory == true, conflictName = conflict?.name,
-                            canMerge = conflict?.canMerge != false,
-                            errno = (failure as? StorageException)?.errno, detail = failure.storageFailureDetail)
-                    }
-                    outcomes += outcome
-                    onEvent(OperationEvent.ItemFinished(request.id, outcome))
-                }
+                if (deletionScope == null) execute() else deletionScope.withDeletionScope { execute() }
             }
             // Deferred writes are applied once per run. A flush failure must propagate: items have
             // already reported success on the strength of it.
@@ -335,13 +388,127 @@ class OperationEngine(
             // Sources of deferred moves go only after the flush, so a failed flush cannot lose the file.
             afterFlush.forEach { it() }
             applied = true
-            OperationResult(request.id, outcomes.toList()).also { onEvent(OperationEvent.Finished(it)) }
+            OperationResult(request.id, outcomes.requireNoNulls().toList()).also { onEvent(OperationEvent.Finished(it)) }
         } finally {
             // On failure or cancellation, drop the run's unapplied deferred writes.
             if (!applied) withContext(NonCancellable) {
                 registry.all.filterIsInstance<DeferredWrites>().forEach { runCatching { it.discardPending(run) } }
             }
         }
+    }
+
+    private suspend fun deleteSelection(
+        provider: AtomicTreeDeletion, request: OperationRequest, roots: List<NodeRef>,
+        expected: Map<NodeRef, ExpectedOperationSource>, emit: suspend (OperationEvent) -> Unit,
+    ): OperationResult {
+        val id = request.id
+        val entries = ArrayList<Entry>(roots.size)
+        val included = mutableSetOf<NodeRef>()
+        suspend fun progress(phase: ProgressPhase, counts: OperationCounts) {
+            emit(OperationEvent.Progress(id, null, "", 0L, null, 0, 1, phase, counts = counts))
+        }
+        val failure = try {
+            ensureOperationActive()
+            val generation = provider.deletionGeneration()
+            progress(ProgressPhase.SCANNING, OperationCounts(0))
+            var last = System.nanoTime()
+            suspend fun scanned(count: Int) {
+                ensureOperationActive()
+                val now = System.nanoTime()
+                if (now - last >= 150_000_000L) {
+                    progress(ProgressPhase.SCANNING, OperationCounts(count))
+                    last = now
+                }
+            }
+            for (ref in roots) {
+                ensureOperationActive()
+                val entry = provider.deletionEntry(ref)
+                expected[ref]?.requireDeleteMatch(entry)
+                entries.add(entry)
+                if (ref in included) continue
+                if (!entry.directory) {
+                    requireCapability(entry, Capability.DELETE)
+                    included.add(ref)
+                    scanned(included.size)
+                    continue
+                }
+                val seen = mutableSetOf<NodeRef>()
+                requireDeletableTree(provider, entry, seen, plan = DeletePlan(true)) {
+                    scanned(included.size + seen.size)
+                }
+                included.addAll(seen)
+                scanned(included.size)
+            }
+            emit(OperationEvent.Journal(id, JournalPhase.DELETING_SOURCE, null,
+                message = "Deleting ${included.size} items in one transaction", atomicDeleteCount = included.size))
+            progress(ProgressPhase.DELETING, OperationCounts(0, included.size))
+            ensureOperationActive()
+            val control = currentCoroutineContext()[OperationControl]
+            if (control == null) provider.deleteTreesChecked(entries, generation)
+            else control.transfer(roots.first()) { provider.deleteTreesChecked(entries, generation) }
+            null
+        } catch (cancelled: CancellationException) { throw cancelled }
+        catch (error: Exception) { ensureOperationActive(); error }
+
+        // One commit covers the full selection. Never fall back to individual deletes after an error.
+        val reason = failure?.let(::classify)
+        val outcomes = roots.map { ref ->
+            if (failure == null) ItemOutcome(ref, status = ItemStatus.SUCCESS, message = "Deleted")
+            else ItemOutcome(ref, status = ItemStatus.FAILED, error = reason, message = "Batch deletion failed",
+                detail = failure.storageFailureDetail)
+        }
+        return withContext(NonCancellable) {
+            for ((index, outcome) in outcomes.withIndex()) {
+                if (failure == null) emit(OperationEvent.SourceChanged(id, roots[index], subtree = entries[index].directory,
+                    counts = OperationCounts(included.size, included.size)))
+                emit(OperationEvent.ItemFinished(id, outcome))
+            }
+            OperationResult(id, outcomes).also { emit(OperationEvent.Finished(it)) }
+        }
+    }
+
+    private class Batch(val total: Int, val publish: suspend (OperationEvent) -> Unit) {
+        val lock = Mutex()
+        var completed = 0
+        val active = AtomicInteger()
+        val lastAt = LongArray(ProgressPhase.entries.size)
+        suspend fun emit(event: OperationEvent) = lock.withLock { publish(event) }
+    }
+
+    private fun sharedDeletionProvider(request: OperationRequest, control: OperationControl?): CheckedDeletion? {
+        if (control == null || request.type != OperationType.DELETE || request.sources.size <= 1 ||
+            request.emptyFolderRoot != null || request.overwriteSource) return null
+        val first = request.sources.first()
+        val provider = registry.all.firstOrNull { it.id == first.provider } as? CheckedDeletion ?: return null
+        val root = provider.concurrency(first) ?: return null
+        if (!root.delete || provider is DeferredWrites) return null
+        for (source in request.sources) {
+            if (source.provider != provider.id) return null
+            val storage = provider.concurrency(source) ?: return null
+            if (!storage.delete || storage.endpoint != root.endpoint || storage.namespace != root.namespace) return null
+        }
+        return provider
+    }
+
+    private class Candidate(val entry: Entry, val target: StorageProvider, val width: Int)
+
+    private suspend fun parallelFile(request: OperationRequest, source: NodeRef, control: OperationControl,
+        deletion: CheckedDeletion?): Candidate? {
+        if (deletion != null) {
+            val width = control.parallelism(source)
+            return if (width > 1) Candidate(deletion.deletionEntry(source), deletion, width) else null
+        }
+        val destination = request.destination ?: return null
+        if (request.type != OperationType.COPY && request.type != OperationType.MOVE ||
+            request.type == OperationType.MOVE && (source.provider == destination.provider || control.parallelism(source) <= 1) ||
+            request.overwriteSource || request.name != null || request.folderCopyTargets.isNotEmpty() ||
+            request.conflictPolicy != ConflictPolicy.ASK && request.conflictPolicy != ConflictPolicy.SKIP) return null
+        val width = control.parallelism(source, destination)
+        if (width <= 1) return null
+        val target = registry.provider(destination)
+        val origin = registry.provider(source)
+        if (target is DeferredWrites || origin is DeferredWrites) return null
+        return Candidate(origin.stat(source), target, width)
     }
 
     private fun protectOpenVaults(request: OperationRequest) {
@@ -352,7 +519,7 @@ class OperationEngine(
     }
 
     // A merge opens a session per child, but its byte count belongs to the selected folder.
-    private class ItemProgress(val source: NodeRef?, val completed: Int, val total: Int, val lastAt: LongArray) {
+    private class ItemProgress(val source: NodeRef?, val batch: Batch) {
         var copied = 0L
         var size: Long? = null
         var files: OperationCounts? = null
@@ -371,8 +538,10 @@ class OperationEngine(
         val password: String = "",
         private val expectedSources: Map<NodeRef, ExpectedOperationSource>,
     ) {
-        private var staged: NodeRef? = null
-        /** The archive engine's staging file. It deletes it itself; tracked only to report a leftover. */
+        private var staged: Entry? = null
+        /** The last known state of a staged file outside the copy manifest, including an empty rename probe. */
+        private var stageState: ExpectedOperationSource? = null
+        /** A stage still owned by the archive writer, including when publication is uncertain. */
         private var archiveStaging: NodeRef? = null
         private var checkArchiveOutput: (suspend () -> Unit)? = null
         private val onPublishedCheck: ((suspend () -> Unit) -> Unit)? =
@@ -389,7 +558,7 @@ class OperationEngine(
         private val retainedByCommit = linkedSetOf<NodeRef>()
         private val nestedArtifacts = mutableListOf<NodeRef>()
 
-        private suspend fun journal(phase: JournalPhase, artifact: NodeRef? = staged, message: String = "", stagingName: String? = null) {
+        private suspend fun journal(phase: JournalPhase, artifact: NodeRef? = staged?.ref, message: String = "", stagingName: String? = null) {
             emit(OperationEvent.Journal(request.id, phase, source, artifact, request.destination, message, stagingName))
         }
 
@@ -405,9 +574,25 @@ class OperationEngine(
             expectedSources[ref]?.requireMatch(provider.stat(ref))
         }
 
-        suspend fun transfer(ref: NodeRef, folderCopy: FolderCopyTarget? = null): ItemOutcome {
+        private suspend fun <T> transferFile(ref: NodeRef, target: NodeRef?, action: suspend () -> T): T {
+            val control = currentCoroutineContext()[OperationControl] ?: return action()
+            return control.transfer(ref, target) {
+                itemProgress.batch.active.incrementAndGet()
+                try { action() } finally { itemProgress.batch.active.decrementAndGet() }
+            }
+        }
+
+        suspend fun transfer(ref: NodeRef, folderCopy: FolderCopyTarget? = null, selected: Entry? = null): ItemOutcome {
             val origin = registry.provider(ref)
-            val original = selectedSource(origin, ref)
+            val original = selected ?: selectedSource(origin, ref)
+            if (selected != null) expectedSources[ref]?.requireMatch(original)
+            if (original.ref != ref) throw StorageException(StorageError.CONFLICT, "The provider returned a different item")
+            return if (original.directory) transfer(origin, original, folderCopy)
+                else transferFile(ref, request.destination) { transfer(origin, original, folderCopy) }
+        }
+
+        private suspend fun transfer(origin: StorageProvider, original: Entry, folderCopy: FolderCopyTarget?): ItemOutcome {
+            val ref = original.ref
             // Merge sessions share the selected folder's counter. Discover files as we copy.
             if (depth == 0 && original.directory) itemProgress.files = OperationCounts(0, files = true)
             val root = request.destination ?: throw IllegalArgumentException("A destination folder is required")
@@ -450,6 +635,7 @@ class OperationEngine(
             if (request.type == OperationType.MOVE && replace == null && parent.provider == ref.provider) {
                 progress(original.name, ProgressPhase.MOVING, force = depth == 0)
                 recheckSelectedSource(origin, ref)
+                ensureOperationActive()
                 val relocated = try {
                     removing { origin.relocate(ref, parent, finalName) }
                 } catch (failed: StorageException) {
@@ -475,7 +661,7 @@ class OperationEngine(
             // before removing the source, except when an existing file needs protection first.
             verifyPublished = verify && replace == null &&
                 (target is DeferredWrites || request.type == OperationType.MOVE && request.involvesVault)
-            copyTree(origin, original, target, created, 0, replacing = replace != null)
+            copyTree(origin, original, target, created, replacing = replace != null)
             val transferred = itemProgress.copied - before
             val checked = verify && !verifyPublished && manifest.any { !it.entry.directory }
             progress(original.name, if (checked) ProgressPhase.VERIFYING else ProgressPhase.COPYING,
@@ -487,7 +673,7 @@ class OperationEngine(
                 }
             }
             if (checked) journal(JournalPhase.VERIFIED, message = "Copied files matched SHA-256")
-            currentCoroutineContext().ensureActive()
+            ensureOperationActive()
             val committed = if (inPlaceName != null) {
                 if (folderCopy != null) {
                     if (resolveFolderCopyParent(root, folderCopy, create = false) != parent) failChangedComparisonTarget()
@@ -519,6 +705,7 @@ class OperationEngine(
                     }
                     else -> replace
                 }
+                ensureOperationActive()
                 try {
                     target.commit(created.ref, parent, finalName, verifiedReplace) { retained, message ->
                         retainedByCommit += retained
@@ -545,7 +732,7 @@ class OperationEngine(
                 // A DeferredWrites destination is not written until the run flushes; deleting the
                 // source now would lose the file if that flush failed.
                 if (target is DeferredWrites) afterFlush += { removing { deleteMovedTree(origin) } }
-                else removing { deleteMovedTree(origin) }
+                else removing { deleteMovedTree(origin, holdsFileSlot = !original.directory) }
             } else if (verifyPublished) {
                 committedEntry = committed
                 afterFlush += {
@@ -553,14 +740,16 @@ class OperationEngine(
                     for (snapshot in manifest) {
                         if (snapshot.entry.directory) continue
                         val saved = destinations.getValue(snapshot.entry.ref)
-                        verifyFile(target, saved.ref, saved.name, requireNotNull(snapshot.hash))
+                        transferFile(snapshot.entry.ref, saved.ref) {
+                            verifyFile(target, saved.ref, saved.name, requireNotNull(snapshot.hash))
+                        }
                         journal(JournalPhase.VERIFIED, saved.ref, "Saved archive member matched SHA-256")
                     }
                 }
             }
             return ItemOutcome(ref, committed.ref, ItemStatus.SUCCESS,
                 "${if (request.type == OperationType.MOVE) "Moved" else "Copied"} ${original.name}",
-                artifacts = retainedByCommit.toList(), comparedCopy = folderCopy?.let {
+                artifacts = retainedByCommit.toList(), comparedCopy = folderCopy?.takeUnless { origin is VersionedInputs }?.let {
                     ComparedCopy(it.path, ExpectedOperationSource(original), ExpectedOperationSource(committed),
                         requireNotNull(manifest.single().hash).digest.toHexString(), verified = verify)
                 })
@@ -584,6 +773,7 @@ class OperationEngine(
                     requireCapability(authoritative, Capability.CREATE)
                     registry.protectVaultBacking(folder.ref)
                     journal(JournalPhase.COMMITTING, null, "Creating folder $name")
+                    ensureOperationActive()
                     val made = target.create(folder.ref, name, directory = true)
                     journal(JournalPhase.PUBLISHED, made.ref, "Created folder $name")
                     emit(OperationEvent.ItemFinished(request.id, ItemOutcome(null, made.ref, ItemStatus.SUCCESS, "Created folder $name")))
@@ -616,8 +806,10 @@ class OperationEngine(
                 val stageName = ".luna-${request.id.take(12)}-${UUID.randomUUID()}.partial$extension"
                 // Journal the name before create so an interruption between create and stat is traceable.
                 journal(JournalPhase.STAGING, null, "Creating $stageName in ${targetFolder.name}", stagingName = stageName)
+                ensureOperationActive()
                 val stage = target.create(parent, stageName, original.directory, original.mimeType)
-                staged = stage.ref
+                staged = stage
+                if (!stage.directory) stageState = ExpectedOperationSource(stage)
                 if (Capability.RENAME in stage.capabilities) {
                     journal(JournalPhase.STAGING, stage.ref, "Staging ${original.name}")
                     return stage
@@ -625,8 +817,16 @@ class OperationEngine(
                 journal(JournalPhase.CLEANUP, stage.ref,
                     "${targetFolder.name} cannot rename what it creates, so nothing can be staged in it")
                 // Delete the empty probe. [staged] is still set, so cleanup reports it if this fails.
-                target.delete(stage.ref)
+                ensureOperationActive()
+                registry.protectVaultBacking(stage.ref, includesChildren = stage.directory)
+                if (target is CheckedDeletion) target.deleteStaged(stage)
+                else {
+                    stage.requireSameForDeletion(target.deletionEntry(stage.ref))
+                    ensureOperationActive()
+                    target.delete(stage.ref)
+                }
                 staged = null
+                stageState = null
                 inPlaceDestinations += known
             }
             // Without rename, replacing would mean deleting the existing file first.
@@ -634,8 +834,10 @@ class OperationEngine(
                 "${targetFolder.name} cannot overwrite ${replace.name}; choose keep both or skip")
             journal(JournalPhase.IN_PLACE, null,
                 "Creating $finalName in ${targetFolder.name}; it cannot be staged, so it is incomplete until the write finishes")
+            ensureOperationActive()
             val created = target.create(parent, finalName, original.directory, original.mimeType)
-            staged = created.ref
+            staged = created
+            if (!created.directory) stageState = ExpectedOperationSource(created)
             inPlaceName = finalName
             journal(JournalPhase.IN_PLACE, created.ref, "Writing ${original.name} straight into $finalName")
             return created
@@ -668,7 +870,7 @@ class OperationEngine(
             var skippedChildren = 0
             val failures = mutableListOf<String>()
             for (child in children) {
-                currentCoroutineContext().ensureActive()
+                ensureOperationActive()
                 val nested = Session(
                     request.copy(destination = destination.ref, name = null, conflictPolicy = ConflictPolicy.MERGE),
                     child.ref, itemProgress, emit, depth + 1, present, inPlaceDestinations,
@@ -713,6 +915,7 @@ class OperationEngine(
                 checkVaultDestination(destination.ref)
                 registry.protectVaultBacking(original.ref, includesChildren = true)
                 emptied?.requireMatch(origin.stat(original.ref))
+                ensureOperationActive()
                 removing {
                     if (origin is CheckedDeletion) origin.deleteChecked(original) else origin.delete(original.ref)
                 }
@@ -723,74 +926,121 @@ class OperationEngine(
                     if (skippedChildren > 0) "; $skippedChildren kept in the source folder" else "")
         }
 
-        private suspend fun copyTree(origin: StorageProvider, item: Entry, target: StorageProvider, created: Entry,
-            depth: Int, sourceParent: NodeRef? = null, replacing: Boolean = false) {
-            currentCoroutineContext().ensureActive()
-            if (depth > 256 || !visited.add(item.ref)) {
-                throw StorageException(StorageError.UNSUPPORTED, "Cyclic or excessively deep folder tree")
-            }
-            recheckSelectedSource(origin, item.ref)
-            if (item.directory) {
-                requireCapability(item, Capability.LIST)
-                requireCapability(created, Capability.CREATE)
-                val snapshot = Snapshot(item, null, mutableListOf(), sourceParent)
+        private suspend fun copyTree(origin: StorageProvider, root: Entry, target: StorageProvider, created: Entry,
+            replacing: Boolean) = coroutineScope {
+            val control = if (!root.directory || target is DeferredWrites || origin is DeferredWrites) null
+                else currentCoroutineContext()[OperationControl]
+            val files = OperationFiles(this)
+
+            suspend fun copy(item: Entry, parent: Entry, sourceParent: NodeRef?, depth: Int) {
+                ensureOperationActive()
+                if (depth > 256 || !visited.add(item.ref)) {
+                    throw StorageException(StorageError.UNSUPPORTED, "Cyclic or excessively deep folder tree")
+                }
+                // Reserve the manifest position before dispatch. Moves process this list in reverse order.
+                val children = if (item.directory) mutableListOf<NodeRef>() else null
+                val snapshot = Snapshot(item, null, children, sourceParent)
                 manifest += snapshot
+                if (!item.directory) {
+                    if (sourceParent == null) copyFile(origin, snapshot, target, created, replacing)
+                    else files.submit(if (item.link) 1 else control?.parallelism(item.ref, parent.ref) ?: 1, item.name, target) {
+                        transferFile(item.ref, parent.ref) {
+                            checkSpace(target, parent.ref, item.size)
+                            ensureOperationActive()
+                            val output = target.create(parent.ref, item.name, false, item.mimeType)
+                            copyFile(origin, snapshot, target, output, replacing)
+                        }
+                    }
+                    return
+                }
+                files.finish()
+                val folder = if (sourceParent == null) created else target.create(parent.ref, item.name, true, item.mimeType)
+                snapshot.stagedFile = folder.ref
+                recheckSelectedSource(origin, item.ref)
+                requireCapability(item, Capability.LIST)
+                requireCapability(folder, Capability.CREATE)
                 origin.list(item.ref, complete = true).collect { batch ->
                     for (child in batch) {
-                        currentCoroutineContext().ensureActive()
                         validateName(child.name)
-                        snapshot.children!!.add(child.ref)
-                        if (!child.directory) checkSpace(target, created.ref, child.size)
-                        val newChild = target.create(created.ref, child.name, child.directory, child.mimeType)
-                        copyTree(origin, child, target, newChild, depth + 1, item.ref)
+                        children!!.add(child.ref)
+                        copy(child, folder, item.ref, depth + 1)
                     }
                 }
+                files.finish()
+            }
+
+            copy(root, created, null, 0)
+        }
+
+        private suspend fun copyFile(origin: StorageProvider, snapshot: Snapshot, target: StorageProvider,
+            created: Entry, replacing: Boolean) {
+            val item = snapshot.entry
+            snapshot.stagedFile = created.ref
+            snapshot.saved = ExpectedOperationSource(created)
+            recheckSelectedSource(origin, item.ref)
+            requireCapability(item, Capability.READ)
+            requireCapability(created, Capability.WRITE)
+            if (verify) requireCapability(created, Capability.READ)
+            val expected = expectedSources[item.ref]?.sha256
+            val weakSource = request.type == OperationType.MOVE &&
+                (item.size == null || item.version == null && (item.modified == null || item.ref.isVaultEntry))
+            val prepared = expected?.takeIf { verify && !verifyPublished && request.type == OperationType.COPY }
+            val recordBackup = request.folderCopyTargets.isNotEmpty() && origin !is VersionedInputs
+            val digest = if (prepared == null && (verify || weakSource || request.overwriteSource || expected != null ||
+                recordBackup)) MessageDigest.getInstance("SHA-256") else null
+            var count = 0L
+            progress(item.name, ProgressPhase.COPYING, count, item.size, force = true)
+            ensureOperationActive()
+            if (request.type == OperationType.COPY && !verify && digest == null && !request.involvesVault &&
+                item.size != null && target is ServerSideCopy && target.copyToStage(item, created)) {
+                count = item.size
+                progress(item.name, ProgressPhase.COPYING, count, item.size, copied = count)
             } else {
-                requireCapability(item, Capability.READ)
-                requireCapability(created, Capability.WRITE)
-                if (verify) requireCapability(created, Capability.READ)
-                val expected = expectedSources[item.ref]?.sha256
-                // A vault server may give only a whole-second timestamp for an unversioned file.
-                val weakSource = request.type == OperationType.MOVE &&
-                    (item.size == null || item.version == null && (item.modified == null || item.ref.isVaultEntry))
-                // A queued share may already have a fingerprint of the sender's stream.
-                // Compare the staged destination directly to it, without hashing a third time.
-                val prepared = expected?.takeIf { verify && !verifyPublished && request.type == OperationType.COPY }
-                val digest = if (prepared == null && (verify || weakSource || request.overwriteSource || expected != null ||
-                    request.folderCopyTargets.isNotEmpty())) MessageDigest.getInstance("SHA-256") else null
-                var count = 0L
-                progress(item.name, ProgressPhase.COPYING, count, item.size, force = true)
                 origin.openRead(item.ref).use { input ->
-                    target.openWrite(created.ref).use { output ->
+                    ensureOperationActive()
+                    target.openWrite(created.ref).useForWrite { output ->
+                        // A partial stream can change size and timestamps in place. Versioned
+                        // storage instead retains the placeholder until the upload publishes.
+                        if (Feature.VERSIONED !in target.features) snapshot.saved = null
                         val buffer = ByteArray(128 * 1024)
                         while (true) {
-                            currentCoroutineContext().ensureActive()
+                            ensureOperationActive()
                             val read = input.read(buffer)
+                            ensureOperationActive()
                             if (read < 0) break
                             if (read == 0) continue
                             output.write(buffer, 0, read)
                             digest?.update(buffer, 0, read)
                             count += read
-                            itemProgress.copied += read
-                            progress(item.name, ProgressPhase.COPYING, count, item.size)
+                            progress(item.name, ProgressPhase.COPYING, count, item.size, copied = read.toLong())
+                        }
+                        if (item.size != null && count != item.size) {
+                            throw StorageException(StorageError.IO, "${item.name} changed size while being copied")
                         }
                         output.flush()
                     }
                 }
-                if (item.size != null && count != item.size) {
-                    throw StorageException(StorageError.IO, "${item.name} changed size while being copied")
-                }
-                val written = if (prepared != null) Hash(count, prepared.hexToByteArray()) else digest?.let { Hash(count, it.digest()) }
-                if (expected != null && prepared == null && written?.digest?.toHexString() != expected) {
-                    throw StorageException(StorageError.IO, "The queued input changed before saving")
-                }
-                if (verify && !verifyPublished) {
-                    verifyFile(target, created.ref, item.name, requireNotNull(written))
-                } else {
-                    target.stat(created.ref).checkSavedLength(target, count,
-                        destructive = !verify && (request.type == OperationType.MOVE || replacing))
-                }
-                manifest += Snapshot(item, written, null, sourceParent, count, created.ref)
+            }
+            ensureOperationActive()
+            // Keep the receipt before the verification pass. A different worker can fail
+            // during that pass, and cleanup must not adopt a replacement found by listing.
+            val saved = target.stat(created.ref)
+            if (saved.ref != created.ref || saved.name != created.name || saved.directory || saved.link) {
+                throw StorageException(StorageError.CONFLICT, "The staging file changed")
+            }
+            snapshot.saved = ExpectedOperationSource(saved)
+            val written = if (prepared != null) Hash(count, prepared.hexToByteArray()) else digest?.let { Hash(count, it.digest()) }
+            if (expected != null && prepared == null && written?.digest?.toHexString() != expected) {
+                throw StorageException(StorageError.IO, "The queued input changed before saving")
+            }
+            if (verify && !verifyPublished) {
+                verifyFile(target, created.ref, item.name, requireNotNull(written))
+            } else {
+                saved.checkSavedLength(target, count, destructive = !verify && (request.type == OperationType.MOVE || replacing))
+            }
+            snapshot.hash = written
+            snapshot.bytes = count
+            itemProgress.batch.lock.withLock {
                 itemProgress.files?.let { itemProgress.files = it.copy(completed = it.completed + 1) }
             }
         }
@@ -875,7 +1125,18 @@ class OperationEngine(
                     siblings.remove(snapshot.entry.name)
                         ?: throw StorageException(StorageError.CONFLICT, "A published item disappeared; source retained")
                 }
-                if (found.directory != snapshot.entry.directory || found.link) {
+                // A folder rename can change a descendant's path but must not silently
+                // substitute files. Local children keep their metadata across a rename.
+                val receipt = snapshot.saved
+                val changed = when {
+                    receipt == null -> false
+                    inPlaceName != null -> !receipt.matches(found)
+                    parent == null || target is DeferredWrites -> false
+                    receipt.ref == found.ref -> !receipt.matches(found)
+                    target is PathAddressable -> !receipt.copy(ref = found.ref).matches(found)
+                    else -> false
+                }
+                if (found.directory != snapshot.entry.directory || found.link || changed) {
                     throw StorageException(StorageError.CONFLICT, "A published item changed; source retained")
                 }
                 snapshot.bytes?.let { found.requireWrittenSize(it) }
@@ -884,16 +1145,16 @@ class OperationEngine(
             return copied
         }
 
-        private suspend fun deleteMovedTree(provider: StorageProvider? = null) {
+        private suspend fun deleteMovedTree(provider: StorageProvider? = null, holdsFileSlot: Boolean = false) {
             // An archive may have inputs on several providers. Never share a session across them.
             val single = provider ?: manifest.firstOrNull()?.entry?.ref?.takeIf { first ->
                 manifest.all { it.entry.ref.provider == first.provider }
             }?.let(registry::provider)
-            if (single is CheckedDeletion) single.withDeletionScope { removePublishedSources(single) }
-            else removePublishedSources(provider)
+            if (single is CheckedDeletion) single.withDeletionScope { removePublishedSources(single, holdsFileSlot) }
+            else removePublishedSources(provider, holdsFileSlot)
         }
 
-        private suspend fun removePublishedSources(provider: StorageProvider?) {
+        private suspend fun removePublishedSources(provider: StorageProvider?, holdsFileSlot: Boolean) {
             // Check the complete tree before the first deletion. A lone file already
             // gets its final metadata check below, immediately before removal.
             if (manifest.size != 1 || manifest.single().entry.directory) validateSourceTree(provider, afterPublish = true)
@@ -909,15 +1170,14 @@ class OperationEngine(
                 removed++
                 emit(OperationEvent.SourceChanged(request.id, snapshot.entry.ref, destination, path, counts = counts()))
             }
-            // The manifest lists parents before children; reversed, each directory is empty when deleted.
-            for (snapshot in manifest.asReversed()) {
-                currentCoroutineContext().ensureActive()
+            suspend fun remove(snapshot: Snapshot) {
+                ensureOperationActive()
                 val origin = provider ?: registry.provider(snapshot.entry.ref)
                 val current = if (!snapshot.entry.directory) snapshot.entry else try { origin.deletionEntry(snapshot.entry.ref) } catch (gone: StorageException) {
                     // A prefix folder goes with its last child, which was just removed.
                     if (snapshot.entry.directory && gone.reason == StorageError.NOT_FOUND) {
                         sourceChanged(snapshot)
-                        continue
+                        return
                     }
                     throw gone
                 }
@@ -943,6 +1203,10 @@ class OperationEngine(
                     }
                 }
                 // The source reread can take minutes. Check the destination after it completes.
+                // One extraction removes one archive. For creation, recheck the published
+                // archive's metadata for each input, including an empty folder.
+                ensureOperationActive()
+                if (request.deleteAfterArchive) requireNotNull(checkArchiveOutput).invoke()
                 if (destination != null && !current.directory) {
                     val saved = registry.provider(destination.ref).stat(destination.ref)
                     if (destination.name != saved.name || !ExpectedOperationSource(destination).matches(saved)) {
@@ -959,7 +1223,7 @@ class OperationEngine(
                         throw StorageException(StorageError.CONFLICT, "The source changed before deletion; both copies retained")
                     }
                 }
-                currentCoroutineContext().ensureActive()
+                ensureOperationActive()
                 if (request.overwriteSource && !current.directory) {
                     (origin as OverwriteDeletion).overwriteAndDelete(current, snapshot.hash!!.digest) {
                         vault?.acceptsOperations != false
@@ -972,17 +1236,24 @@ class OperationEngine(
                         if (request.deleteAfterArchive) "Removed archived source ${current.name}"
                         else "Removed source ${current.name} after move")))
             }
+            // Reversing the manifest empties each folder before deletion. A single-file move
+            // already owns both transfer slots through publication and source removal.
+            for (snapshot in manifest.asReversed()) {
+                if (holdsFileSlot || snapshot.entry.directory) remove(snapshot)
+                else transferFile(snapshot.entry.ref, destinations[snapshot.entry.ref]?.ref) { remove(snapshot) }
+            }
         }
 
-        private suspend fun progressRemoval(entry: Entry, counts: OperationCounts? = null, force: Boolean = false) {
+        private suspend fun progressRemoval(entry: Entry, counts: OperationCounts? = null, force: Boolean = false,
+            plan: DeletePlan? = null) {
             val phase = if (request.overwriteSource && !entry.directory) ProgressPhase.OVERWRITING else ProgressPhase.DELETING
             progress(entry.name, phase, force = force || entry.ref == itemProgress.source || counts?.completed == 0,
-                counts = counts)
+                counts = counts, plan = plan)
         }
 
-        suspend fun delete(ref: NodeRef): ItemOutcome {
+        suspend fun delete(ref: NodeRef, selected: Entry?, shared: CheckedDeletion?): ItemOutcome {
             val provider = registry.provider(ref)
-            if (provider !is CheckedDeletion) return delete(provider, ref)
+            if (provider !is CheckedDeletion || provider === shared) return delete(provider, ref, selected)
             lateinit var result: ItemOutcome
             provider.withDeletionScope { result = delete(provider, ref) }
             return result
@@ -1001,8 +1272,8 @@ class OperationEngine(
             plan?.total = found
         }
 
-        private suspend fun delete(provider: StorageProvider, ref: NodeRef): ItemOutcome {
-            val entry = provider.deletionEntry(ref)
+        private suspend fun delete(provider: StorageProvider, ref: NodeRef, selected: Entry? = null): ItemOutcome {
+            val entry = selected ?: provider.deletionEntry(ref)
             expectedSources[ref]?.requireDeleteMatch(entry)
             request.emptyFolderRoot?.let { return deleteEmptyFolder(provider, entry, it) }
             // Check capabilities for the whole tree before deleting anything.
@@ -1040,18 +1311,18 @@ class OperationEngine(
                 return ItemOutcome(ref, status = ItemStatus.SKIPPED, message = "Kept nonempty folder ${entry.name}")
             }
             ExpectedOperationSource(entry).requireDeleteMatch(provider.deletionEntry(ref))
-            currentCoroutineContext().ensureActive()
+            ensureOperationActive()
             if (provider is CheckedDeletion) provider.deleteChecked(entry) else provider.delete(ref)
             emit(OperationEvent.SourceChanged(request.id, ref))
             return ItemOutcome(ref, status = ItemStatus.SUCCESS, message = "Deleted empty folder ${entry.name}")
         }
 
         private suspend fun deleteTree(provider: StorageProvider, ref: NodeRef, depth: Int,
-            plan: DeletePlan? = null, listed: Entry? = null) {
+            plan: DeletePlan, listed: Entry) {
             currentCoroutineContext().ensureActive()
             if (depth > 256) throw StorageException(StorageError.UNSUPPORTED, "Folder tree is too deep")
-            val reportChildren = plan != null
-            val entry = if (listed == null) provider.stat(ref) else if (listed.directory && !listed.link) {
+            val reportChildren = plan.staged == null
+            val entry = if (listed.directory && !listed.link) {
                 // Never follow a folder that turned into a link after preflight.
                 provider.deletionEntry(ref).also {
                     listed.requireSameForDeletion(it)
@@ -1060,6 +1331,7 @@ class OperationEngine(
                 }
             } else listed
             if (reportChildren) expectedSources[ref]?.requireDeleteMatch(entry)
+            else plan.staged?.get(ref)?.requireDeleteMatch(entry)
             requireCapability(entry, Capability.DELETE)
             // Do not recursively delete a link's target.
             if (entry.directory && !entry.link) {
@@ -1069,39 +1341,67 @@ class OperationEngine(
                 val removed = mutableSetOf<NodeRef>()
                 while (true) {
                     currentCoroutineContext().ensureActive()
-                    val planned = plan?.take(ref)
+                    val planned = plan.take(ref)
                     val children = planned ?: mutableListOf<Entry>().also { entries ->
-                        val listing = if (reportChildren) provider.deletionList(entry) else provider.list(ref, complete = true)
-                        listing.collect { currentCoroutineContext().ensureActive(); entries.addAll(it) }
+                        provider.deletionList(entry).collect { currentCoroutineContext().ensureActive(); entries.addAll(it) }
                     }
-                    if (planned == null) plan?.relisted(ref, children.size)
+                    if (planned == null && reportChildren) plan.relisted(ref, children.size)
                     if (children.isEmpty()) break
                     if (++passes > DELETE_LIST_PASSES) throw StorageException(StorageError.IO,
                         "${entry.name} still lists items after $DELETE_LIST_PASSES passes; " +
                             "it may be being written to, or it cannot be listed completely",
                         detail = StorageFailureDetail.Delete.INCOMPLETE)
-                    for (child in children) {
-                        try {
-                            if (child.ref.provider != provider.id || child.ref == ref || !removed.add(child.ref)) {
-                                throw StorageException(StorageError.CONFLICT, "Folder contents changed during deletion",
-                                    detail = StorageFailureDetail.Delete.CHANGED)
-                            }
-                            if (reportChildren && planned == null && request.overwriteSource) requireOverwrite(provider, child)
-                            deleteTree(provider, child.ref, depth + 1, plan, if (reportChildren) child else null)
-                            if (reportChildren) emit(OperationEvent.ItemFinished(request.id,
-                                ItemOutcome(child.ref, status = ItemStatus.SUCCESS, message =
-                                    if (request.overwriteSource && !child.directory) "Overwrote and deleted ${child.name}" else "Deleted ${child.name}")))
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Exception) {
-                            if (reportChildren) emit(OperationEvent.ItemFinished(request.id,
-                                ItemOutcome(child.ref, status = ItemStatus.FAILED, message = failure.message,
-                                    error = classify(failure), errno = (failure as? StorageException)?.errno, detail = failure.storageFailureDetail)))
-                            throw failure
-                        }
+                    deleteChildren(provider, ref, depth, plan, children, removed, planned == null)
+                }
+            }
+            if (entry.directory) removeEntry(provider, entry, plan)
+            else transferFile(ref, null) { removeEntry(provider, entry, plan) }
+        }
+
+        private suspend fun deleteChildren(provider: StorageProvider, parent: NodeRef, depth: Int, plan: DeletePlan,
+            children: List<Entry>, seen: MutableSet<NodeRef>, relisted: Boolean) = coroutineScope {
+            val files = OperationFiles(this)
+            val report = plan.staged == null
+            val control = if (provider !is CheckedDeletion || request.overwriteSource || provider is DeferredWrites) null
+                else currentCoroutineContext()[OperationControl]
+            // Stop dispatching on failure but let in-flight deletes report their actual outcomes.
+            val failed = AtomicReference<Exception?>()
+            for (child in children) {
+                if (failed.get() != null) break
+                if (child.ref.provider != provider.id || child.ref == parent || !seen.add(child.ref) ||
+                    plan.staged?.contains(child.ref) == false) {
+                    files.finish()
+                    throw StorageException(StorageError.CONFLICT, "Folder contents changed during deletion",
+                        detail = StorageFailureDetail.Delete.CHANGED)
+                }
+                val width = if (child.directory || child.link) 1 else control?.parallelism(child.ref) ?: 1
+                files.submit(width, child.name, provider) {
+                    if (failed.get() != null) return@submit
+                    try {
+                        if (report && relisted && request.overwriteSource) requireOverwrite(provider, child)
+                        deleteTree(provider, child.ref, depth + 1, plan, child)
+                        if (report) emit(OperationEvent.ItemFinished(request.id,
+                            ItemOutcome(child.ref, status = ItemStatus.SUCCESS, message =
+                                if (request.overwriteSource && !child.directory) "Overwrote and deleted ${child.name}" else "Deleted ${child.name}")))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        failed.compareAndSet(null, failure)
+                        if (report) emit(OperationEvent.ItemFinished(request.id,
+                            ItemOutcome(child.ref, status = ItemStatus.FAILED, message = failure.message,
+                                error = classify(failure), errno = (failure as? StorageException)?.errno, detail = failure.storageFailureDetail)))
                     }
                 }
             }
+            files.finish()
+            failed.get()?.let { throw it }
+            Unit
+        }
+
+        private suspend fun removeEntry(provider: StorageProvider, entry: Entry, plan: DeletePlan) {
+            val ref = entry.ref
+            val reportChildren = plan.staged == null
             val prefix = entry.directory && Feature.PREFIX_FOLDERS in provider.features
             // Rebase a selected folder after our own mutations. Checked providers already
             // compare leaf metadata with the original entry immediately before deletion.
@@ -1110,27 +1410,35 @@ class OperationEngine(
             if (reportChildren) {
                 emit(OperationEvent.Journal(request.id, JournalPhase.DELETING_SOURCE,
                     ref, destination = request.destination, message = "Deleting ${entry.name}"))
-                progressRemoval(entry, plan?.counts)
+                progressRemoval(entry, plan = plan)
                 currentCoroutineContext().ensureActive()
-                registry.protectVaultBacking(ref, includesChildren = entry.directory)
             }
+            registry.protectVaultBacking(ref, includesChildren = entry.directory)
             val overwrite = reportChildren && request.overwriteSource && !entry.directory
-            if (reportChildren && !prefix && (provider !is CheckedDeletion || overwrite || expectedAtRemoval != null)) {
+            if (!prefix && (provider !is CheckedDeletion || overwrite || expectedAtRemoval != null)) {
                 val current = provider.deletionEntry(ref)
                 entry.requireSameForDeletion(current)
                 expectedAtRemoval?.requireDeleteMatch(current)
-                currentCoroutineContext().ensureActive()
             }
+            ensureOperationActive()
             when {
                 overwrite -> {
                     val eraser = provider as? OverwriteDeletion ?: throw StorageException(StorageError.UNSUPPORTED,
                         "This storage cannot overwrite files before deleting them")
                     eraser.overwriteAndDelete(entry, null)
                 }
-                reportChildren && provider is CheckedDeletion -> provider.deleteChecked(entry)
+                provider is CheckedDeletion && !reportChildren -> provider.deleteStaged(entry)
+                provider is CheckedDeletion -> provider.deleteChecked(entry)
                 else -> provider.delete(ref)
             }
-            if (plan != null) emit(OperationEvent.SourceChanged(request.id, ref, counts = plan.removed()))
+            val batch = itemProgress.batch
+            batch.lock.withLock {
+                val counts = plan.removed()
+                if (reportChildren) batch.publish(OperationEvent.SourceChanged(request.id, ref, counts = counts))
+                else if (currentCoroutineContext()[OperationControl] != null) batch.publish(OperationEvent.Progress(
+                    request.id, itemProgress.source, "", itemProgress.copied, itemProgress.size, batch.completed,
+                    batch.total, ProgressPhase.CLEANING_UP, phaseBytes = 0, phaseTotal = null, counts = counts))
+            }
         }
 
         suspend fun rename(ref: NodeRef): ItemOutcome {
@@ -1138,6 +1446,10 @@ class OperationEngine(
             val item = selectedSource(provider, ref)
             requireCapability(item, Capability.RENAME)
             val name = request.name ?: throw IllegalArgumentException("A new name is required")
+            suspend fun renameTo(value: String): Entry = removing {
+                if (item.directory) provider.rename(ref, value)
+                else transferFile(ref, null) { provider.rename(ref, value) }
+            }
             validateName(name)
             if (name == item.name) return ItemOutcome(ref, ref, ItemStatus.SUCCESS, "Name already is $name")
             // Refs are opaque, so conflict handling is only possible when the caller supplies the parent.
@@ -1155,6 +1467,8 @@ class OperationEngine(
                             try { replacement.transfer(ref).copy(message = "Renamed ${item.name} to $name") }
                             finally {
                                 staged = replacement.staged
+                                stageState = replacement.stageState
+                                if (staged != null) manifest += replacement.manifest
                                 published = replacement.published
                                 retainedByCommit += replacement.retainedByCommit
                                 nestedArtifacts += replacement.nestedArtifacts
@@ -1164,7 +1478,8 @@ class OperationEngine(
                 progress(item.name, ProgressPhase.RENAMING)
                 journal(JournalPhase.COMMITTING, ref, "Renaming ${item.name} to $resolved")
                 recheckSelectedSource(provider, ref)
-                val renamed = removing { provider.rename(ref, resolved) }
+                ensureOperationActive()
+                val renamed = renameTo(resolved)
                 published = renamed.ref
                 journal(JournalPhase.PUBLISHED, renamed.ref, "Renamed to $resolved")
                 emit(OperationEvent.SourceChanged(request.id, ref, renamed.ref, subtree = item.directory && !item.link))
@@ -1173,7 +1488,8 @@ class OperationEngine(
             progress(item.name, ProgressPhase.RENAMING)
             journal(JournalPhase.COMMITTING, ref, "Renaming ${item.name} to $name")
             recheckSelectedSource(provider, ref)
-            val renamed = removing { provider.rename(ref, name) }
+            ensureOperationActive()
+            val renamed = renameTo(name)
             published = renamed.ref
             journal(JournalPhase.PUBLISHED, renamed.ref, "Renamed to $name")
             emit(OperationEvent.SourceChanged(request.id, ref, renamed.ref, subtree = item.directory && !item.link))
@@ -1199,10 +1515,19 @@ class OperationEngine(
             }
             progress(resolved, ProgressPhase.CREATING)
             journal(JournalPhase.COMMITTING, null, "Creating folder $resolved")
+            ensureOperationActive()
             val created = provider.create(parent, resolved, true)
             published = created.ref
             journal(JournalPhase.PUBLISHED, created.ref, "Created folder $resolved")
             return ItemOutcome(null, created.ref, ItemStatus.SUCCESS, "Created folder $resolved")
+        }
+
+        // Acquire all endpoints in one step. Release them before source removal or
+        // failed-stage cleanup, which may themselves need a permit for each file.
+        private suspend fun streamArchive(block: suspend () -> Unit) {
+            val control = currentCoroutineContext()[OperationControl]
+            if (control == null) block()
+            else control.transfer(request.sources + requireNotNull(request.destination), block)
         }
 
         suspend fun createArchive(): ItemOutcome {
@@ -1242,10 +1567,12 @@ class OperationEngine(
                 if (!entry.directory) expected.hash = Hash(bytes, requireNotNull(digest))
             }
             for (ref in request.sources) if (ref in expectedSources) recheckSelectedSource(registry.provider(ref), ref)
-            archives.create(request.sources, parent, name, spec.options(password), verify = verify,
-                onSource = onSource, onPublishedCheck = onPublishedCheck, onStage = ::archiveStage,
-                checkSource = if (expectedSources.isEmpty()) null else ::checkArchiveSource)
-                .collect { step -> archive(step) }
+            streamArchive {
+                archives.create(request.sources, parent, name, spec.options(password), verify = verify,
+                    onSource = onSource, onPublishedCheck = onPublishedCheck, onStage = ::archiveStage, onDiscard = ::discardArchiveStage,
+                    checkSource = if (expectedSources.isEmpty()) null else ::checkArchiveSource)
+                    .collect { step -> archive(step) }
+            }
             if (request.deleteAfterArchive && archivedSources != archivedSnapshots.keys) {
                 throw StorageException(StorageError.IO, "Some sources were not archived; source retained")
             }
@@ -1286,15 +1613,17 @@ class OperationEngine(
                 manifest.single().hash = Hash(bytes, digest)
             }
             try {
-                archives.extract(ref, existing?.ref ?: parent, into.takeIf { existing == null }, password,
-                    verify = verify, onPublishedCheck = onPublishedCheck, onStagedSource = onStagedSource,
-                    keepBoth = keepBoth, onStage = ::archiveStage, overwriteStage = request.overwriteSource,
-                    checkSource = if (expectedSources.isEmpty()) null else ::checkArchiveSource,
-                    checkZipFolders = into == null && !keepBoth && !mergesDirectories(),
-                    onRetained = { retained, message ->
-                        retainedByCommit += retained
-                        journal(JournalPhase.RETAINED_ARTIFACT, retained, message)
-                    }).collect { step -> archive(step) }
+                streamArchive {
+                    archives.extract(ref, existing?.ref ?: parent, into.takeIf { existing == null }, password,
+                        verify = verify, onPublishedCheck = onPublishedCheck, onStagedSource = onStagedSource,
+                        keepBoth = keepBoth, onStage = ::archiveStage, onDiscard = ::discardArchiveStage, overwriteStage = request.overwriteSource,
+                        checkSource = if (expectedSources.isEmpty()) null else ::checkArchiveSource,
+                        checkZipFolders = into == null && !keepBoth && !mergesDirectories(),
+                        onRetained = { retained, message ->
+                            retainedByCommit += retained
+                            journal(JournalPhase.RETAINED_ARTIFACT, retained, message)
+                        }).collect { step -> archive(step) }
+                }
             } catch (collision: ZipFolderCollision) {
                 if (request.conflictPolicy == ConflictPolicy.SKIP) return skipped(ref)
                 throw NameConflictException("A folder named ${collision.folder} already exists. Merge replaces matching files in all folders.",
@@ -1336,15 +1665,18 @@ class OperationEngine(
         private fun removeArchiveSources() {
             if (!request.deleteAfterArchive) return
             // Even ordinary destinations may have pending writes through another provider.
-            afterFlush += {
-                requireNotNull(checkArchiveOutput).invoke()
-                removing { deleteMovedTree() }
-            }
+            afterFlush += { removing { deleteMovedTree() } }
         }
 
         private suspend fun archiveStage(name: String, ref: NodeRef?) {
             archiveStaging = ref
             journal(JournalPhase.STAGING, ref, "Archive staging $name", stagingName = name)
+        }
+
+        private fun discardArchiveStage(entry: Entry, expected: ExpectedOperationSource?) {
+            archiveStaging = null
+            staged = entry
+            stageState = expected
         }
 
         private suspend fun archive(step: ArchiveProgress) {
@@ -1364,6 +1696,7 @@ class OperationEngine(
             if (step.verifying) {
                 progress(step.currentName, ProgressPhase.VERIFYING, force = true)
             } else if (step.complete) {
+                archiveStaging = null
                 published = step.produced ?: published
                 if (verify) journal(JournalPhase.VERIFIED, published, "Archive output checked with SHA-256")
                 journal(JournalPhase.PUBLISHED, published, "Finished ${step.currentName}")
@@ -1377,16 +1710,36 @@ class OperationEngine(
 
         /** Callers must wrap this in NonCancellable so the provider calls can run after cancellation. */
         suspend fun cleanup(): List<NodeRef> {
-            // The archive engine deletes its own staging file; report it only if it still exists.
-            val leftover = archiveStaging?.takeIf { ref ->
-                runCatching { registry.provider(ref).stat(ref) }.isSuccess
-            }
-            val retained = nestedArtifacts + retainedByCommit + listOfNotNull(leftover)
-            val artifact = staged ?: return retained
+            val retained = nestedArtifacts + retainedByCommit + listOfNotNull(archiveStaging)
+            val stage = staged ?: return retained
+            val artifact = stage.ref
             return try {
                 journal(JournalPhase.CLEANUP, artifact,
                     inPlaceName?.let { "Removing the incomplete $it" } ?: "Removing incomplete staging data")
-                deleteTree(registry.provider(artifact), artifact, 0)
+                val control = currentCoroutineContext()[OperationControl]
+                val remove: suspend () -> Unit = {
+                    // A path-keyed provider may reuse a reference after a replacement.
+                    // Compare against our completed writes, not just the cleanup listing.
+                    val owned = mutableMapOf(artifact to stageState)
+                    for (snapshot in manifest) snapshot.stagedFile?.let { owned[it] = snapshot.saved }
+                    val plan = DeletePlan(folder = true, staged = owned)
+                    if (control != null) progress("", ProgressPhase.CLEANING_UP, counts = plan.counts, force = true)
+                    val provider = registry.provider(artifact)
+                    suspend fun purge() {
+                        val actual = provider.deletionEntry(artifact)
+                        // Stable references can survive a rename even when the commit reply was lost.
+                        if (actual.name != stage.name || actual.directory != stage.directory || actual.link) {
+                            throw StorageException(StorageError.CONFLICT, "The staging item changed")
+                        }
+                        deleteTree(provider, artifact, 0, plan, actual)
+                    }
+                    if (provider is CheckedDeletion) provider.withDeletionScope { purge() } else purge()
+                }
+                if (control == null) remove()
+                else if (!control.cleanup(remove)) {
+                    journal(JournalPhase.RETAINED_ARTIFACT, artifact, "Cleanup stopped. Temporary data retained.")
+                    return retained + artifact
+                }
                 staged = null
                 retained
             } catch (failure: Exception) {
@@ -1399,27 +1752,32 @@ class OperationEngine(
         }
 
         private suspend fun progress(name: String, phase: ProgressPhase, bytes: Long = 0L, size: Long? = null,
-            completed: Int = itemProgress.completed, total: Int = itemProgress.total, force: Boolean = false,
-            counts: OperationCounts? = if (phase == ProgressPhase.COPYING || phase == ProgressPhase.VERIFYING)
-                itemProgress.files else null) {
-            val now = System.nanoTime()
-            val last = itemProgress.lastAt[phase.ordinal]
-            if (!force && last != 0L && now - last < 100_000_000L) return
-            itemProgress.lastAt[phase.ordinal] = now
-            emit(OperationEvent.Progress(request.id, itemProgress.source, name, itemProgress.copied, itemProgress.size,
-                completed, total, phase, bytes, size, counts))
+            completed: Int? = null, total: Int = itemProgress.batch.total, force: Boolean = false,
+            counts: OperationCounts? = null, copied: Long = 0L, plan: DeletePlan? = null) {
+            val batch = itemProgress.batch
+            batch.lock.withLock {
+                itemProgress.copied += copied
+                val now = System.nanoTime()
+                val last = batch.lastAt[phase.ordinal]
+                if (!force && plan?.counts?.completed != 0 && last != 0L && now - last < 100_000_000L) return
+                batch.lastAt[phase.ordinal] = now
+                val files = if (phase == ProgressPhase.COPYING || phase == ProgressPhase.VERIFYING) itemProgress.files else null
+                batch.publish(OperationEvent.Progress(request.id, itemProgress.source, name, itemProgress.copied,
+                    itemProgress.size, completed ?: batch.completed.coerceAtMost(batch.total - 1), total, phase,
+                    bytes, size, plan?.counts ?: counts ?: files, activeFiles = batch.active.get().coerceAtLeast(1)))
+            }
         }
 
         private suspend fun hash(provider: StorageProvider, ref: NodeRef, name: String? = null, size: Long? = null,
             limit: Long = Long.MAX_VALUE, phase: ProgressPhase = ProgressPhase.CHECKING_ORIGINAL,
-            counts: OperationCounts? = if (phase == ProgressPhase.VERIFYING) itemProgress.files else null): Hash {
+            counts: OperationCounts? = null): Hash {
             val digest = MessageDigest.getInstance("SHA-256")
             var count = 0L
             if (name != null) progress(name, phase, count, size, force = true, counts = counts)
             provider.openRead(ref).use { input ->
                 val buffer = ByteArray(128 * 1024)
                 while (true) {
-                    currentCoroutineContext().ensureActive()
+                    ensureOperationActive()
                     val read = input.read(buffer)
                     if (read < 0) break
                     if (read == 0) continue
@@ -1467,7 +1825,8 @@ class OperationEngine(
 
     private class Hash(val size: Long, val digest: ByteArray)
     private data class Snapshot(var entry: Entry, var hash: Hash?, val children: MutableList<NodeRef>?,
-        val sourceParent: NodeRef? = null, val bytes: Long? = hash?.size, val stagedFile: NodeRef? = null)
+        val sourceParent: NodeRef? = null, var bytes: Long? = hash?.size, var stagedFile: NodeRef? = null,
+        var saved: ExpectedOperationSource? = null)
     /** A name collision, which a retry with another [ConflictPolicy] can resolve; other CONFLICT errors cannot. */
     private class NameConflictException(message: String, val directory: Boolean, val name: String?,
         val canMerge: Boolean = true) : Exception(message)

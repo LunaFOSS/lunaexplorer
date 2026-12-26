@@ -149,14 +149,11 @@ class AppGraph(
     // [local] stays the plain provider for callers that only map paths; everything that opens files goes through the registry.
     private val assistedLocal = AssistedLocalProvider(local, application.packageName) { shizuku.files }
     internal val clipFiles = ClipFiles(File(application.filesDir, "video-clips"), probe)
-    internal val vaultSubtitleInputs = VaultSubtitleInputs { it in fileVaults.unlocked.value }
-    internal val vaultIncomingInputs = VaultIncomingInputs(File(application.cacheDir, "vault-incoming"), incoming) {
-        it in fileVaults.unlocked.value && fileVaults.withinAccessDeadline()
-    }
-    internal val vaultImageInputs = MemoryOperationInputs("${VAULT_PROVIDER_PREFIX}image-inputs", "Image") { it in fileVaults.unlocked.value }
-    internal val vaultChecksumInputs = MemoryOperationInputs("${VAULT_PROVIDER_PREFIX}checksum-inputs", "Checksum manifest") {
-        it in fileVaults.unlocked.value
-    }
+    private fun vaultAccessAllowed(id: String) = fileVaults.allowsAccess(id)
+    internal val vaultSubtitleInputs = VaultSubtitleInputs(::vaultAccessAllowed)
+    internal val vaultIncomingInputs = VaultIncomingInputs(File(application.cacheDir, "vault-incoming"), incoming, ::vaultAccessAllowed)
+    internal val vaultImageInputs = MemoryOperationInputs("${VAULT_PROVIDER_PREFIX}image-inputs", "Image", ::vaultAccessAllowed)
+    internal val vaultChecksumInputs = MemoryOperationInputs("${VAULT_PROVIDER_PREFIX}checksum-inputs", "Checksum manifest", ::vaultAccessAllowed)
     internal val settingsExportInputs = MemoryOperationInputs("settings-export-inputs", "Settings")
     val providers: ProviderRegistry = ProviderRegistry(listOf(assistedLocal, saf, insideArchives, smb, b2, b2.versionFiles, ftp, sftp, webDav, incoming,
         clipFiles.provider, vaultSubtitleInputs, vaultIncomingInputs, vaultImageInputs, vaultChecksumInputs, settingsExportInputs))
@@ -182,20 +179,25 @@ class AppGraph(
     internal val vaultShares = VaultShares(application, providers, withinVaultDeadline = { fileVaults.withinAccessDeadline() })
     internal val metadataShares = MetadataShareFiles(application)
     val fileVaults: FileVaults = FileVaults(providers, { id ->
-        vaultShares.revokeMount(id)
-        virtualIndex.lockVault(id)
-        vaultSubtitleInputs.revoke(id)
-        vaultIncomingInputs.revoke(id)
-        vaultImageInputs.revoke(id)
-        vaultChecksumInputs.revoke(id)
-        queue.closeVault(id)
+        var failed = false
+        var cancelled: kotlinx.coroutines.CancellationException? = null
+        for (revoke in listOf(vaultShares::revokeMount, vaultSubtitleInputs::revoke, vaultIncomingInputs::revoke,
+            vaultImageInputs::revoke, vaultChecksumInputs::revoke, virtualIndex::lockVault)) {
+            try { revoke(id) }
+            catch (stop: kotlinx.coroutines.CancellationException) { cancelled = stop }
+            catch (_: Exception) { failed = true }
+        }
+        val interrupted = queue.closeVault(id)
+        cancelled?.let { throw it }
+        check(!failed) { "Vault cleanup incomplete" }
+        interrupted
     }, VaultNotifications(application)::post,
         alarm = VaultTimeoutAlarm(application), clearThumbnails = { thumbnails.clearVaultThumbnails(it) })
     val archives = ArchiveEngine(providers, stagingDirectory = archiveStaging)
     val engine = OperationEngine(providers, archives = archives)
     val search = SearchEngine(providers)
     val sizer = FolderSizer(providers)
-    val thumbnails: ThumbnailLoader = ThumbnailLoader(application, providers, isVaultUnlocked = { it in fileVaults.unlocked.value })
+    val thumbnails: ThumbnailLoader = ThumbnailLoader(application, providers, isVaultUnlocked = ::vaultAccessAllowed)
     val recycleBin = RecycleBin(providers)
     val inspector = FileInspector(application, providers)
     val digests = DigestEngine(providers)

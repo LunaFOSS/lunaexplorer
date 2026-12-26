@@ -1,6 +1,6 @@
 use std::{
     borrow::Borrow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::c_void,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
@@ -916,6 +916,45 @@ extern "C" fn lcrypt_remove(id: i64, name: *const u16, len: usize) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn lcrypt_remove_many(
+    id: i64,
+    names: *const u16,
+    len: usize,
+    count: i32,
+    generation: i64,
+) -> i32 {
+    status(|| {
+        let packed = path(names, len)?;
+        let paths: Vec<_> = packed.split('\0').collect();
+        if count < 1 || paths.len() != count as usize {
+            return Err(INVALID);
+        }
+        for name in &paths {
+            internal_path(name)?;
+        }
+        let selected: BTreeSet<_> = paths.iter().copied().collect();
+        with_mount(id, |mount| {
+            let info = mount.volume.info().map_err(vault_error)?;
+            if u64::try_from(generation) != Ok(info.metadata_generation) {
+                return Err(CONFLICT);
+            }
+            mount
+                .volume
+                .remove_many(&paths, true)
+                .map_err(vault_error)?;
+            mount.revisions.retain(|key, _| {
+                let path = key.0.as_str();
+                !selected.contains(path)
+                    && !path
+                        .match_indices('/')
+                        .any(|(i, _)| selected.contains(&path[..i]))
+            });
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn lcrypt_available(id: i64) -> i64 {
     value(|| {
         with_mount(id, |mount| {
@@ -961,6 +1000,7 @@ extern "C" fn lcrypt_details(id: i64, out: *mut i64, len: usize) -> i32 {
                 memory,
                 passes,
                 lanes,
+                i64::try_from(info.metadata_generation).map_err(|_| INTERNAL)?,
             ];
             if out.is_null() || len != details.len() {
                 return Err(INVALID);

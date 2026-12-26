@@ -30,6 +30,8 @@ internal abstract class SessionOperationInputs<I : SessionInput>(
     private val isUnlocked: (String) -> Boolean = { true },
 ) : StorageProvider {
     private val inputs = mutableMapOf<NodeRef, I>()
+    override fun concurrency(ref: NodeRef) = com.lunaexplorer.core.StorageConcurrency(
+        id, com.lunaexplorer.core.StorageKind.PRIVATE, listOf(ref.key), read = true)
     private val preparing = mutableSetOf<NodeRef>()
 
     // The provider owns and wipes the inputs after the request settles.
@@ -92,12 +94,12 @@ internal abstract class SessionOperationInputs<I : SessionInput>(
 
             override fun read(): Int = synchronized(this@SessionOperationInputs) {
                 checkAccess()
-                stream.read()
+                stream.read().also { checkAccess() }
             }
 
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int = synchronized(this@SessionOperationInputs) {
                 checkAccess()
-                stream.read(buffer, offset, length)
+                readVaultBytes(buffer, offset, ::checkAccess) { stream.read(buffer, offset, length) }
             }
 
             override fun close() {

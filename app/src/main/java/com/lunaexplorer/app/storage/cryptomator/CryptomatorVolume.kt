@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.storage.cryptomator
 
 import com.google.common.io.BaseEncoding
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
@@ -9,6 +10,7 @@ import com.lunaexplorer.core.validateName
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.UUID
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -138,8 +140,10 @@ internal class CryptomatorVolume private constructor(
         }
         return entries.asSequence().chunked(if (browseRemote || deleting) 16 else 128).map { batch ->
             if (!browseRemote || batch.count { it.directory } < 2) batch.mapNotNull(::decode)
-            else runBlocking {
-                val directories = batch.map { entry -> if (entry.directory) async(listingIo) { decode(entry) } else null }
+            else runBlocking(OperationControl.current ?: EmptyCoroutineContext) {
+                val limits = OperationControl.current?.limits
+                val workers = if (limits == null) listingIo else listingIo.limitedParallelism(minOf(limits.vault, limits.network))
+                val directories = batch.map { entry -> if (entry.directory) async(workers) { decode(entry) } else null }
                 batch.mapIndexedNotNull { index, entry ->
                     val pending = directories[index]
                     if (pending == null) decode(entry) else pending.await()
@@ -225,17 +229,21 @@ internal class CryptomatorVolume private constructor(
         val shortened = path.endsWith(".c9s")
         val wrapped = directory || shortened
         if (wrapped && store.stat(path) != null) throw StorageException(StorageError.CONFLICT, "Vault entry already exists")
-        val childId = if (directory) UUID.randomUUID().toString().also(::createContents) else null
-        val wrapper = if (wrapped && store.stageWrappers) "${path.substringBeforeLast('/')}/.luna-${UUID.randomUUID()}.partial" else path
-        prepare(wrapper, full, directory, shortened)
-        val header = if (childId != null) {
-            store.write("$wrapper/dir.c9r", false).publish(childId.encodeToByteArray())
-            null
-        } else {
-            val payload = if (shortened) "$wrapper/contents.c9r" else path
-            CryptomatorOutput(store.write(payload, false), cryptor).use { it.encryptedHeader }
+        fun createEntry(): ByteArray? {
+            val childId = if (directory) UUID.randomUUID().toString().also(::createContents) else null
+            val wrapper = if (wrapped && store.stageWrappers) "${path.substringBeforeLast('/')}/.luna-${UUID.randomUUID()}.partial" else path
+            prepare(wrapper, full, directory, shortened)
+            val header = if (childId != null) {
+                store.write("$wrapper/dir.c9r", false).publish(childId.encodeToByteArray())
+                null
+            } else {
+                val payload = if (shortened) "$wrapper/contents.c9r" else path
+                CryptomatorOutput(store.write(payload, false), cryptor).use { it.encryptedHeader }
+            }
+            if (wrapper != path) store.move(wrapper, path, directory = true)
+            return header
         }
-        if (wrapper != path) store.move(wrapper, path, directory = true)
+        val header = if (wrapped) store.finishMutation { createEntry() } else createEntry()
         return CreatedVaultNode(child(parent, name) ?: invalidVault(), header)
     }
 
@@ -250,10 +258,16 @@ internal class CryptomatorVolume private constructor(
             store.move(node.path, path, directory = node.payload != node.path)
         } else {
             try {
-                prepare(path, full, node.directory || node.link)
-                val dest = node.copy(path = path, name = name)
-                store.move(node.payload, dest.payload)
-                removeWrapper(node)
+                fun movePayload() {
+                    prepare(path, full, node.directory || node.link)
+                    val dest = node.copy(path = path, name = name)
+                    store.move(node.payload, dest.payload)
+                    store.finishMutation(committed = true) { removeWrapper(node) }
+                }
+                // Never strand a second directory ID pointing at the same encrypted tree.
+                // Ordinary S3 file contents can still be cancelled during streaming.
+                if (store is WebDavVaultStore || node.directory || node.link) store.finishMutation { movePayload() }
+                else movePayload()
             } catch (error: StorageException) {
                 // A wrapper spans multiple objects; the engine cannot retry this as a copy.
                 if (error.reason == StorageError.UNSUPPORTED) throw StorageException(StorageError.IO, "Vault rename incomplete")
@@ -303,7 +317,7 @@ internal class CryptomatorVolume private constructor(
         if (node == root) unsupportedVault()
         checkDeletion(node)
         if (node.payload == node.path) {
-            store.delete(node.path, false, node.version)
+            if (store is WebDavVaultStore) store.deleteFile(node) else store.delete(node.path, false, node.version)
             return
         }
         val content = node.dirId?.let(::contentDirectory)
@@ -315,18 +329,26 @@ internal class CryptomatorVolume private constructor(
             if (!expectedWrapper(node.path, markers)) deleteConflict(Delete.UNEXPECTED_WRAPPER)
             if (node.payload.substringAfterLast('/') != payload.name ||
                 node.version != null && node.version != payload.version) deleteConflict(Delete.CHANGED)
+            if (!node.directory && !node.link && node.version == null &&
+                (node.cipherSize != null && node.cipherSize != payload.size ||
+                    node.modified != null && node.modified != payload.modified)) deleteConflict(Delete.CHANGED)
             if (node.shortened) {
                 val full = store.metadata("${node.path}/name.c9s", 8192).decodeToString()
                 if (!full.endsWith(".c9r") || shortName(full) != node.path.substringAfterLast('/')) deleteConflict(Delete.CHANGED)
             }
-            if (content != null) {
+            val backup = if (content != null) {
                 if (store.metadata(node.payload, 36).decodeToString() != node.dirId) deleteConflict(Delete.CHANGED)
-                val backup = checkContents(store.listDeletionContents(content), requireEmpty = true)
-                if (backup != null) store.delete("$content/dirid.c9r", false, backup.version)
-                store.delete(content, true)
+                checkContents(store.listDeletionContents(content), requireEmpty = true)
+            } else null
+            // Finish this entry once the first marker is removed. The next entry still observes cancellation.
+            store.finishMutation {
+                if (content != null) {
+                    if (backup != null) store.delete("$content/dirid.c9r", false, backup.version)
+                    store.delete(content, true)
+                }
+                store.delete(node.payload, false, payload.version)
+                removeWrapper(node, markers.firstOrNull { it.name == "name.c9s" }?.version)
             }
-            store.delete(node.payload, false, payload.version)
-            removeWrapper(node, markers.firstOrNull { it.name == "name.c9s" }?.version)
         }
     }
 
@@ -342,7 +364,7 @@ internal class CryptomatorVolume private constructor(
         return CryptomatorOutput(sink, cryptor)
     }
 
-    fun replace(staged: CryptomatorNode, target: CryptomatorNode) {
+    fun replace(staged: CryptomatorNode, target: CryptomatorNode, checkActive: () -> Unit) {
         if (staged.directory || target.directory || staged.link || target.link ||
             target.version == null || staged.path == target.path) unsupportedVault()
         val source = store.stat(staged.payload) ?: throw StorageException(StorageError.NOT_FOUND, "Vault item unavailable")
@@ -351,15 +373,33 @@ internal class CryptomatorVolume private constructor(
         val expected = MessageDigest.getInstance("SHA-256")
         try {
             val input = store.read(staged.payload, expectedVersion = source.version)
-            val size = DigestInputStream(input, expected).use { it.copyTo(output) }
+            val size = DigestInputStream(input, expected).use { ciphertext ->
+                val buffer = ByteArray(64 * 1024)
+                var copied = 0L
+                while (true) {
+                    checkActive()
+                    val n = ciphertext.read(buffer)
+                    if (n < 0) break
+                    if (n == 0) invalidVault()
+                    output.write(buffer, 0, n)
+                    copied += n
+                }
+                copied
+            }
             if ((source.size != null && size != source.size) || store.stat(staged.payload) != source) {
                 throw StorageException(StorageError.CONFLICT, "Staged vault file changed")
             }
-            output.close()
+            checkActive()
+            store.finishMutation { output.close() }
         } catch (error: Throwable) {
             output.abort()
             throw error
         }
+        // An atomic replacement has already overwritten the old bytes. Always complete its integrity check.
+        store.finishMutation(committed = true) { verifyReplacement(target, expected) }
+    }
+
+    private fun verifyReplacement(target: CryptomatorNode, expected: MessageDigest) {
         val actual = MessageDigest.getInstance("SHA-256")
         val buffer = ByteArray(64 * 1024)
         val published = store.stat(target.payload) ?: throw StorageException(StorageError.NOT_FOUND, "Vault item unavailable")

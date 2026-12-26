@@ -162,6 +162,21 @@ class VaultImageGalleryTest : RobolectricBrowserUiTest() {
         }
     }
 
+    @Test fun aPreloadedNeighborCannotCrossAMountReplacement() {
+        val opened = CopyOnWriteArrayList<NodeRef>()
+        val ahead = CopyOnWriteArrayList<ByteArray>()
+        browsePictures({ ref, _ -> opened.add(ref) }, { _, bytes -> ahead.add(bytes) }) { pictures ->
+            awaitCondition("Neighbor decoded", 15_000) { ahead.isNotEmpty() && ahead.first().all { it == 0.toByte() } }
+            // Both mounts use the same provider ID, even if Compose misses the brief locked state.
+            val registry = fixture.graph.providers
+            val previous = registry.provider(pictures.first().ref) as MountedFileVault
+            val budgeted = previous as BudgetedReads
+            registry.register(object : MountedFileVault by previous, BudgetedReads by budgeted {})
+            compose.onNodeWithContentDescription(pictures[0].name).performTouchInput { swipeLeft() }
+            awaitCondition("New mount supplied its own picture", 15_000) { pictures[1].ref in opened }
+        }
+    }
+
     @Suppress("DEPRECATION")
     @Test fun memoryPressureDiscardsTheNeighborAndKeepsTheActiveImageUsable() {
         val opened = CopyOnWriteArrayList<NodeRef>()

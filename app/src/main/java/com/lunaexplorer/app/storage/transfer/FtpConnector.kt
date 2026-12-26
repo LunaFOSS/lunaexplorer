@@ -10,15 +10,18 @@ import org.apache.commons.net.ftp.FTPClientConfig
 import org.apache.commons.net.ftp.FTPFile
 import org.apache.commons.net.ftp.FTPReply
 import org.apache.commons.net.ftp.FTPSClient
+import java.io.Closeable
 import java.io.IOException
 import java.io.OutputStream
 import java.net.ConnectException
+import java.net.InetAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.security.KeyStore
 import java.time.Duration
 import java.util.Locale
+import javax.net.SocketFactory
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
@@ -31,7 +34,7 @@ class FtpConnector internal constructor(private val newClient: (FtpSecurity) -> 
     override fun connect(account: TransferAccount, credentials: TransferCredentials): TransferClient = ftpFailure {
         listOf(account.host, account.rootPath, account.username, credentials.password).forEach(::commandArgument)
         val ftp = newClient(account.security)
-        try {
+        openTransferConnection({ ftp.disconnect() }) {
             ftp.connectTimeout = account.timeoutSeconds * 1_000
             ftp.defaultTimeout = account.timeoutSeconds * 1_000
             ftp.setDataTimeout(Duration.ofSeconds(account.timeoutSeconds.toLong()))
@@ -53,19 +56,35 @@ class FtpConnector internal constructor(private val newClient: (FtpSecurity) -> 
             val root = ftp.printWorkingDirectory() ?: throw StorageException(StorageError.IO, "The server did not return its working folder")
             commandArgument(root)
             ConnectedFtp(ftp, root)
-        } catch (error: Exception) {
-            try { ftp.disconnect() } catch (_: IOException) { }
-            throw error
         }
     }
 }
 
+// Commons Net reads LIST/MLSD on a separate socket hidden inside its listing methods.
+// Capture it as soon as it's created, including while waiting for the preliminary reply.
+private interface FtpDataSockets {
+    val factory: SocketFactory
+}
+
+private class TrackedSockets(private val factory: SocketFactory, private val track: (Socket) -> Unit) : SocketFactory() {
+    override fun createSocket(): Socket = factory.createSocket().also(track)
+    override fun createSocket(host: String, port: Int): Socket = factory.createSocket(host, port).also(track)
+    override fun createSocket(host: InetAddress, port: Int): Socket = factory.createSocket(host, port).also(track)
+    override fun createSocket(host: String, port: Int, local: InetAddress?, localPort: Int): Socket =
+        factory.createSocket(host, port, local, localPort).also(track)
+    override fun createSocket(host: InetAddress, port: Int, local: InetAddress?, localPort: Int): Socket =
+        factory.createSocket(host, port, local, localPort).also(track)
+}
+
 private fun ftpClient(security: FtpSecurity): FTPClient {
-    if (security == FtpSecurity.PLAIN) return FTPClient()
+    if (security == FtpSecurity.PLAIN) return object : FTPClient(), FtpDataSockets {
+        override val factory: SocketFactory get() = _socketFactory_
+    }
     val trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
         init(null as KeyStore?)
     }.trustManagers.filterIsInstance<X509TrustManager>().first()
-    return object : FTPSClient(security == FtpSecurity.IMPLICIT_TLS) {
+    return object : FTPSClient(security == FtpSecurity.IMPLICIT_TLS), FtpDataSockets {
+        override val factory: SocketFactory get() = _socketFactory_
         private var openingData: Socket? = null
 
         override fun _prepareDataSocket_(socket: Socket?) { openingData = socket }
@@ -94,6 +113,26 @@ private fun ftpClient(security: FtpSecurity): FTPClient {
 
 private class ConnectedFtp(private val ftp: FTPClient, private val root: String) : TransferClient {
     private var machineListing: Boolean? = null
+    @Volatile private var data: Closeable? = null
+    @Volatile private var closed = false
+
+    init {
+        // Install after PROT P so FTPS keeps using its authenticated TLS socket factory.
+        if (ftp is FtpDataSockets) ftp.setSocketFactory(TrackedSockets(ftp.factory, ::track))
+    }
+
+    // A partial read leaves an outstanding completion reply on the control socket.
+    override val workingRoot: String get() = root
+    override fun alive() = !closed && data == null && ftp.isConnected
+    override fun checkAfterIdle() = alive() && ftp.sendNoOp()
+
+    private fun track(stream: Closeable) {
+        data = stream
+        if (closed) {
+            stream.close()
+            throw IOException("FTP connection closed")
+        }
+    }
 
     override fun stat(path: String): TransferItem? = ftpFailure {
         if (path.isEmpty()) {
@@ -145,6 +184,7 @@ private class ConnectedFtp(private val ftp: FTPClient, private val root: String)
             files = ftp.listFiles()
             ftp.requireReply(FTPReply.isPositiveCompletion(ftp.replyCode))
         }
+        data = null
         return files.mapNotNull { file ->
             if (!file.isValid) throw StorageException(StorageError.UNSUPPORTED, "The server listing could not be read")
             val name = file.name ?: throw StorageException(StorageError.IO, "The server returned an invalid name")
@@ -165,6 +205,7 @@ private class ConnectedFtp(private val ftp: FTPClient, private val root: String)
             ?: throw StorageException(StorageError.NOT_FOUND, "The file was not found")
         if (item.directory || item.link) throw StorageException(StorageError.UNSUPPORTED, "The item is not a file")
         val stream = ftp.retrieveFileStream("./$name") ?: run { ftp.requireReply(false); error("No data stream") }
+        track(stream)
         object : RemoteReader {
             private var position = 0L
             private var closed = false
@@ -178,6 +219,7 @@ private class ConnectedFtp(private val ftp: FTPClient, private val root: String)
                 if (count < 0 && !complete) {
                     stream.close()
                     ftp.requireReply(ftp.completePendingCommand())
+                    data = null
                     complete = true
                 }
                 count
@@ -250,6 +292,7 @@ private class ConnectedFtp(private val ftp: FTPClient, private val root: String)
 
     private fun upload(path: String): OutputStream {
         val stream = ftp.storeFileStream(path) ?: run { ftp.requireReply(false); error("No data stream") }
+        track(stream)
         return object : OutputStream() {
             private var closed = false
             override fun write(value: Int) = ftpFailure { stream.write(value) }
@@ -261,13 +304,17 @@ private class ConnectedFtp(private val ftp: FTPClient, private val root: String)
                 ftpFailure {
                     stream.close()
                     ftp.requireReply(ftp.completePendingCommand())
+                    data = null
                 }
             }
         }
     }
 
     override fun setModified(path: String, millis: Long): Boolean = false
-    override fun close() = ftpFailure { ftp.disconnect() }
+    override fun close() = ftpFailure {
+        closed = true
+        try { ftp.disconnect() } finally { data?.close() }
+    }
 }
 
 private fun listingSystem(system: String): String {

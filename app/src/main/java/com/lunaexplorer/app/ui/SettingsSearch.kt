@@ -188,6 +188,9 @@ private val settingsIndex by lazy {
                 "advanced.newSystemFilesWindow" -> "navigation folder Android/data files app DocumentsUI separate task recents history"
                 "advanced.overwriteDeleteDefault" -> "overwrite then delete contents recycle bin vault imports extract everywhere"
                 "advanced.verifyTransfers" -> "verification verify copy move paste save export import archive checksum SHA-256 read back"
+                "advanced.simultaneousOperations", "advanced.networkTransfers", "advanced.localTransfers",
+                "advanced.vaultTransfers", "advanced.parallelUploads" ->
+                    "operations performance concurrency parallel simultaneous transfers connections limits uploads B2"
                 "advanced.operationHistoryLimit" -> "operations queue retention keep completed entries reports custom"
                 "advanced.appScreenLockTimeoutSeconds" -> "app screen lock background authentication reenter delay hours minutes seconds"
                 "openWith.offerSoundPicker" -> "alarm ringtone notification"

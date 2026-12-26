@@ -1,9 +1,11 @@
 package com.lunaexplorer.app.storage
 
 import com.lunaexplorer.app.debug.DebugLog
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.ReadBudgetExceeded
 import com.lunaexplorer.core.StorageError
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -41,20 +43,28 @@ open class RemoteFailure(val reason: StorageError, message: String, cause: Throw
 
 // Retry matching failures once on a reopened file; expose remote failures as IOExceptions.
 internal class RemoteReading(
-    private var reader: RemoteReader,
+    reader: RemoteReader,
     private val label: String,
     val budget: ReadBudget? = null,
     private val tag: String = "Smb",
     private val retryOn: StorageError = StorageError.DISCONNECTED,
     private val reopen: () -> RemoteReader,
 ) : Closeable {
+    private val control = OperationControl.current
+    @Volatile private var current: RemoteReader? = reader
     @Volatile private var closed = false
 
-    fun checkCancelled() = budget?.checkCancelled()
+    fun checkCancelled() {
+        if (control?.cancelled == true) throw CancellationException("Read cancelled")
+        budget?.checkCancelled()
+    }
 
-    private fun readRaw(offset: Long, into: ByteArray, at: Int, length: Int): Int =
-        budget?.read(length) { allowed -> reader.read(offset, into, at, allowed) }
+    private fun readRaw(offset: Long, into: ByteArray, at: Int, length: Int): Int {
+        checkCancelled()
+        val reader = current ?: throw ClosedChannelException()
+        return budget?.read(length) { allowed -> reader.read(offset, into, at, allowed) }
             ?: reader.read(offset, into, at, length)
+    }
 
     fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int {
         if (closed) throw ClosedChannelException()
@@ -65,6 +75,8 @@ internal class RemoteReading(
                 if (took >= SLOW_READ_MS) DebugLog.i(tag) { "Read of $length bytes of $label at $offset took $took ms" }
             }
         } catch (dropped: RemoteFailure) {
+            checkCancelled()
+            if (closed) throw ClosedChannelException()
             val took = DebugLog.millisSince(started)
             if (dropped.reason != retryOn) {
                 DebugLog.w(tag, dropped) { "Read of $label at $offset failed after $took ms: ${dropped.reason}" }
@@ -75,12 +87,26 @@ internal class RemoteReading(
                 it.checkCancelled()
                 if (it.remaining == 0L) throw ReadBudgetExceeded(it.max)
             }
-            runCatching { reader.close() }
-            reader = try { reopen() } catch (again: Exception) {
+            val old = synchronized(this) { current.also { current = null } } ?: throw ClosedChannelException()
+            runCatching { old.close() }
+            checkCancelled()
+            if (closed) throw ClosedChannelException()
+            val next = try { reopen() } catch (cancelled: CancellationException) { throw cancelled }
+            catch (again: Exception) {
+                checkCancelled()
                 DebugLog.w(tag, again) { "Could not open $label again" }
                 throw IOException(again.message ?: dropped.message, again)
             }
+            val accepted = synchronized(this) {
+                if (closed || control?.cancelled == true) false else { current = next; true }
+            }
+            if (!accepted) {
+                runCatching { next.close() }
+                checkCancelled()
+                throw ClosedChannelException()
+            }
             try { readRaw(offset, into, at, length) } catch (failed: RemoteFailure) {
+                checkCancelled()
                 DebugLog.w(tag, failed) { "Read of $label at $offset failed again: ${failed.reason}" }
                 throw IOException(failed.message, failed)
             }
@@ -88,9 +114,11 @@ internal class RemoteReading(
     }
 
     override fun close() {
-        if (closed) return
-        closed = true
-        runCatching { reader.close() }
+        val held = synchronized(this) {
+            closed = true
+            current.also { current = null }
+        }
+        runCatching { held?.close() }
     }
 }
 

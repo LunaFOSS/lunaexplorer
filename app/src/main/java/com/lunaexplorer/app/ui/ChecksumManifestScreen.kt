@@ -11,8 +11,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.core.ChecksumResult
 import com.lunaexplorer.core.ChecksumStatus
@@ -111,10 +109,10 @@ internal fun ChecksumManifestViewer(entry: Entry, viewModel: BrowserViewModel, o
         }
     }
 
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, securePolicy = secure),
+    FullScreenDialog(onDismissRequest = onDismiss, securePolicy = secure,
         content = vaultDialogContent(privateContent) {
             Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                     ToolBar(entry.name, onDismiss)
                     FlowRow(Modifier.padding(horizontal = 16.dp)) {
                         TextButton(enabled = !verifying && !loadingFolder, onClick = { choosing = ChecksumTargetType.FOLDER }) {

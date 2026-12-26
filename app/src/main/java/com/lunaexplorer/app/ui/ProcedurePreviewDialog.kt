@@ -7,8 +7,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.core.CopyChangesAction
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.inFolder
@@ -34,9 +32,9 @@ internal fun ProcedurePreviewDialog(steps: List<ProcedureStep>, procedures: Proc
             failure = error.message ?: "Could not preview procedure"
         }
     }
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    FullScreenDialog(onDismissRequest = onDismiss) {
         Surface(Modifier.fillMaxSize().testTag("procedure-preview")) {
-            Column {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 ToolBar("Preview procedure", onDismiss)
                 val error = failure
                 val loaded = rows
@@ -80,7 +78,6 @@ internal fun ProcedurePreviewDialog(steps: List<ProcedureStep>, procedures: Proc
                         }
                     }
                 }
-                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
         }
     }

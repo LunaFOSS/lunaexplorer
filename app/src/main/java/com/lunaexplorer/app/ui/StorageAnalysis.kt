@@ -17,8 +17,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.lunaexplorer.app.storage.AppSize
 import com.lunaexplorer.app.storage.CategoryTotal
 import com.lunaexplorer.app.storage.DuplicateReport
@@ -30,9 +28,9 @@ internal fun DuplicateReview(report: DuplicateReport, viewModel: BrowserViewMode
     var chosen by remember { mutableStateOf(emptySet<String>()) }
     val back = { if (chosen.isNotEmpty()) chosen = emptySet() else onDismiss() }
     val bytes = report.groups.sumOf { group -> group.bytesEach * group.paths.count { it in chosen } }
-    Dialog(onDismissRequest = back, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    FullScreenDialog(onDismissRequest = back) {
         Surface(Modifier.fillMaxSize()) {
-            Column {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 ToolBar("Duplicate files", back)
                 FlowRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -85,7 +83,6 @@ internal fun DuplicateReview(report: DuplicateReport, viewModel: BrowserViewMode
                         HorizontalDivider()
                     }
                 }
-                Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
             }
         }
     }

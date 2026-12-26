@@ -85,6 +85,26 @@ class BrowserFilesReadTest {
         }
     }
 
+    @Test fun `a vault remounted during close cannot receive the previous image`() = runBlocking {
+        val store = MemoryStorageProvider("vault-reader")
+        val image = store.file(store.root, "photo.jpg", "photo")
+        val registry = harness.graph.providers
+        var buffer: ByteArray? = null
+        registry.register(object : StorageProvider by store {
+            override suspend fun openRead(ref: NodeRef) = object : ByteArrayInputStream("photo".encodeToByteArray()) {
+                override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                    val count = super.read(bytes, offset, length)
+                    if (count > 0) buffer = bytes
+                    return count
+                }
+                override fun close() { registry.register(MemoryStorageProvider(store.id)) }
+            }
+        })
+        val result = harness.viewModel.files.readBytes(store.stat(image), 100)
+        assertTrue(result.isFailure)
+        assertArrayEquals(ByteArray(5), buffer)
+    }
+
     @Test fun `a vault read cancelled during close wipes the undelivered image`() {
         val store = MemoryStorageProvider("vault-reader")
         val image = store.file(store.root, "photo.jpg", "photo")
