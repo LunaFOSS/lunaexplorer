@@ -1,7 +1,12 @@
 # Maintained in luna-tools. Keep major upgrades separate for review.
 version: 2
+registries:
+  mupdf:
+    type: maven-repository
+    url: https://maven.ghostscript.com
 updates:
   - package-ecosystem: gradle
+    registries: [mupdf]
     directory: "/"
     schedule:
       interval: weekly
