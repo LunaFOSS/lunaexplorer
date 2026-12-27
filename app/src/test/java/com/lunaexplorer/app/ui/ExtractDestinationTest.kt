@@ -8,7 +8,6 @@ import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -71,7 +70,9 @@ class ExtractDestinationTest {
         assertTrue(stored.overwriteSource)
         assertTrue(stored.archiveKeepBoth)
         assertEquals(true, stored.verify)
-        assertNull("An archive is unpacked once, so it is not still being carried", state.clipboard)
+        // The queue can publish its row before onQueued clears the clipboard.
+        assertTrue("An archive is unpacked once, so it is not still being carried",
+            harness.awaitUntil { state.clipboard == null })
     }
 
     @Test fun `a carried archive cannot be put down from another screen`() {
