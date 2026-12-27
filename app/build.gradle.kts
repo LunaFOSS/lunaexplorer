@@ -101,7 +101,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.3")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.3")
     implementation("androidx.work:work-runtime-ktx:2.10.4")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("com.hierynomus:smbj:0.14.0")
     implementation("commons-net:commons-net:3.13.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
@@ -133,7 +133,7 @@ dependencies {
     // Archive fixtures with non-UTF-8 filename encodings and Unicode extra fields.
     testImplementation("org.apache.commons:commons-compress:1.28.0")
     testImplementation(testFixtures(project(":core")))
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
     testImplementation("org.robolectric:robolectric:4.16")
     testImplementation("androidx.test:core:1.7.0")
     testImplementation("androidx.test.ext:junit:1.3.0")

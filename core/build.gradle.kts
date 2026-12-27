@@ -13,9 +13,9 @@ tasks.withType<Test>().configureEach {
 }
 
 dependencies {
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
-    api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
-    testFixturesImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+    api("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
+    testFixturesImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     testFixturesImplementation("junit:junit:4.13.2")
     implementation("net.lingala.zip4j:zip4j:2.11.5")
     implementation("org.tukaani:xz:1.10")
@@ -27,5 +27,5 @@ dependencies {
     implementation("net.dongliu:apk-parser:2.6.10")
     implementation("com.mpatric:mp3agic:0.9.1")
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
 }
