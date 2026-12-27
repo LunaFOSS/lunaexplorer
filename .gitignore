@@ -24,3 +24,20 @@ captures/
 # Personal reference material; excluded from the public repository.
 /personal-notes/
 .DS_Store
+
+# Local signing material and generated files
+*.base64
+*.pfx
+*.pkcs12
+*.bks
+*.key
+*.pem
+*.private
+key.properties
+keystore.properties
+signing.properties
+*.apk
+*.aab
+*.apks
+*.idsig
+__pycache__/

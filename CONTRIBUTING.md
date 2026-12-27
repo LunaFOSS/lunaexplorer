@@ -181,3 +181,18 @@ If a run fails before creating the draft, rerun its failed jobs after fixing the
 Submit contributions under the project's [GPL-3.0-only license](LICENSE). Preserve existing copyright notices and the separate licenses of third-party components.
 
 When distributing an APK, provide access to its matching corresponding source under the GPL, including the required build scripts and non-system dependency sources. A project-only source archive is not a substitute for any required dependency sources. Keep clear source-download instructions alongside the APK and retain its license and dependency notices.
+
+<!-- luna-tools begin -->
+## Shared maintenance
+
+This checkout builds independently. You can propose changes here without a second checkout.
+The LunaFOSS maintainers sync the Gradle and Robolectric CI helpers, their download tests,
+the APK checker and the Dependabot configuration from `luna-tools`. Run
+`bash .github/scripts/test-ci.sh` after editing the scripts.
+
+When updating dependencies, review licenses, notices and the final APK permissions.
+After building the unsigned release with `ANDROID_HOME` set, run
+`python3 .github/scripts/check-apk.py app/build/outputs/apk/release/app-release-unsigned.apk`.
+Explain any permission change in the pull request and update `.github/apk-policy.json`
+only after verifying why the installed app needs it.
+<!-- luna-tools end -->

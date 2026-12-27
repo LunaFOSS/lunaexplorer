@@ -1,0 +1,73 @@
+name: Gradle dependency graph
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '53 9 * * 1'
+
+permissions: {}
+
+concurrency:
+  group: dependency-graph-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  resolve:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@0f481fcb613427c0f801b606911222b5b6f3083a # v5.5.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: android-actions/setup-android@40fd30fb8d7440372e1316f5d1809ec01dcd3699 # v4.0.1
+        with:
+          packages: 'platforms;android-37.0 build-tools;36.0.0 platform-tools'
+      - name: Install native SDK tools for projects that use them
+        if: hashFiles('app/src/main/cpp/CMakeLists.txt', 'engine/android.sh') != ''
+        run: sdkmanager 'ndk;30.0.16248370' 'cmake;3.22.1'
+      - name: Resolve Gradle dependencies without signing or publishing
+        uses: gradle/actions/dependency-submission@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        env:
+          LUNA_MAVEN_MIRROR: 'true'
+        with:
+          cache-disabled: true
+          cache-provider: basic
+          dependency-graph: generate-and-upload
+          validate-wrappers: true
+          artifact-retention-days: 1
+          additional-arguments: --no-configuration-cache --no-build-cache --max-workers=2 --dependency-verification=strict
+      - name: Require a resolved snapshot for this commit
+        run: |
+          jq -es '
+            length > 0 and all(.[];
+              .sha == env.GITHUB_SHA and .ref == env.GITHUB_REF and
+              any(.manifests[].resolved[]; .relationship == "direct") and
+              any(.manifests[].resolved[]; .relationship == "indirect")
+            )
+          ' dependency-graph-reports/*.json
+
+  submit:
+    needs: resolve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # This job has no checkout and never executes the Gradle build.
+      - name: Submit the dependency graph from this run
+        uses: gradle/actions/dependency-submission@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-disabled: true
+          cache-provider: basic
+          dependency-graph: download-and-submit
+      - name: Require a downloaded snapshot
+        run: test -n "$(find dependency-graph-reports -name '*.json' -type f -size +0c -print -quit)"

@@ -99,6 +99,9 @@ jobs:
         run: >-
           bash .github/scripts/ci-gradle.sh :check
           :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease
+      - name: Check permissions in the release APK
+        if: steps.reuse.outputs.artifact-id == ''
+        run: python3 .github/scripts/check-apk.py app/build/outputs/apk/release/app-release-unsigned.apk
       # A failed build can still warm the next run. Keep its cache separate
       # so it cannot occupy the immutable key for a complete dependency set.
       - name: Save Gradle dependencies
