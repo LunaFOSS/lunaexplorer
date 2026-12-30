@@ -1,7 +1,12 @@
 package com.lunaexplorer.app.ui
 
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.MemoryStorageProvider
+import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.StorageProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -44,6 +49,61 @@ class DropTest {
             harness.awaitUntil { state.operations.any { it.title.startsWith("Move") } })
         val id = state.operations.first { it.title.startsWith("Move") }.id
         assertEquals(true, runBlocking { harness.graph.database.request(id)?.verify })
+    }
+
+    @Test fun `remembered moves still ask before copying read-only sources`() {
+        val (folder, file) = listed()
+        viewModel.rememberForSession(dropAction = DropAction.MOVE)
+        val readOnly = file.copy(capabilities = setOf(Capability.READ))
+        viewModel.dropOnto(listOf(readOnly), folder.ref, folder.name)
+        assertTrue(harness.awaitUntil { state.overlay is Overlay.Drop })
+        assertTrue(state.operations.isEmpty())
+        viewModel.dropInto(listOf(readOnly), folder.ref, move = true)
+        assertTrue(harness.awaitUntil { state.message != null })
+        assertTrue(state.operations.isEmpty())
+    }
+
+    @Test fun `dropping onto a folder without create access does not queue a copy`() {
+        val (_, file) = listed()
+        val source = MemoryStorageProvider("read-only")
+        source.deniedCapabilities[source.root] = setOf(Capability.CREATE)
+        harness.graph.providers.register(source)
+        viewModel.rememberForSession(dropAction = DropAction.COPY)
+        viewModel.dropOnto(listOf(file), source.root, "Restricted")
+        assertTrue(harness.awaitUntil { state.message != null })
+        assertNull(state.overlay)
+        assertTrue(state.operations.isEmpty())
+    }
+
+    @Test fun `a late destination check cannot open the drop dialog in another tab`() {
+        val (_, file) = listed()
+        val delayed = MemoryStorageProvider("delayed")
+        val resume = CompletableDeferred<Unit>()
+        harness.graph.providers.register(object : StorageProvider by delayed {
+            override suspend fun stat(ref: NodeRef): Entry {
+                resume.await()
+                return delayed.stat(ref)
+            }
+        })
+        val checking = requireNotNull(viewModel.dropOnto(listOf(file), delayed.root, "Delayed"))
+        try {
+            viewModel.newTab()
+        } finally {
+            resume.complete(Unit)
+        }
+        assertTrue(harness.awaitUntil { checking.isCompleted })
+        assertNull(state.overlay)
+        assertTrue(state.operations.isEmpty())
+    }
+
+    @Test fun `a mixed drag cannot silently drop unreadable items or submit only the remainder`() {
+        val (folder, file) = listed()
+        viewModel.rememberForSession(dropAction = DropAction.COPY)
+        val unreadable = file.copy(ref = file.ref.copy(key = "restricted"), capabilities = emptySet())
+        viewModel.dropOnto(listOf(file, unreadable), folder.ref, folder.name)
+        assertTrue(harness.awaitUntil { state.message != null })
+        assertNull(state.overlay)
+        assertTrue(state.operations.isEmpty())
     }
 
     @Test fun `a standing preference answers it too`() {

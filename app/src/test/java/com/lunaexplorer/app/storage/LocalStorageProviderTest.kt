@@ -8,7 +8,11 @@ import java.nio.file.DirectoryStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.FileTime
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Assume.assumeFalse
@@ -19,6 +23,69 @@ import org.junit.rules.TemporaryFolder
 
 class LocalStorageProviderTest {
     @get:Rule val temporary = TemporaryFolder()
+
+    @Test fun `large browser batches match ordinary listings including permissions versions and order`() = runTest {
+        val folder = temporary.newFolder()
+        repeat(617) { folder.resolve("image$it.jpg").writeText("abc") }
+        folder.resolve(" .jpg ").writeText("x")
+        folder.resolve(".hidden").writeText("ab")
+        folder.resolve("nested").mkdir()
+        Files.createSymbolicLink(folder.resolve("alias").toPath(), folder.resolve("nested").toPath())
+        Files.createSymbolicLink(folder.resolve("missing").toPath(), folder.resolve("not here").toPath())
+        val provider = LocalStorageProvider(listOf(LocalRoot("primary", "Files", folder, followLinks = true)))
+        val root = provider.root("primary")
+        val normal = provider.list(root).toList()
+        assertEquals(listOf(128, 128, 128, 128, 110), normal.map { it.size })
+        assertEquals(normal, provider.listForBrowser(root).toList())
+        val compact = provider.listForSize(root).toList().flatten()
+        assertEquals(normal.flatten().map { it.ref }, compact.map { it.ref })
+        for ((full, light) in normal.flatten().zip(compact)) {
+            assertEquals(full.directory, light.directory)
+            assertEquals(full.link, light.link)
+            assertEquals(full.size, light.size)
+            if (!full.link) assertEquals(Capability.LIST in full.capabilities, Capability.LIST in light.capabilities)
+            assertTrue(Capability.READ !in light.capabilities)
+            assertNull(light.version)
+        }
+    }
+
+    @Test fun `large scans can stop after the first batch and release the shared read slots`() = runTest {
+        val folder = temporary.newFolder()
+        repeat(700) { folder.resolve("file$it").writeText("abc") }
+        var consumed = 0
+        val provider = LocalStorageProvider(confined("workspace", folder), openDirectory = { path ->
+            val stream = Files.newDirectoryStream(path)
+            object : DirectoryStream<Path> by stream {
+                override fun iterator(): MutableIterator<Path> {
+                    val children = stream.iterator()
+                    return object : MutableIterator<Path> by children {
+                        override fun next(): Path = children.next().also { consumed++ }
+                    }
+                }
+            }
+        })
+        val root = provider.root("workspace")
+        withContext(Dispatchers.IO) { assertEquals(128, provider.listForBrowser(root).first().size) }
+        assertEquals(128, consumed)
+        val registry = ProviderRegistry(listOf(provider))
+        val control = OperationControl(registry, TransferLimits(local = 2))
+        val updates = withContext(control) {
+            FolderSizer(registry).measure(listOf(root), 0).take(3).toList()
+        }
+        assertEquals(listOf(128L, 256L, 384L), updates.map { it.files })
+        assertTrue(updates.none { it.complete })
+        requireNotNull(control.tryExtra(root)).use { requireNotNull(control.tryExtra(root)).close() }
+    }
+
+    @Test fun `a partial size scan keeps completed batches and reports the unreadable folder`() = runTest {
+        val folder = temporary.newFolder()
+        repeat(522) { folder.resolve("f$it.txt").writeText("text") }
+        val provider = LocalStorageProvider(confined("workspace", folder), openDirectory = failingAfter(518))
+        val root = provider.root("workspace")
+        assertEquals(518, provider.listForBrowser(root).toList().sumOf { it.size })
+        val totals = FolderSizer(ProviderRegistry(listOf(provider))).measure(listOf(root)).toList().last()
+        assertEquals(FolderTotals(files = 518, bytes = 518 * 4L, unreadable = 1, complete = true), totals)
+    }
 
     @Test fun `checked local removal fails closed on a changed sibling`() = runTest {
         val folder = temporary.newFolder()

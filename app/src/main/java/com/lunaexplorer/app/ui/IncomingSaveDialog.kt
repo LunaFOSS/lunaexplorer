@@ -12,7 +12,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -34,6 +33,8 @@ import com.lunaexplorer.core.ExpectedReplacement
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.core.validateName
+import com.lunaexplorer.core.vaultTransfer
+import com.lunaexplorer.core.VaultTransfer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ensureActive
@@ -131,16 +132,19 @@ internal fun SaveFilesToFolderDialog(
     val scope = rememberCoroutineScope()
     val chosen = destination
     val destinationVault = chosen?.first?.ref?.takeIf { it.isVaultEntry }?.provider
-    val unlocked by viewModel.unlockedFileVaults.collectAsState()
-    val locked = !unlocked.containsAll(sourceVaults) || destinationVault != null && destinationVault !in unlocked
-    LaunchedEffect(locked) {
-        if (locked) {
-            saving?.cancel()
-            onDismiss()
-            viewModel.showMessage("Vault closed. Save interrupted.")
+    val inputs = remember(sourceVault, sourceVaults, sourceRefs, sourceFolder) {
+        buildSet {
+            addAll(sourceVaults)
+            sourceVault?.let { add(it) }
+            if (sourceFolder?.isVaultEntry == true) add(sourceFolder.provider)
+            for (ref in sourceRefs) if (ref.isVaultEntry) add(ref.provider)
         }
     }
-    if (locked) return
+    val available = saveVaultsAvailable(viewModel.unlockedFileVaults, inputs, destinationVault, saving) {
+        onDismiss()
+        viewModel.showMessage("Vault closed. Save interrupted.")
+    }
+    if (!available) return
     val changeDestination = {
         destination = null
         replacing = false
@@ -166,10 +170,9 @@ internal fun SaveFilesToFolderDialog(
         return
     }
     val folder = chosen.first.ref
-    val privateContent = sourceVaults.isNotEmpty() || destinationVault != null
-    val crossesVault = sourceVaults.any { it != destinationVault } ||
-        destinationVault != null && (sourceVaults.isEmpty() || sourceRefs.any { !it.isVaultEntry })
-    val warn = crossesVault && !skipVaultTransferWarning
+    val privateContent = inputs.isNotEmpty() || destinationVault != null
+    val transfer = remember(sourceRefs, folder, inputs) { vaultTransfer(sourceRefs, folder, inputs, generated = true) }
+    val warning = transfer.warning(skipVaultTransferWarning)
     val nameErrors = remember(names) { names.map { runCatching { validateName(it) }.exceptionOrNull()?.message } }
     val batch = names.size > 1
     val original = overwrite.takeIf { replacing }
@@ -177,28 +180,19 @@ internal fun SaveFilesToFolderDialog(
     val dismiss = { saving?.cancel(); if (original == null) onDismiss() else changeDestination() }
     val screenshots = LocalVaultScreenshots.current
     ProtectDialogOverview(privateContent && screenshots.block)
-    val secure = if (sourceVaults.any { screenshots.dialog(it) == SecureFlagPolicy.SecureOn } ||
+    val secure = if (inputs.any { screenshots.dialog(it) == SecureFlagPolicy.SecureOn } ||
         screenshots.dialog(destinationVault) == SecureFlagPolicy.SecureOn) SecureFlagPolicy.SecureOn else SecureFlagPolicy.Inherit
     val properties = DialogProperties(securePolicy = secure)
     val queued = operationId
     if (queued != null) {
         val state by viewModel.state.collectAsState()
-        val status = state.operations.find { it.id == queued }?.status
-        val title = when (status) {
-            null, "QUEUED" -> "Save queued"
-            "RUNNING" -> "Saving…"
-            "SUCCEEDED" -> "Saved"
-            "CONFLICT" -> "Name conflict"
-            "PARTIAL" -> "Partially saved"
-            "CANCELLED" -> "Save cancelled"
-            "INTERRUPTED" -> "Save interrupted"
-            else -> "Could not save"
-        }
+        val status = saveStatus(state.operations.find { it.id == queued }?.status)
+        val title = status.title
         AlertDialog(onDismissRequest = onDismiss, properties = properties,
             title = { Text(title) }, text = { Text(summary) },
             confirmButton = { TextButton(onClick = onDismiss) { Text("Done") } },
             dismissButton = {
-                if (status != "SUCCEEDED") TextButton(onClick = {
+                if (!status.saved) TextButton(onClick = {
                     onDismiss()
                     viewModel.showOverlay(Overlay.Queue)
                 }) { Text("Operations") }
@@ -207,11 +201,9 @@ internal fun SaveFilesToFolderDialog(
     }
     val title = when {
         original != null -> "Overwrite original?"
-        !warn && batch -> "Save $summary"
-        !warn -> "Save as"
-        destinationVault == null -> "Transfer out of vault?"
-        sourceVaults.all { it == destinationVault } -> "Transfer into vault?"
-        else -> "Transfer between vaults?"
+        warning != null -> warning
+        batch -> "Save $summary"
+        else -> "Save as"
     }
     AlertDialog(onDismissRequest = dismiss,
         properties = properties,
@@ -234,9 +226,9 @@ internal fun SaveFilesToFolderDialog(
                     if (batch) LazyColumn(Modifier.heightIn(max = 224.dp)) { items(names.size) { field(it) } }
                     else field(0)
                 }
-                if (warn && destinationVault == null) Text("The destination will receive decrypted files.")
+                if (warning != null && transfer == VaultTransfer.OUT) Text("The destination will receive decrypted files.")
                 VerifyCheckbox(verify, enabled = !busy) { verify = it }
-                if (warn && !busy) SwitchRow("Skip transfer warnings this session", skip) { skip = it }
+                if (warning != null && !busy) SwitchRow("Skip transfer warnings this session", skip) { skip = it }
                 if (busy) {
                     if (savingIndicator != null) savingIndicator() else LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
@@ -244,7 +236,7 @@ internal fun SaveFilesToFolderDialog(
             }
         },
         confirmButton = { TextButton(enabled = !busy && (original != null || nameErrors.all { it == null }), onClick = {
-            if (saving == null) {
+            if (saving == null && viewModel.unlockedFileVaults.value.allowsSave(inputs, destinationVault)) {
                 val job = scope.launch(TransferVerification(verify), start = CoroutineStart.LAZY) {
                     try {
                         operationId = if (original == null) onSave(folder, names, privateContent)
@@ -252,7 +244,9 @@ internal fun SaveFilesToFolderDialog(
                             val expected = original.revision?.invoke() ?: viewModel.files.captureOriginalReplacement(original.entry)
                             original.save(folder, expected)
                         }
-                        if (warn && skip) viewModel.rememberForSession(skipVaultTransferWarning = true)
+                        ensureActive()
+                        if (!viewModel.unlockedFileVaults.value.allowsSave(inputs, destinationVault)) return@launch
+                        if (warning != null && skip) viewModel.rememberForSession(skipVaultTransferWarning = true)
                         if (operationId == null) onDismiss()
                     } catch (cancelled: CancellationException) {
                         throw cancelled

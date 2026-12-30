@@ -16,7 +16,8 @@ import com.lunaexplorer.app.model.ExplorerAction.*
 internal val ExplorerAction.actionIcon: ImageVector get() = when (this) {
     NEW_FOLDER -> Icons.Outlined.CreateNewFolder
     NEW_FILE -> Icons.AutoMirrored.Outlined.NoteAdd
-    IMPORT_VAULT -> Icons.Outlined.FileDownload
+    IMPORT_VAULT, IMPORT_LOCKBOX_TAGS -> Icons.Outlined.FileDownload
+    EXPORT_LOCKBOX_TAGS -> Icons.Outlined.FileUpload
     FILTER -> Icons.Outlined.FilterAlt
     VIEW_SORT -> Icons.Outlined.Tune
     HIDDEN_FILES -> Icons.Outlined.Visibility
@@ -34,10 +35,10 @@ internal val ExplorerAction.actionIcon: ImageVector get() = when (this) {
     VAULT_THUMBNAILS -> Icons.Outlined.Image
     VAULT_SCREENSHOTS -> Icons.Outlined.Screenshot
     LOCK_VAULT -> Icons.Outlined.Lock
-    GOCRYPTFS_VAULT, CRYPTOMATOR_VAULT -> Icons.Outlined.LockOpen
+    GOCRYPTFS_VAULT, CRYPTOMATOR_VAULT, LOCKBOX_VAULT -> Icons.Outlined.LockOpen
     COPY, COPY_ARCHIVE_MEMBERS -> Icons.Outlined.ContentCopy
     EXTRACT_MEMBERS, EXTRACT_ARCHIVE -> Icons.Outlined.Unarchive
-    MOVE, MOVE_TO_VAULT -> Icons.AutoMirrored.Outlined.DriveFileMove
+    MOVE, MOVE_WITHIN_LOCKBOX, MOVE_TO_VAULT -> Icons.AutoMirrored.Outlined.DriveFileMove
     SHARE, SHARE_WITHOUT_METADATA -> Icons.Outlined.Share
     DRAG_OUTSIDE_VAULT -> Icons.Outlined.TouchApp
     RENAME, EDIT_METADATA -> Icons.Outlined.Edit
@@ -48,7 +49,8 @@ internal val ExplorerAction.actionIcon: ImageVector get() = when (this) {
     ADD_TO_ARCHIVE -> Icons.Outlined.Archive
     MERGE_PDFS -> Icons.AutoMirrored.Outlined.MergeType
     OVERWRITE_DELETE -> Icons.Outlined.DeleteForever
-    EDIT_FILE_TAGS -> Icons.AutoMirrored.Outlined.Label
+    SEARCH_LOCKBOX_TAGS -> Icons.Outlined.Search
+    EDIT_FILE_TAGS, LOCKBOX_TAGS -> Icons.AutoMirrored.Outlined.Label
     VERSION_HISTORY, RECOVER_HIDDEN_FILES -> Icons.Outlined.History
     CONVERT_FILE -> Icons.Outlined.SwapHoriz
     REDUCE_FILE_SIZE -> Icons.Outlined.Compress

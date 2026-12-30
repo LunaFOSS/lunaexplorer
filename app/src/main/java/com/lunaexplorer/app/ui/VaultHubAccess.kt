@@ -40,9 +40,9 @@ internal suspend fun BrowserViewModel.showVaultLogin(record: RememberedVault) {
     val source = state.value.overlay
     if (source != Overlay.VaultHub && source !is Overlay.ManageVaults) return
     val login = when (record.kind) {
-        VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR ->
-            Overlay.OpenBookmarkedVault(localVaultFolder(record.path), remembered = true, cryptomator = record.kind == VaultKind.CRYPTOMATOR, title = record.title)
-        VaultKind.WEBDAV, VaultKind.S3 ->
+        VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR, VaultKind.LOCKBOX_LOCAL ->
+            Overlay.OpenBookmarkedVault(localVaultFolder(record.path), remembered = true, kind = record.kind, title = record.title)
+        VaultKind.WEBDAV, VaultKind.S3, VaultKind.LOCKBOX_WEBDAV, VaultKind.LOCKBOX_SMB ->
             Overlay.RemoteVaultLogin(record.remoteBookmark, remembered = true, account = record.account, title = record.title)
         VaultKind.LUNACRYPT -> Overlay.OpenLunaCryptVault(localLunaCryptFile(record.path), rememberedTitle = record.title)
     }

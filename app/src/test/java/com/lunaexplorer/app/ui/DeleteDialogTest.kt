@@ -149,6 +149,7 @@ class DeleteDialogTest {
         val vault = MemoryStorageProvider("vault-test")
         harness.graph.providers.register(vault)
         viewModel.dropInto(listOf(state.entries.single { it.name == "small" }), vault.root, move = true)
+        assertTrue(harness.awaitUntil { viewModel.operations.vaultPrompt.value != null })
         val prompt = requireNotNull(viewModel.operations.vaultPrompt.value)
         compose.setContent { MaterialTheme { VaultOperationDialog(prompt, state, viewModel.operations) } }
         compose.waitUntil(10_000) {

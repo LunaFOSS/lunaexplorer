@@ -635,7 +635,7 @@ class ArchiveProvider(
             directory = member.directory,
             size = if (member.directory) null else member.size,
             modified = member.modified,
-            mimeType = if (member.directory) "vnd.android.document/directory" else guessType(member.path),
+            mimeType = if (member.directory) "vnd.android.document/directory" else mimeTypeForFileName(member.path),
             capabilities = buildSet {
                 if (member.directory) add(Capability.LIST) else add(Capability.READ)
                 add(Capability.HIDDEN)
@@ -652,19 +652,6 @@ class ArchiveProvider(
                 if (archive?.staging(member.path) == true) add(Capability.WRITE)
             },
         )
-    }
-
-    private fun guessType(path: String): String = when (path.substringAfterLast('.', "").lowercase()) {
-        "txt", "md", "log", "json", "xml", "csv" -> "text/plain"
-        "jpg", "jpeg" -> "image/jpeg"
-        "png" -> "image/png"
-        "webp" -> "image/webp"
-        "gif" -> "image/gif"
-        "mp3" -> "audio/mpeg"
-        "mp4" -> "video/mp4"
-        "apk" -> "application/vnd.android.package-archive"
-        "pdf" -> "application/pdf"
-        else -> "application/octet-stream"
     }
 
     override suspend fun stat(ref: NodeRef): Entry = withContext(dispatcher) {

@@ -8,7 +8,7 @@ Follow the [build instructions](README.md#build) and use the checked-in Gradle w
 
 Install NDK 30.0.16248370 and CMake 3.22.1 through the SDK manager for the terminal and vault libraries. Install Go 1.26.0 or later and put `go` on PATH for gocryptfs.
 
-Install Rust 1.87 or later and put `cargo` on PATH for LunaCrypt. Install the Android targets with `rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android`.
+Install Rust 1.89 or later and put `cargo` on PATH for LunaCrypt and LunaLockbox. Install the Android targets with `rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android`.
 
 Put GNU Make (`make` or `gmake`) and a POSIX `sh` on PATH for FFmpeg and LAME. CMake downloads and verifies the pinned source archives in `app/build/media-sources` on the first build. For an offline build, place the archives there as `ffmpeg-8.1.4.tar.xz` and `lame-3.100.tar.gz`. The source links are in [Third-party notices](THIRD_PARTY_NOTICES.md#third-party-notices).
 
@@ -41,6 +41,14 @@ Run checks for the affected area during development:
 ```sh
 ./gradlew :core:test --tests '*ArchiveEngineTest'
 ./gradlew :app:testDebugUnitTest --tests '*NavigationTest'
+```
+
+For LunaLockbox, exercise the native adapter on Linux and the Android storage and tag workflows with temporary test vaults.
+
+```sh
+cargo test --locked --manifest-path app/src/main/cpp/lunacrypt/Cargo.toml \
+  --target-dir "$PWD/app/build/native/lockbox-tests" lockbox
+./gradlew :app:testDebugUnitTest --tests '*Lockbox*' --tests '*BrowserSettingsUiTest.lockbox*'
 ```
 
 Before submitting a change, run the complete verification:

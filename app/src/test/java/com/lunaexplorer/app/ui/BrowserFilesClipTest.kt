@@ -42,6 +42,19 @@ class BrowserFilesClipTest {
         Unit
     }
 
+    @Test fun vaultDestinationNeedsConfirmationBeforeTheRenderChangesHands() = runBlocking {
+        val files = harness.viewModel.files
+        val render = files.createClipFile().apply { writeText("clip bytes") }
+        try {
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { files.saveClip(render, NodeRef("vault-unknown", "opaque"), "clip.mp4") }
+            }
+            assertEquals("clip bytes", render.readText())
+        } finally {
+            render.delete()
+        }
+    }
+
     @Test fun `an invalid filename leaves the render owned by its caller`() = runBlocking {
         val file = harness.viewModel.files.createClipFile().apply { writeText("clip bytes") }
         try {

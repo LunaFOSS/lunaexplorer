@@ -38,6 +38,7 @@ import com.lunaexplorer.core.StorageRun
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.StorageVersionHistory
 import com.lunaexplorer.core.StoredFileVersion
+import com.lunaexplorer.core.mimeTypeForFileName
 import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.Dispatchers
@@ -59,7 +60,6 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.URLConnection
 import java.nio.channels.SeekableByteChannel
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -1009,7 +1009,7 @@ class B2StorageProvider(
     private fun fileEntry(place: Place, listed: B2Listed, auth: B2Auth?) = Entry(
         ref = refOf(place), name = place.name, directory = false,
         size = listed.size, modified = listed.modified.takeIf { it > 0 },
-        mimeType = listed.contentType.takeUnless { it == "application/octet-stream" } ?: typeFor(place.name, listed.contentType),
+        mimeType = mimeTypeForFileName(place.name, listed.contentType),
         capabilities = buildSet {
             if (auth.allows(READ_FILES)) add(Capability.READ)
             if (auth.allows(WRITE_FILES)) add(Capability.WRITE)
@@ -1035,7 +1035,7 @@ class B2StorageProvider(
 
     /** "b2/x-auto" lets B2 choose from the extension when Luna cannot. */
     private fun typeFor(name: String, given: String): String =
-        given.takeUnless { it == "application/octet-stream" } ?: URLConnection.guessContentTypeFromName(name) ?: given.takeUnless { it.isEmpty() } ?: "b2/x-auto"
+        mimeTypeForFileName(name, given).takeUnless { given.isEmpty() && it == "application/octet-stream" } ?: "b2/x-auto"
 
     private suspend fun changed(place: Place) = withContext(Dispatchers.IO) {
         cache.forget(refOf(place.account.id, place.bucket, place.parentPath).key)

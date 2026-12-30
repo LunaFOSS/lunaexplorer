@@ -676,7 +676,9 @@ private fun ProcedureSourceFilters(filters: ProcedureFilters, onChange: (Procedu
             if (chosen != field) change(ProcedureRule(chosen, chosen.operators.first(), chosen.choices.firstOrNull().orEmpty()))
         }
         if (field.operators.size > 1) {
-            ProcedureChoice("Operator", rule.operator, field.operators, ProcedureOperator::label) {
+            ProcedureChoice("Operator", rule.operator, field.operators, { operator ->
+                if (field == ProcedureField.TAG && operator == ProcedureOperator.EQUALS) "Equals as text" else operator.label
+            }) {
                 change(rule.copy(operator = it))
             }
         }
@@ -994,6 +996,8 @@ private fun operationLabel(type: OperationType): String = when (type) {
     OperationType.CREATE_FOLDER -> "Create folder"
     OperationType.CREATE_ARCHIVE -> "Create archive"
     OperationType.EXTRACT_ARCHIVE -> "Extract archive"
+    OperationType.EXPORT_TREE -> "Extract vault folder"
+    OperationType.CATALOG_EDIT -> "Edit vault files"
     OperationType.PROCEDURE -> "Stored procedure"
 }
 

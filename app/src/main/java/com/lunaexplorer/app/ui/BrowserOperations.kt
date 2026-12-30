@@ -2,12 +2,16 @@ package com.lunaexplorer.app.ui
 
 import com.lunaexplorer.app.AppGraph
 import com.lunaexplorer.app.model.BrowserState
+import com.lunaexplorer.app.model.canCopyFiles
+import com.lunaexplorer.app.model.canDeleteFiles
+import com.lunaexplorer.app.model.canMoveFiles
 import com.lunaexplorer.app.model.Clipboard
 import com.lunaexplorer.app.model.ExtractPlan
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.VersionedDelete
 import com.lunaexplorer.app.model.View
+import com.lunaexplorer.app.storage.lockbox.LockboxStorageProvider
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -80,22 +84,44 @@ class BrowserOperations internal constructor(
             snapshotCopies = prompt.chooseImportMode && request.type == OperationType.COPY)
     }
 
-    fun copySelection(move: Boolean) {
-        val entries = _state.value.selectedEntries
-        if (entries.isEmpty()) return
+    fun copySelection(move: Boolean) = copyEntries(_state.value.selectedEntries, move)
+
+    internal fun copyViewerEntry(entry: Entry, move: Boolean) {
+        if (entry.directory || entry.ref.provider == graph.incoming.id || entry.ref.provider == graph.insideArchives.id) return
+        copyEntries(listOf(entry), move)
+    }
+
+    private val transfers = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    internal val lockboxTransfers = transfers.asSharedFlow()
+
+    internal fun copyLockboxEntries(entries: List<Entry>, move: Boolean) {
+        val id = entries.firstOrNull()?.ref?.provider ?: return
+        if (entries.any { it.ref.provider != id || it.directory || it.version == null }) return
+        copyEntries(entries, move, id)
+    }
+
+    private fun copyEntries(entries: List<Entry>, move: Boolean, lockbox: String? = null) {
+        if (!entries.canCopyFiles || move && !entries.canDeleteFiles) return
+        val vaults = entries.mapNotNullTo(mutableSetOf()) { entry -> entry.ref.provider.takeIf { entry.ref.isVaultEntry } }
         _state.update { state ->
-            val existing = state.clipboard
-            // The same mode adds to the clipboard; switching between copy and move replaces it.
-            val combined = if (existing != null && existing.move == move) {
-                val known = existing.entries.mapTo(HashSet()) { it.ref }
-                val added = entries.filter { it.ref !in known }
-                Clipboard(existing.entries + added, move,
-                    expectedSources = existing.expectedSources + guardedSources(added, state.view), verify = existing.verify)
-            } else {
-                Clipboard(entries, move, expectedSources = guardedSources(entries, state.view))
+            if (!vaults.all(graph.fileVaults::allowsAccess)) return
+            if (lockbox != null && graph.fileVaults.lockbox(lockbox) == null) return
+            val existing = state.clipboard?.takeIf { it.move == move && it.extract == null }
+            val expected = guardedSources(entries, state.view)
+            if (!vaults.all(graph.fileVaults::allowsAccess) || lockbox != null && expected.size != entries.size) return
+            val combined = if (existing == null) Clipboard(entries, move, expectedSources = expected)
+            else {
+                val files = existing.entries.associateByTo(linkedMapOf()) { it.ref }
+                val guards = existing.expectedSources.associateByTo(linkedMapOf()) { it.ref }
+                val refreshed = expected.associateBy { it.ref }
+                // Explicitly reselecting a guarded file refreshes the entry and its version together.
+                guards.putAll(refreshed)
+                for (entry in entries) if (entry.ref !in files || entry.ref in refreshed) files[entry.ref] = entry
+                Clipboard(files.values.toList(), move, expectedSources = guards.values.toList(), verify = existing.verify)
             }
             state.copy(clipboard = combined, selected = emptySet())
         }
+        if (lockbox != null) transfers.tryEmit(lockbox)
     }
 
     fun carryExtract(archive: Entry, plan: ExtractPlan) {
@@ -120,11 +146,21 @@ class BrowserOperations internal constructor(
 
     /** [keep] retains a copied selection for another paste; a move always clears the clipboard. */
     fun paste(keep: Boolean = false) {
-        val clipboard = _state.value.clipboard ?: return
-        // Never write into a folder that is not on screen. Only the screen is checked: a paste deferred
-        // behind an archive-password prompt can land while the folder is still reloading.
-        if (_state.value.screen != Screen.BROWSER || _state.value.view is View.VirtualFolder) return
-        val destination = _state.value.location?.ref ?: return
+        val state = _state.value
+        val clipboard = state.clipboard ?: return
+        val destination = state.location?.ref ?: return
+        if (state.dropHere?.ref != destination) {
+            // Unlocking a protected archive can reload the same folder while the password dialog closes.
+            val tab = state.activeTabId
+            fun waiting(current: BrowserState) = current.loading && current.screen == Screen.BROWSER && current.error == null &&
+                current.activeTabId == tab && (current.view as? View.Folder)?.ref == destination && current.clipboard === clipboard
+            if (isExtraction(clipboard) && waiting(state)) scope.launch {
+                val current = _state.first { !waiting(it) || it.dropHere != null }
+                if (current.activeTabId == tab && current.dropHere?.ref == destination &&
+                    current.location?.ref == destination && current.clipboard === clipboard) paste(keep)
+            }
+            return
+        }
         val unpacking = clipboard.extract
         val verify = clipboard.verify ?: _state.value.preferences.verifyTransfers
         if (unpacking != null) {
@@ -162,23 +198,95 @@ class BrowserOperations internal constructor(
             }
             submit(OperationRequest(type = if (clipboard.move) OperationType.MOVE else OperationType.COPY,
                 sources = sources, destination = destination, verify = verify,
-                expectedSources = clipboard.expectedSources.filter { it.ref in sources }),
+                expectedSources = sources.mapNotNull(expected::get)),
                 "$action ${clipboard.entries.size} item(s) to ${_state.value.location?.title}",
-                allowImportOptions = sources == clipboard.entries.map { it.ref },
+                allowImportOptions = clipboard.entries.canMoveFiles && sources == clipboard.entries.map { it.ref },
                 onQueued = { queued -> if (queued.type == OperationType.MOVE || !keep) clearPastedSelection(clipboard) })
         }
     }
 
-    internal fun importIntoVault(destination: NodeRef, entries: List<Entry>) {
+    private suspend fun <T> withLockbox(id: String, action: suspend (LockboxStorageProvider) -> T): T =
+        withContext(Dispatchers.IO) {
+            val mount = checkNotNull(graph.fileVaults.lockbox(id))
+            val result = action(mount)
+            ensureActive()
+            check(graph.fileVaults.lockbox(id) === mount)
+            result
+        }
+
+    internal suspend fun checkedLocalPath(entry: Entry, includeChildren: Boolean = false): String {
+        require(entry.ref.provider == graph.local.id && !entry.link)
+        graph.providers.protectVaultBacking(entry.ref, includesChildren = includeChildren)
+        val actual = graph.providers.provider(entry.ref).stat(entry.ref)
+        if (!ExpectedOperationSource(entry).matches(actual)) throw StorageException(StorageError.CONFLICT, "Selection changed")
+        require(entry.directory || Capability.READ in actual.capabilities)
+        val path = requireNotNull(resolver.pathOf(entry.ref))
+        require(!isLiveDatabase(entry.ref) && (!includeChildren || !graph.database.containsLiveDatabase(path)))
+        return path
+    }
+
+    internal suspend fun previewLockboxImport(destination: NodeRef, source: Entry, manifest: Entry?,
+        name: String, options: TagImportOptions) = withLockbox(destination.provider) { mount ->
+        val sourcePath = checkedLocalPath(source, includeChildren = source.directory)
+        val manifestPath = manifest?.let { checkedLocalPath(it) }
+        mount.previewTaggedTree(sourcePath, manifestPath, destination, name, options)
+    }
+
+    internal suspend fun importLockboxTags(destination: NodeRef, manifest: Entry, options: TagImportOptions,
+        applyVersion: Long? = null) = withLockbox(destination.provider) { mount ->
+        val path = checkedLocalPath(manifest)
+        mount.importTags(path, destination, options, dryRun = applyVersion == null, expectedVersion = applyVersion)
+    }
+
+    internal suspend fun exportLockboxTags(id: String, folder: Entry, name: String) = withLockbox(id) { mount ->
+        mount.exportTags(checkedLocalOutput(folder, name))
+    }
+
+    internal suspend fun checkedLocalOutput(folder: Entry, name: String): String {
+        validateName(name)
+        require(folder.directory && Capability.CREATE in folder.capabilities)
+        val directory = checkedLocalPath(folder)
+        val target = File(directory, name)
+        val ref = requireNotNull(resolver.refFor(target.path))
+        require(ref.provider == graph.local.id && !isLiveDatabase(ref))
+        graph.providers.protectVaultBacking(ref)
+        return target.path
+    }
+
+    internal fun importIntoVault(destination: NodeRef, entries: List<Entry>, manifest: Entry? = null,
+        options: TagImportOptions? = null, name: String? = null) {
         if (!destination.isVaultEntry || entries.isEmpty() || entries.any { it.ref.provider == destination.provider }) return
-        val request = OperationRequest(type = OperationType.COPY, sources = entries.map { it.ref }, destination = destination)
+        val tagged = manifest != null || options != null
+        if (tagged && (graph.fileVaults.lockbox(destination.provider)?.writable != true ||
+            entries.singleOrNull()?.let { it.directory != (options?.singleFile == true) && !it.link &&
+                it.ref.provider == graph.local.id } != true ||
+            manifest != null && (manifest.ref.provider != graph.local.id || manifest.directory || manifest.link))) {
+            showMessage("Select one local source and a separate tag manifest.")
+            return
+        }
+        val request = OperationRequest(type = OperationType.COPY, sources = entries.map { it.ref }, destination = destination,
+            expectedSources = if (tagged) entries.map(::ExpectedOperationSource) else emptyList(), name = name,
+            tagManifest = manifest?.let(::ExpectedOperationSource), tagImportOptions = options)
         scope.launch {
             try {
+                if (manifest != null) {
+                    val separate = withContext(Dispatchers.IO) {
+                        val source = resolver.pathOf(entries.single().ref) ?: return@withContext false
+                        val path = resolver.pathOf(manifest.ref) ?: return@withContext false
+                        !isLiveDatabase(manifest.ref) &&
+                            !File(path).canonicalFile.toPath().startsWith(File(source).canonicalFile.toPath())
+                    }
+                    if (!separate) {
+                        showMessage("Choose a local tag manifest outside the source folder.")
+                        return@launch
+                    }
+                }
                 val canMove = withContext(Dispatchers.IO) {
-                    if (entries.any { it.directory && resolver.pathOf(it.ref)?.let(graph.database::containsLiveDatabase) == true }) {
+                    if (entries.any { tagged && isLiveDatabase(it.ref) ||
+                            it.directory && resolver.pathOf(it.ref)?.let(graph.database::containsLiveDatabase) == true }) {
                         return@withContext null
                     }
-                    entries.all { Capability.DELETE in it.capabilities && !isLiveDatabase(it.ref) }
+                    !tagged && entries.all { Capability.DELETE in it.capabilities && !isLiveDatabase(it.ref) }
                 }
                 val state = _state.value
                 if (state.screen != Screen.BROWSER || (state.view as? View.Folder)?.ref != destination ||
@@ -211,16 +319,29 @@ class BrowserOperations internal constructor(
     fun renameEntry(entry: Entry, name: String, verify: Boolean? = null) {
         val state = _state.value
         val virtual = state.view as? View.VirtualFolder
+        val lockbox = entry.ref.isVaultEntry && graph.fileVaults.lockbox(entry.ref.provider) != null
         fun queue(parent: NodeRef?) {
+            val expected = if (lockbox || virtual != null) listOf(ExpectedOperationSource(entry)) else emptyList()
             submit(OperationRequest(type = OperationType.RENAME, sources = listOf(entry.ref),
-                destination = parent, name = name, expectedSources = guardedSources(listOf(entry), virtual), verify = verify),
-                "Rename ${entry.name} to $name")
+                destination = parent, name = name, expectedSources = expected, verify = verify),
+                if (entry.ref.isVaultEntry) "Vault operation" else "Rename ${entry.name} to $name")
         }
-        if (virtual == null) queue(state.location?.ref)
-        else virtual.matches[entry.ref]?.parent?.let(::queue) ?: scope.launch {
-            try { queue(graph.providers.provider(entry.ref).parentOf(entry.ref)) }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { ensureActive(); showMessage("Could not find the containing folder") }
+        val folder = state.view as? View.Folder
+        val parent = virtual?.matches?.get(entry.ref)?.parent ?: folder?.listingRef?.takeIf {
+            !lockbox && state.entries.any { row -> row.ref == entry.ref }
+        }
+        if (parent != null) return queue(parent)
+        // A viewer or filtered gallery can show a file outside the current listing.
+        scope.launch {
+            try {
+                val resolved = if (lockbox) withLockbox(entry.ref.provider) { requireNotNull(it.parentOf(entry.ref)) }
+                    else withContext(Dispatchers.IO) { graph.providers.provider(entry.ref).parentOf(entry.ref) }
+                ensureActive()
+                if (!entry.ref.isVaultEntry || graph.fileVaults.allowsAccess(entry.ref.provider)) queue(resolved)
+            } catch (_: Exception) {
+                ensureActive()
+                showMessage("Could not find the containing folder")
+            }
         }
     }
 
@@ -341,8 +462,16 @@ class BrowserOperations internal constructor(
         }
     }
 
-    internal fun guardedSources(entries: List<Entry>, view: View? = _state.value.view): List<ExpectedOperationSource> =
-        if (view is View.VirtualFolder) entries.map(::ExpectedOperationSource) else emptyList()
+    internal fun guardedSources(entries: List<Entry>, view: View? = _state.value.view): List<ExpectedOperationSource> {
+        if (view is View.VirtualFolder) return entries.map(::ExpectedOperationSource)
+        val catalog = mutableMapOf<String, Boolean>()
+        return entries.mapNotNull { entry ->
+            val id = entry.ref.provider
+            if (entry.ref.isVaultEntry && catalog.getOrPut(id) { graph.fileVaults.lockbox(id) != null }) {
+                ExpectedOperationSource(entry)
+            } else null
+        }
+    }
 
     internal suspend fun checkComparisonCopy(request: OperationRequest) = withContext(Dispatchers.IO) {
         val targets = request.folderCopyTargets.mapNotNull { it.existing?.ref }
@@ -393,18 +522,22 @@ class BrowserOperations internal constructor(
         }
     }
 
+    internal fun rejectsVaultArchiveEdit(destination: NodeRef?, fromVault: Boolean): Boolean {
+        if (destination?.provider != graph.insideArchives.id || !fromVault) return false
+        showMessage("Editing this archive requires a plaintext temporary file. Create a new archive instead.")
+        return true
+    }
+
     internal fun submit(request: OperationRequest, title: String, secret: String = "",
         allowImportOptions: Boolean = true, chooseImportMode: Boolean = false, onQueued: (OperationRequest) -> Unit = {}) {
-        if (request.destination?.provider == graph.insideArchives.id && request.sources.any { it.isVaultEntry } &&
-            request.type in setOf(OperationType.COPY, OperationType.MOVE, OperationType.CREATE_ARCHIVE, OperationType.EXTRACT_ARCHIVE)) {
-            showMessage("Editing this archive requires a plaintext temporary file. Create a new archive instead.")
-            return
-        }
+        if (request.type in setOf(OperationType.COPY, OperationType.MOVE, OperationType.CREATE_ARCHIVE, OperationType.EXTRACT_ARCHIVE) &&
+            rejectsVaultArchiveEdit(request.destination, request.sources.any { it.isVaultEntry })) return
         val session = _state.value.session
+        val transfer = request.vaultTransfer
         val importOptions = allowImportOptions && request.destination?.isVaultEntry == true &&
             request.type in setOf(OperationType.COPY, OperationType.MOVE) &&
-            (chooseImportMode || (request.crossesVault && request.sources.none { it.isVaultEntry }))
-        val ask = chooseImportMode || (request.crossesVault && !session.skipVaultTransferWarning) ||
+            (chooseImportMode || (transfer == VaultTransfer.INTO && request.sources.none { it.isVaultEntry }))
+        val ask = chooseImportMode || transfer.warning(session.skipVaultTransferWarning) != null ||
             (request.deletesVaultItems && !session.skipVaultDeleteWarning) ||
             (importOptions && request.type == OperationType.MOVE)
         if (!request.vaultConfirmed && ask) {
@@ -429,7 +562,10 @@ class BrowserOperations internal constructor(
                 graph.queue.enqueue(prepared, title, secret)
                 onQueued(prepared)
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { ensureActive(); showMessage("Could not queue operation: ${error.message}") }
+            catch (error: Exception) {
+                ensureActive()
+                showMessage(if (request.involvesVault) "Could not queue vault operation" else "Could not queue operation: ${error.message}")
+            }
         }
     }
 

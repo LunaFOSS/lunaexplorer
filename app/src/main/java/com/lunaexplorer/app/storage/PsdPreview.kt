@@ -3,13 +3,11 @@ package com.lunaexplorer.app.storage
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.FileTypes
 
-private val PSD_MIME_TYPES = setOf("image/vnd.adobe.photoshop", "image/x-photoshop", "application/x-photoshop",
-    "image/x-psb", "application/x-psb")
-
-internal fun isPsd(entry: Entry, mimeType: String = entry.mimeType): Boolean =
-    entry.name.endsWith(".psd", ignoreCase = true) || entry.name.endsWith(".psb", ignoreCase = true) ||
-        mimeType.substringBefore(';').lowercase() in PSD_MIME_TYPES
+internal fun isPsd(entry: Entry): Boolean =
+    entry.name.substringAfterLast('.', "").lowercase() in FileTypes.photoshop ||
+        entry.mimeType.substringBefore(';').trim().lowercase() in FileTypes.photoshopMimeTypes
 
 internal fun decodePsdThumbnail(jpeg: ByteArray, maxEdge: Int): Bitmap? {
     if (jpeg.size !in 1..512 * 1024) return null

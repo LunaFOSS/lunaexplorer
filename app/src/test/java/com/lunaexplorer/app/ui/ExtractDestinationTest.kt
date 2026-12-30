@@ -46,6 +46,15 @@ class ExtractDestinationTest {
         return state.entries.first { it.name == "bundle.zip" }
     }
 
+    @Test fun aCopyDoesNotTurnAnUnrelatedPendingExtractionIntoAnArchiveCopy() {
+        val archive = archived()
+        val folder = state.entries.first { it.name == "elsewhere" }
+        viewModel.operations.carryExtract(archive, ExtractPlan(intoFolder = "unpacked"))
+        viewModel.toggleSelection(folder.ref)
+        viewModel.operations.copySelection(move = false)
+        assertEquals(listOf(folder), state.clipboard?.entries)
+    }
+
     @Test fun `an archive can be carried and put down in another folder`() {
         val archive = archived()
 

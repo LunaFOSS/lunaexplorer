@@ -9,7 +9,13 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.model.ExplorerAction
+import com.lunaexplorer.app.model.ExplorerSurface
+import com.lunaexplorer.core.Capability
+import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.NodeRef
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -41,6 +47,44 @@ class ViewerOverflowTest {
             }
         }
         compose.waitForIdle()
+    }
+
+    @Test fun `a read-only server file keeps share and info but cannot be moved renamed or deleted`() {
+        val entry = Entry(NodeRef("webdav", "file"),
+            "notes.txt", directory = false, capabilities = setOf(Capability.READ))
+        compose.setContent { MaterialTheme { ViewerBar(entry.name, {}, entry, harness.viewModel) } }
+        compose.onNodeWithContentDescription("More").performClick()
+        compose.onNodeWithText("File info").assertExists()
+        compose.onNodeWithText("Share").assertExists()
+        for (item in listOf("Rename", "Delete", "Move")) compose.onNodeWithText(item).assertDoesNotExist()
+    }
+
+    @Test fun viewerRenamesTheFileInItsOwnFolderWhenAnotherFolderIsVisible() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        harness.viewModel.showScreen(com.lunaexplorer.app.model.Screen.BROWSER)
+        assertTrue(harness.awaitUntil { harness.state.entries.any { it.name == "notes.txt" } })
+        val folder = File(harness.directory, "subfolder").apply { mkdir() }
+        val original = File(folder, "notes.txt").apply { writeText("nested") }
+        val entry = runBlocking { harness.graph.local.stat(requireNotNull(harness.graph.local.referenceTo(original.path))) }
+        harness.viewModel.operations.renameEntry(entry, "changed.txt")
+        assertTrue(harness.awaitUntil { harness.state.operations.any { it.title == "Rename notes.txt to changed.txt" } })
+        val id = harness.state.operations.first { it.title == "Rename notes.txt to changed.txt" }.id
+        val request = runBlocking { requireNotNull(harness.graph.database.request(id)) }
+        assertEquals(listOf(entry.ref), request.sources)
+        assertEquals(harness.graph.local.referenceTo(folder.path), request.destination)
+    }
+
+    @Test fun viewerActionsRespectTheirOwnLayoutAndCopyTheDisplayedFile() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val preferences = harness.state.preferences
+        harness.viewModel.setPreferences(preferences.copy(explorerMenus =
+            preferences.explorerMenus.withActions(ExplorerSurface.VIEWER_MENU, listOf(ExplorerAction.COPY))))
+        show()
+        compose.onNodeWithContentDescription("More").performClick()
+        compose.onNodeWithText("Share").assertDoesNotExist()
+        compose.onNodeWithText("File info").assertDoesNotExist()
+        compose.onNodeWithText("Copy").performClick()
+        assertEquals("notes.txt", harness.state.clipboard?.entries?.single()?.name)
     }
 
     @Test fun `overflow dialogs keep viewer chrome visible until dismissed`() {

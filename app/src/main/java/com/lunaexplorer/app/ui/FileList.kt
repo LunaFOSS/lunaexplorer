@@ -139,10 +139,12 @@ internal fun BrowserContent(
         val row = index?.let { Sections.entryIndexAt(state.rowSections, it) } ?: return null
         return state.entries.getOrNull(row)
     }
+    val folderView = state.view as? View.Folder
+    val rowDrops = picker == null && state.error == null && (folderView == null || folderView.ref == folderView.listingRef)
     fun targetAt(position: Offset, external: Boolean): Entry? {
         val row = rowAt(position)
         return when {
-            row?.directory == true -> row
+            row?.directory == true -> row.takeIf { rowDrops && viewModel.canTargetDrop(it) }
             row == null || external -> state.dropHere
             else -> null
         }
@@ -232,6 +234,13 @@ internal fun BrowserContent(
                             onRefresh = viewModel::pullToRefresh,
                         )) {
                         val mode = laidOut.view
+                        val thumbnailContext = when {
+                            picker != null -> ThumbnailContext.PICKER
+                            state.searchActive || virtual != null -> ThumbnailContext.SEARCH
+                            mode == ViewMode.GALLERY -> ThumbnailContext.GALLERY
+                            mode.grid -> ThumbnailContext.FILE_GRID
+                            else -> ThumbnailContext.FILE_LIST
+                        }
                         val selecting = selected.isNotEmpty()
                         if (mode.grid) {
                             val chosen = if (mode == ViewMode.GRID_CUSTOM) laidOut.gridCell else 0
@@ -245,7 +254,7 @@ internal fun BrowserContent(
                                 val runs = visibleSections
                                 val tile: @Composable (Entry) -> Unit = { entry ->
                                     val match = virtual?.matches?.get(entry.ref)
-                                    FileTile(entry, entry.ref in selected, selecting, tileThumb,
+                                    FileTile(entry, entry.ref in selected, selecting, tileThumb, thumbnailContext,
                                         gallery = mode == ViewMode.GALLERY,
                                         hoveredByArea = areaHover.value?.ref == entry.ref,
                                         match = match, onMatch = if (picker == null) ({ viewModel.openVirtualPage(entry) }) else null,
@@ -253,7 +262,7 @@ internal fun BrowserContent(
                                         onClick = { openEntry(entry) },
                                         onSelect = selectionFor(entry),
                                         onDrag = if (picker == null) ({ viewModel.beginDrag(entry) }) else null,
-                                        onDrop = if (picker == null && entry.directory) ({ event: DragEvent ->
+                                        onDrop = if (rowDrops && viewModel.canTargetDrop(entry)) ({ event: DragEvent ->
                                             drops.drop(event, entry.ref, entry.name)
                                         }) else null)
                                 }
@@ -278,7 +287,7 @@ internal fun BrowserContent(
                                 val runs = visibleSections
                                 val row: @Composable (Entry) -> Unit = { entry ->
                                     val match = virtual?.matches?.get(entry.ref)
-                                    FileRow(entry, entry.ref in selected, selecting, rowThumb,
+                                    FileRow(entry, entry.ref in selected, selecting, rowThumb, thumbnailContext,
                                         mode = mode,
                                         hoveredByArea = areaHover.value?.ref == entry.ref,
                                         match = match, onMatch = if (picker == null) ({ viewModel.openVirtualPage(entry) }) else null,
@@ -286,7 +295,7 @@ internal fun BrowserContent(
                                         onClick = { openEntry(entry) },
                                         onSelect = selectionFor(entry),
                                         onDrag = if (picker == null) ({ viewModel.beginDrag(entry) }) else null,
-                                        onDrop = if (picker == null && entry.directory) ({ event: DragEvent ->
+                                        onDrop = if (rowDrops && viewModel.canTargetDrop(entry)) ({ event: DragEvent ->
                                             drops.drop(event, entry.ref, entry.name)
                                         }) else null)
                                 }
@@ -356,6 +365,7 @@ private fun FileRow(
     selected: Boolean,
     selecting: Boolean,
     thumbPx: Int,
+    thumbnailContext: ThumbnailContext,
     mode: ViewMode,
     onClick: () -> Unit,
     onSelect: (() -> Unit)?,
@@ -368,7 +378,7 @@ private fun FileRow(
 ) {
     val compact = mode == ViewMode.COMPACT
     val detailed = mode == ViewMode.DETAILED
-    val thumbnail = if (compact) null else rememberThumbnail(entry, thumbPx, networkReads = networkReads)
+    val thumbnail = if (compact) null else rememberThumbnail(entry, thumbPx, thumbnailContext, networkReads = networkReads)
     val appIcon = rememberAppIcon(entry)
     val kind = fileKind(entry)
     val hiddenFade = LocalHiddenFade.current
@@ -457,6 +467,7 @@ private fun FileTile(
     selected: Boolean,
     selecting: Boolean,
     thumbPx: Int,
+    thumbnailContext: ThumbnailContext,
     gallery: Boolean,
     onClick: () -> Unit,
     onSelect: (() -> Unit)?,
@@ -467,7 +478,7 @@ private fun FileTile(
     onMatch: (() -> Unit)?,
     networkReads: Boolean,
 ) {
-    val thumbnail = rememberThumbnail(entry, thumbPx, folders = true, networkReads = networkReads)
+    val thumbnail = rememberThumbnail(entry, thumbPx, thumbnailContext, folders = true, networkReads = networkReads)
     val appIcon = rememberAppIcon(entry)
     val kind = fileKind(entry)
     val hiddenFade = LocalHiddenFade.current

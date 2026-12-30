@@ -25,15 +25,19 @@ internal class BrowserDrops(
 ) {
     fun drop(event: DragEvent, destination: NodeRef, title: String): Boolean {
         if (event.action != DragEvent.ACTION_DROP || lock?.canAccess == false) return false
+        val state = viewModel.state.value
+        if (state.preferences.appScreenLock && lock == null || state.overlay != null || state.saveIncoming.isNotEmpty() ||
+            state.vaultShare != null || state.deleteCheck != null || viewModel.operations.vaultPrompt.value != null) return false
         val local = event.localState
         if (local is LunaDrag && local.entries.isNotEmpty()) {
-            viewModel.dropOnto(local.entries, destination, title)
+            val checking = viewModel.dropOnto(local.entries, destination, title)
+            if (checking != null && lock != null) {
+                val watch = lock.observeAccess { if (!lock.canAccess) checking.cancel() }
+                checking.invokeOnCompletion { watch.close() }
+            }
             return true
         }
         if (local != null || activity == null || activity.isFinishing || activity.isDestroyed) return false
-        val state = viewModel.state.value
-        if (state.preferences.appScreenLock && lock == null || state.overlay != null ||
-            state.saveIncoming.isNotEmpty() || state.vaultShare != null || state.deleteCheck != null) return false
         val clip = event.clipData ?: return false
         // DocumentsUI only puts a subset of very large selections in ClipData.
         if ((clip.description.extras?.getInt("jumboSelection-size", 0) ?: 0) > clip.itemCount) {

@@ -17,6 +17,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.text.AnnotatedString
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.Destination
+import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.storage.FileVaultPasswords
 import com.lunaexplorer.app.storage.RememberedVault
 import com.lunaexplorer.app.storage.SavedRemoteVaultCredentials
@@ -61,6 +62,8 @@ class LocalVaultTestRunner(testClass: Class<*>) : RobolectricTestRunner(testClas
             .doNotAcquireClass(com.lunaexplorer.app.storage.lunacrypt.NativeLunaCrypt::class.java)
             .doNotAcquireClass(com.lunaexplorer.app.storage.lunacrypt.LunaCryptNativeEntry::class.java)
             .doNotAcquireClass(com.lunaexplorer.app.storage.lunacrypt.LunaCryptNativeException::class.java)
+            .doNotAcquireClass(com.lunaexplorer.app.storage.lockbox.LockboxBridge::class.java)
+            .doNotAcquireClass(com.lunaexplorer.app.storage.lockbox.LocalLockboxBridge::class.java)
             .build()
 }
 
@@ -123,7 +126,7 @@ class FileVaultAuthenticationTest {
         } finally { harness.graph.providers.unregister(provider) }
     }
 
-    private fun show(backing: File, readyLabel: String = "Password", remembered: Boolean = false, cryptomator: Boolean? = null) {
+    private fun show(backing: File, readyLabel: String = "Password", remembered: Boolean = false, kind: VaultKind? = null) {
         assertTrue(harness.awaitUntil { harness.state.ready })
         val ref = requireNotNull(harness.graph.local.refFor(backing.path))
         val folder = runBlocking { harness.graph.providers.provider(ref).stat(ref) }
@@ -132,7 +135,7 @@ class FileVaultAuthenticationTest {
             MaterialTheme {
                 Box(Modifier.fillMaxSize()) {
                     if (showing) CompositionLocalProvider(LocalAuthenticateFileVault provides ::authenticate) {
-                        FileVaultDialog(folder, harness.viewModel, remembered = remembered, cryptomator = cryptomator) {
+                        FileVaultDialog(folder, harness.viewModel, remembered = remembered, kind = kind) {
                             dismissed = true
                             showing = false
                         }
@@ -256,7 +259,7 @@ class FileVaultAuthenticationTest {
         val vm = harness.viewModel
         approve = true
         try {
-            show(backing, cryptomator = true)
+            show(backing, kind = VaultKind.CRYPTOMATOR)
             type("Password", "creation password")
             type("Confirm password", "creation password")
             compose.onNodeWithContentDescription("Remember vault").performScrollTo().performClick()
@@ -272,6 +275,113 @@ class FileVaultAuthenticationTest {
             val bookmark = requireNotNull(vm.bookmarks.vaultProposal(ref))
             assertEquals(Destination.Vault(backing.canonicalPath), bookmark.destination)
             assertEquals(name, bookmark.title)
+        } finally {
+            harness.graph.fileVaults.lock()
+            vm.rememberedVaults.forgetAll()
+        }
+    }
+
+    @Test fun `changing the Lockbox password revokes the session and its saved password only after success`() {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        val vm = harness.viewModel
+        val backing = harness.directory.resolve("Lockbox").apply { mkdir() }
+        val kind = VaultKind.LOCKBOX_LOCAL
+        approve = true
+        try {
+            show(backing, "Create LunaLockbox vault", kind = kind)
+            type("Password", "vault password")
+            type("Confirm password", "vault password")
+            compose.onNodeWithContentDescription("Remember vault").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Save password").performScrollTo().performClick()
+            compose.onNodeWithText("Create").performClick()
+            compose.waitUntil(30_000) { harness.idle(); dismissed }
+            val id = vm.unlockedFileVaults.value.single()
+            fun change(current: String): Boolean {
+                val before = current.encodeToByteArray()
+                val after = "changed password".encodeToByteArray()
+                val result = runCatching { runBlocking { vm.changeLockboxPassword(id, before, after) } }
+                assertTrue(before.all { it == 0.toByte() })
+                assertTrue(after.all { it == 0.toByte() })
+                return result.isSuccess
+            }
+            assertFalse(change("wrong password"))
+            assertTrue(id in vm.unlockedFileVaults.value)
+            assertTrue(vm.fileVaultPasswords.hasSaved(backing, kind))
+            assertTrue(change("vault password"))
+            assertTrue(vm.unlockedFileVaults.value.isEmpty())
+            assertFalse(vm.fileVaultPasswords.hasSaved(backing, kind))
+        } finally {
+            harness.graph.fileVaults.lock()
+            vm.rememberedVaults.forgetAll()
+        }
+    }
+
+    @Test fun `a local LunaLockbox can be created and reopened read only from a bookmark with its saved password`() {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val backing = harness.directory.resolve("Lockbox").apply { mkdir() }
+        val vm = harness.viewModel
+        val kind = VaultKind.LOCKBOX_LOCAL
+        val folder = runBlocking { vm.localVaultFolder(backing.path) }
+        var showing by mutableStateOf(true)
+        var creating by mutableStateOf(true)
+        approve = true
+        try {
+            compose.setContent {
+                MaterialTheme {
+                    if (showing) CompositionLocalProvider(LocalAuthenticateFileVault provides ::authenticate) {
+                        FileVaultDialog(folder, vm, existingOnly = !creating, kind = kind.takeIf { creating }) { showing = false }
+                    }
+                }
+            }
+            compose.waitUntil(10_000) { compose.onAllNodesWithText("Create LunaLockbox vault").fetchSemanticsNodes().isNotEmpty() }
+            type("Password", "vault password")
+            type("Confirm password", "vault password")
+            compose.onNodeWithText("XChaCha20-Poly1305").performScrollTo().performClick()
+            compose.onNode(hasText("AES-256-GCM-SIV") and hasAnyAncestor(isPopup())).performClick()
+            compose.onNodeWithContentDescription("Remember vault").performScrollTo().performClick()
+            compose.onNodeWithContentDescription("Save password").performScrollTo().performClick()
+            compose.onNodeWithText("Create").performClick()
+            compose.waitUntil(30_000) { harness.idle(); !showing }
+            val root = requireNotNull(harness.state.location).ref
+            val catalog = runBlocking { vm.lockboxCatalog(root.provider) }
+            assertTrue(catalog.writable)
+            assertEquals(kind, catalog.kind)
+            assertEquals(1, catalog.formatVersion)
+            assertEquals(LockboxCipher.AES.code, catalog.cipher)
+            assertEquals(kind, vm.rememberedVaults.list().single().kind)
+            assertTrue(vm.fileVaultPasswords.hasSaved(backing, kind))
+            assertFalse(vm.fileVaultPasswords.hasSaved(backing))
+            val bookmark = requireNotNull(vm.bookmarks.vaultProposal(root))
+            assertEquals(Destination.Vault(backing.canonicalPath), bookmark.destination)
+            vm.lockFileVaults(root.provider)
+            assertTrue(harness.awaitUntil {
+                if (harness.state.location?.ref == root) return@awaitUntil false
+                try {
+                    harness.graph.providers.protectVaultBacking(folder.ref)
+                    true
+                } catch (_: StorageException) { false }
+            })
+            harness.vaultKeys.personPresent = false
+            assertEquals(FileVaultAction.LOCKBOX_UNLOCK, runBlocking { vm.fileVaultAction(folder.ref) })
+            vm.openBookmark(bookmark)
+            assertTrue(harness.awaitUntil { (harness.state.overlay as? Overlay.OpenBookmarkedVault)?.folder?.ref == folder.ref })
+            compose.runOnIdle { creating = false; showing = true }
+            compose.waitUntil(10_000) { compose.onAllNodesWithText("Use saved password").fetchSemanticsNodes().isNotEmpty() }
+            compose.onNodeWithText("Open LunaLockbox vault").assertExists()
+            compose.onNodeWithContentDescription("Allow writes for this session").assertIsOff()
+            approve = false
+            compose.onNodeWithText("Use saved password").performClick()
+            compose.waitUntil(10_000) { prompts == 2 }
+            assertTrue(vm.unlockedFileVaults.value.isEmpty())
+            approve = true
+            compose.onNodeWithText("Use saved password").performClick()
+            compose.waitUntil(30_000) { harness.idle(); !showing }
+            val reopened = runBlocking { vm.lockboxCatalog(vm.unlockedFileVaults.value.single()) }
+            assertEquals(kind, reopened.kind)
+            assertEquals(catalog.formatVersion, reopened.formatVersion)
+            assertFalse(reopened.writable)
+            assertEquals(3, prompts)
         } finally {
             harness.graph.fileVaults.lock()
             vm.rememberedVaults.forgetAll()

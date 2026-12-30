@@ -3,6 +3,7 @@ package com.lunaexplorer.app.ui
 import androidx.lifecycle.ViewModelStore
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.Overlay
+import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
@@ -79,11 +80,13 @@ class VaultMutationTest {
     @Test fun `import offers source removal and session approval also covers the next export`() {
         val (local, inside) = entries()
         vm.dropInto(listOf(local), vault.root, move = true)
+        assertTrue(harness.awaitUntil { operations.vaultPrompt.value != null })
         assertTrue(requireNotNull(operations.vaultPrompt.value).importOptions)
         operations.cancelVaultPrompt()
         assertTrue(requests().isEmpty())
 
         vm.dropInto(listOf(local), vault.root, move = true)
+        assertTrue(harness.awaitUntil { operations.vaultPrompt.value != null })
         operations.confirmVaultPrompt(requireNotNull(operations.vaultPrompt.value),
             move = true, overwrite = true, skipTransfer = true, skipDelete = false, verify = true)
         assertTrue(harness.awaitUntil { requests().size == 1 })
@@ -93,6 +96,7 @@ class VaultMutationTest {
         assertTrue(imported.vaultConfirmed)
         assertEquals(true, imported.verify)
         vm.dropInto(listOf(local), vault.root, move = true)
+        assertTrue(harness.awaitUntil { operations.vaultPrompt.value != null })
         assertTrue(requireNotNull(operations.vaultPrompt.value).importOptions)
         operations.cancelVaultPrompt()
         assertEquals(1, requests().size)
@@ -107,8 +111,19 @@ class VaultMutationTest {
         try {
             assertTrue(harness.awaitUntil { fresh.state.value.ready })
             fresh.dropInto(listOf(inside), outside, move = true)
-            assertNotNull(fresh.operations.vaultPrompt.value)
+            assertTrue(harness.awaitUntil { fresh.operations.vaultPrompt.value != null })
         } finally { store.clear() }
+    }
+
+    @Test fun `a copy-only drop cannot offer removal of originals in the vault approval dialog`() {
+        val (local, _) = entries()
+        val source = local.copy(capabilities = setOf(Capability.READ))
+        vm.dropInto(listOf(source), vault.root, move = false)
+        assertTrue(harness.awaitUntil { operations.vaultPrompt.value != null })
+        val prompt = requireNotNull(operations.vaultPrompt.value)
+        assertFalse(prompt.importOptions)
+        assertEquals(OperationType.COPY, prompt.request.type)
+        assertTrue(requests().isEmpty())
     }
 
     @Test fun `dropping a vault file into an open archive explains the scratch file constraint before queueing`() {
@@ -141,7 +156,7 @@ class VaultMutationTest {
             "check=${harness.state.deleteCheck}, operations=${harness.state.operations}", queued)
         assertNull(harness.state.overlay)
         vm.dropInto(listOf(local), vault.root, move = false)
-        assertNotNull(operations.vaultPrompt.value)
+        assertTrue(harness.awaitUntil { operations.vaultPrompt.value != null })
         val fresh = BrowserViewModel(harness.application, harness.graph)
         val store = ViewModelStore().apply { put("fresh", fresh) }
         try {

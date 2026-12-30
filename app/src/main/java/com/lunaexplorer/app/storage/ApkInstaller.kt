@@ -14,6 +14,7 @@ import android.os.Environment
 import android.provider.Settings
 import com.lunaexplorer.core.AndroidBinaryXml
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.FileTypes
 import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
@@ -93,14 +94,11 @@ class ApkInstaller(context: Context, private val registry: ProviderRegistry) {
         }
     }
 
-    private fun isBundle(entry: Entry): Boolean {
-        val name = entry.name.lowercase()
-        return name.endsWith(".xapk") || name.endsWith(".apks") || name.endsWith(".apkm")
-    }
+    private fun isBundle(entry: Entry): Boolean =
+        entry.name.substringAfterLast('.', "").lowercase() in FileTypes.bundles
 
     fun isPackage(entry: Entry): Boolean =
-        entry.mimeType == "application/vnd.android.package-archive" ||
-            entry.name.lowercase().endsWith(".apk") || isBundle(entry)
+        entry.mimeType == FileTypes.apkMime || entry.name.substringAfterLast('.', "").lowercase() in FileTypes.packages
 
     fun canInstall(): Boolean = context.packageManager.canRequestPackageInstalls()
 

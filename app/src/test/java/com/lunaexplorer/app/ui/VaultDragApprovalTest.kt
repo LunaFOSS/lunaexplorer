@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.compose.ui.test.*
 import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.model.ExplorerSurface
 import com.lunaexplorer.app.storage.FakeShareProvider
 import java.io.ByteArrayInputStream
 import kotlinx.coroutines.runBlocking
@@ -54,6 +55,32 @@ class VaultDragApprovalTest : RobolectricBrowserUiTest() {
                 val copy = requireNotNull(provider.child(root.ref, name))
                 assertArrayEquals(bytes, provider.openRead(copy.ref).use { it.readBytes() })
             }
+        } finally {
+            compose.runOnUiThread { model.lockFileVaults(root.ref.provider) }
+        }
+    }
+
+    @Test fun lockVaultStaysVisibleEvenWithAnEmptyCustomMenu() {
+        assumeTrue(System.getProperty("os.name").equals("Linux", ignoreCase = true))
+        awaitListing()
+        val model = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        val backing = fixture.directory.resolve("vault").apply { mkdir() }
+        val root = runBlocking {
+            fixture.graph.fileVaults.open(backing, "fixture".encodeToByteArray(), create = true, cryptomator = true).root
+        }
+        try {
+            compose.runOnUiThread {
+                val prefs = model.state.value.preferences
+                val menus = prefs.explorerMenus.withActions(ExplorerSurface.LOCATION_MENU, emptyList())
+                model.setPreferences(prefs.copy(explorerMenus = menus))
+                model.navigateRoot(root)
+            }
+            awaitCondition("Vault open", 10_000) { model.state.value.listingRef == root.ref }
+            openFolderActions()
+            val popup = hasAnyAncestor(isPopup())
+            compose.onNode(hasText("No actions here") and popup).assertDoesNotExist()
+            compose.onNode(hasText("Lock vault") and popup).assertIsDisplayed().performClick()
+            awaitCondition("Vault locked", 10_000) { root.ref.provider !in model.unlockedFileVaults.value }
         } finally {
             compose.runOnUiThread { model.lockFileVaults(root.ref.provider) }
         }

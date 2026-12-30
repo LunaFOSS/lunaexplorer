@@ -32,6 +32,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import com.lunaexplorer.app.model.formatByteCount
+import com.lunaexplorer.app.model.ThumbnailContext
 import com.lunaexplorer.app.model.on
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.Dispatchers
@@ -41,11 +42,13 @@ import java.text.DateFormat
 import java.util.Date
 
 @Composable
-internal fun rememberThumbnail(entry: Entry, sizePx: Int, folders: Boolean = false, networkReads: Boolean = true): ImageBitmap? {
+internal fun rememberThumbnail(entry: Entry, targetPx: Int, context: ThumbnailContext,
+    folders: Boolean = false, networkReads: Boolean = true): ImageBitmap? {
     val loader = LocalThumbnails.current
     val limits = LocalNetworkThumbnails.current
     val network = remember(loader, entry.ref) { loader?.networkOf(entry.ref) }
     val vault = entry.ref.isVaultEntry
+    val sizePx = context.pixels(LocalThumbnailPercentages.current, targetPx, vault, network != null)
     val vaultLimit = LocalVaultThumbnailLimits.current[entry.ref.provider] ?: 0L
     val limit = when {
         network == null -> Long.MAX_VALUE

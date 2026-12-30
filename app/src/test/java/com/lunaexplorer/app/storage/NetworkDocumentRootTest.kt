@@ -35,6 +35,13 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class NetworkDocumentRootTest {
+    @Test fun writesRequireAnExplicitlyWritableProtocol() {
+        assertTrue(NetworkDocumentRoot.supportsWrites("sftp"))
+        assertFalse(NetworkDocumentRoot.supportsWrites("webdav"))
+        assertFalse(NetworkDocumentRoot.supportsWrites("unknown"))
+        assertNull(NetworkDocumentRoot.scoped(NodeRef("unknown", "root"), emptyList(), false) { "" })
+    }
+
     private val smb = SmbAccount(id = "nas", name = "NAS", host = "nas.local", username = "user")
     private val b2 = B2Account(id = "cloud", name = "Cloud", keyId = "identifier")
     private val sftp = TransferAccount(id = "ssh", host = "ssh.local", hostKeyFingerprint = "saved")

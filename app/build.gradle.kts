@@ -33,8 +33,8 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 34
-        versionName = "1.22.0"
+        versionCode = 35
+        versionName = "1.23.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake {
             arguments += "-DLUNA_ASS_SOURCE_CACHE=${layout.buildDirectory.dir("ass-sources").get().asFile.absolutePath}"
@@ -109,7 +109,7 @@ dependencies {
     implementation("org.bouncycastle:bcprov-jdk18on:1.80.2")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
     implementation("org.cryptomator:cryptolib:2.2.0")
-    // smbj logs through SLF4J; LunaSlf4jProvider routes it to the debug log.
+    // LunaSlf4jProvider suppresses raw SMBJ messages.
     implementation("org.slf4j:slf4j-api:2.0.9")
     // SMB share enumeration (srvsvc over DCE/RPC).
     implementation("com.rapid7.client:dcerpc:0.12.1") {
@@ -318,6 +318,17 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
         require(lunaCryptMethods.all { (name, sig) ->
             hasMethod("Lcom/lunaexplorer/app/storage/lunacrypt/NativeLunaCrypt;", name, sig)
         }) { "Release DEX is missing LunaCrypt JNI entry points" }
+        require(hasMethod("Lcom/lunaexplorer/app/storage/lockbox/LockboxBridge;", "invoke",
+            "(Ljava/lang/Object;JI[CJ[BLjava/io/InputStream;[BII)J")) { "Release DEX is missing the LunaLockbox bridge" }
+        require(hasMethod("Lcom/lunaexplorer/app/storage/lockbox/LocalLockboxBridge;", "invoke",
+            "(JILjava/lang/String;I[B[B[[B)J")) { "Release DEX is missing the local LunaLockbox bridge" }
+        val lockboxMethods = mapOf(
+            "exchange" to "(ILjava/lang/String;[B[BI)[[B",
+            "emit" to "(Ljava/lang/String;J)V",
+        )
+        require(lockboxMethods.all { (name, sig) ->
+            hasMethod("Lcom/lunaexplorer/app/storage/lockbox/NativeLockbox;", name, sig)
+        }) { "Release DEX is missing LunaLockbox JNI entry points" }
         val assMethods = mapOf(
             "create" to "()J", "close" to "(J)V", "setHeader" to "(J[B)Z", "readScript" to "(J[B)Z",
             "addFont" to "(JLjava/lang/String;[B)V", "addEvent" to "(J[BJJ)V", "render" to "(JIIIIJZ[I)Z",

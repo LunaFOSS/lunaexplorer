@@ -206,8 +206,8 @@ private fun RememberedVaultItem(vault: RememberedVault, managing: Boolean, enabl
     val local = vault.local
     val icon = when (vault.kind) {
         VaultKind.GOCRYPTFS -> Icons.Outlined.Key
-        VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT -> Icons.Outlined.Lock
-        VaultKind.WEBDAV -> Icons.Outlined.Dns
+        VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT, VaultKind.LOCKBOX_LOCAL -> Icons.Outlined.Lock
+        VaultKind.WEBDAV, VaultKind.LOCKBOX_WEBDAV, VaultKind.LOCKBOX_SMB -> Icons.Outlined.Dns
         VaultKind.S3 -> Icons.Outlined.Cloud
     }
     val actions: @Composable () -> Unit = {

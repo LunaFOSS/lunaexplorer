@@ -2,6 +2,7 @@ package com.lunaexplorer.core
 
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 import org.junit.Test
 import java.time.LocalDateTime
@@ -35,6 +36,29 @@ class ProcedureFiltersTest {
         assertEquals(expected.toSet(), preview.sources.map { it.entry.ref }.toSet())
         val planned = ProcedurePlanner(registry, tags).plan(step, names)
         assertEquals(expected.toSet(), planned.flatMap { it.sources }.toSet())
+    }
+
+    @Test fun `new tag filters use exact search identity and saved text comparisons keep their case rules`() = runBlocking {
+        val upper = storage.file(inbox, "a", "")
+        val lower = storage.file(inbox, "b", "")
+        val other = storage.file(inbox, "c", "")
+        annotations[upper] = FileAnnotation(setOf("Work", "Keep"))
+        annotations[lower] = FileAnnotation(setOf("keep"))
+        annotations[other] = FileAnnotation(setOf("Keeping"))
+        val exact = ProcedureRule(ProcedureField.TAG, ProcedureField.TAG.operators.first(), "Keep")
+        val search = SearchFilter(tag = "Keep")
+        val matching = annotations.keys.filter { search.matches(storage.stat(it), annotations[it]) }
+        checkSelection(step(exact), *matching.toTypedArray())
+        checkSelection(step(exact, mode = ProcedureFilterMode.NONE), lower, other)
+        fun add(tag: String) = ProcedureStep(sources = listOf(ProcedureSource(ProcedureLocation(other))),
+            tagAction = ProcedureTagAction(ProcedureTagChange.ADD, tag))
+        val preview = ProcedurePreview(registry, tags).inspect(listOf(add("keep"), add("Keep"), step(exact)), names)
+        assertEquals(listOf(2), preview.last().affectedBy)
+
+        val saved = Json.decodeFromString<ProcedureRule>("""{"field":"TAG","operator":"EQUALS","value":"Keep"}""")
+        checkSelection(step(saved), upper, lower)
+        checkSelection(step(saved, matchCase = true), upper)
+        checkSelection(step(saved, mode = ProcedureFilterMode.NONE), other)
     }
 
     @Test fun `relative paths start at the selected child and custom patterns share the run date`() = runBlocking {

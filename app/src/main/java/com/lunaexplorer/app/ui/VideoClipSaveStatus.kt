@@ -22,7 +22,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.model.QueueItem
-import java.util.Locale
 
 @Composable
 internal fun VideoClipSaveStatus(
@@ -38,24 +37,13 @@ internal fun VideoClipSaveStatus(
     val current = operation?.takeIf { it.id == operationId }
     SideEffect { if (current != null) previous = current }
     val item = current ?: previous
-    val status = item?.status?.uppercase(Locale.ROOT) ?: "QUEUED"
-    val waiting = status == "QUEUED" || status == "RUNNING"
-    val failed = status in setOf("FAILED", "PARTIAL", "INTERRUPTED")
-    val title = when (status) {
-        "QUEUED" -> "Clip queued"
-        "RUNNING" -> "Saving clip…"
-        "SUCCEEDED" -> "Clip saved"
-        "CONFLICT" -> "Name conflict"
-        "CANCELLED" -> "Clip cancelled"
-        "INTERRUPTED" -> "Saving interrupted"
-        "PARTIAL" -> "Clip needs attention"
-        "RESOLVED" -> "Continue in Operations"
-        "FAILED" -> "Could not save clip"
-        else -> "Clip status unavailable"
-    }
+    val status = saveStatus(item?.status)
+    val waiting = status.waiting
+    val failed = status.failed
+    val title = status.clipTitle
     val detail = when (status) {
-        "SUCCEEDED", "RUNNING" -> null
-        "FAILED", "PARTIAL" -> item?.results?.lastOrNull { it.isNotBlank() }
+        SaveStatus.SUCCEEDED, SaveStatus.RUNNING -> null
+        SaveStatus.FAILED, SaveStatus.PARTIAL -> item?.results?.lastOrNull { it.isNotBlank() }
             ?: item?.detail?.takeIf { it.isNotBlank() }
         else -> item?.detail?.takeIf { it.isNotBlank() }
     }

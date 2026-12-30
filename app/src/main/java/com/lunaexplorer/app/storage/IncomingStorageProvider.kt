@@ -20,6 +20,8 @@ import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageConcurrency
+import com.lunaexplorer.core.mimeTypeForFileName
+import com.lunaexplorer.core.specificMimeType
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -37,7 +39,6 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.URLConnection
 import java.security.MessageDigest
 import java.nio.channels.SeekableByteChannel
 import java.nio.file.Files
@@ -87,7 +88,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
     fun referenceTo(uri: Uri, declaredType: String? = null): NodeRef {
         checkExternal(uri)
         val key = uri.toString()
-        val declared = declaredType?.takeIf { specific(it) }
+        val declared = specificMimeType(declaredType)
         if (declared == null) declaredTypes.remove(key) else declaredTypes[key] = declared
         return NodeRef(id, key)
     }
@@ -361,7 +362,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
         val displayName = name?.takeIf { it.isNotBlank() }
             ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
             ?: "Shared file"
-        val reported = runCatching { resolver.getType(uri) }.getOrNull()?.takeIf { specific(it) }
+        val reported = specificMimeType(runCatching { resolver.getType(uri) }.getOrNull())
         return entry(ref, displayName, size, null, reported ?: mimeFor(displayName, declaredTypes[ref.key]))
     }
 
@@ -371,15 +372,11 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
     )
 
     private fun mimeFor(name: String, declared: String?): String {
-        if (declared != null) return declared
+        val type = mimeTypeForFileName(name, declared)
+        if (type != "application/octet-stream") return type
         val extension = name.substringAfterLast('.', "").lowercase()
-        return URLConnection.guessContentTypeFromName(name)
-            ?: extension.takeIf { it.isNotEmpty() }?.let { MimeTypeMap.getSingleton().getMimeTypeFromExtension(it) }
-            ?: "application/octet-stream"
+        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: type
     }
-
-    private fun specific(type: String): Boolean =
-        type.contains('/') && !type.endsWith("/*") && type != "application/octet-stream"
 
     override fun list(parent: NodeRef, complete: Boolean): Flow<List<Entry>> = flow {
         fail(StorageError.UNSUPPORTED, "A file handed over by another app has nothing to list")

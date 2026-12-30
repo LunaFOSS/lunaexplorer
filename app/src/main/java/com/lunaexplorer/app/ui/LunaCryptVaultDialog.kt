@@ -285,7 +285,7 @@ internal fun LunaCryptVaultDialog(entry: Entry, viewModel: BrowserViewModel, cre
                             setValue = { size = it; failure = null }, setUnit = { unit = it; failure = null })
                         if (sizeBytes == null) Text("Enter a valid capacity", color = MaterialTheme.colorScheme.error)
                         Text("Cipher", style = MaterialTheme.typography.labelMedium)
-                        LunaCryptChoice(cipher, LunaCryptCipher.entries, LunaCryptCipher::title, !working) {
+                        VaultChoice(cipher, LunaCryptCipher.entries, LunaCryptCipher::title, !working) {
                             cipher = it; failure = null
                         }
                         TextButton(enabled = !working, onClick = { advanced = !advanced }) {
@@ -295,7 +295,7 @@ internal fun LunaCryptVaultDialog(entry: Entry, viewModel: BrowserViewModel, cre
                         if (advanced) {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Text("Chunk size", Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-                                LunaCryptChoice(chunkSize, LunaCryptCreation.chunkSizes, ::lunaCryptChunkLabel, !working) {
+                                VaultChoice(chunkSize, LunaCryptCreation.chunkSizes, ::lunaCryptChunkLabel, !working) {
                                     chunkSize = it; failure = null
                                 }
                             }
@@ -364,7 +364,7 @@ internal fun LunaCryptVaultDialog(entry: Entry, viewModel: BrowserViewModel, cre
 }
 
 @Composable
-private fun <T> LunaCryptChoice(current: T, options: List<T>, label: (T) -> String, enabled: Boolean, select: (T) -> Unit) {
+internal fun <T> VaultChoice(current: T, options: List<T>, label: (T) -> String, enabled: Boolean, select: (T) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         OutlinedButton(enabled = enabled, onClick = { expanded = true }) {
@@ -389,7 +389,7 @@ private fun LunaCryptSizeField(label: String, value: String, unit: LunaCryptSize
             enabled = enabled, singleLine = true, isError = invalid,
             placeholder = placeholder?.let { text -> { Text(text) } },
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal))
-        LunaCryptChoice(unit, units, LunaCryptSizeUnit::title, enabled, setUnit)
+        VaultChoice(unit, units, LunaCryptSizeUnit::title, enabled, setUnit)
     }
 }
 

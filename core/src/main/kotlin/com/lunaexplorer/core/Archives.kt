@@ -45,7 +45,7 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
-val BROWSABLE_ARCHIVE_EXTENSIONS = setOf("zip", "jar", "apk", "apks", "xapk", "apkm", "epub")
+val BROWSABLE_ARCHIVE_EXTENSIONS = setOf("zip", "jar", "epub") + FileTypes.packages
 
 @Serializable
 enum class ArchiveFormat(

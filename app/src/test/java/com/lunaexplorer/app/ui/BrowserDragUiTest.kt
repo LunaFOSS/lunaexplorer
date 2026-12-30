@@ -16,6 +16,7 @@ import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.*
 import com.lunaexplorer.app.storage.FakeShareProvider
+import com.lunaexplorer.core.Capability
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.time.Duration
@@ -200,6 +201,7 @@ class BrowserDragUiTest : RobolectricBrowserUiTest() {
         sendDrag(DragEvent.ACTION_DRAG_LOCATION, over, payload)
         sendDrag(DragEvent.ACTION_DROP, over, payload)
 
+        awaitCondition("Writable destination checked", 10_000) { viewModel.state.value.overlay is Overlay.Drop }
         val overlay = viewModel.state.value.overlay
         assertTrue("A drop into the folder the tab revealed must land: $overlay", overlay is Overlay.Drop)
         overlay as Overlay.Drop
@@ -234,6 +236,24 @@ class BrowserDragUiTest : RobolectricBrowserUiTest() {
         assertEquals("Passing over a tab must not open it", first, viewModel.state.value.activeTabId)
     }
 
+    @Test
+    fun aReadOnlySourceOffersCopyWithoutChangingTheRememberedMove() {
+        awaitListing()
+        val viewModel = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        val file = viewModel.state.value.entries.first { it.name == "gamma.txt" }
+        compose.runOnUiThread { viewModel.rememberForSession(dropAction = DropAction.MOVE) }
+        val payload = LunaDrag(listOf(file.copy(capabilities = setOf(Capability.READ))))
+        assertTrue(sendDrag(DragEvent.ACTION_DRAG_STARTED, Offset.Zero, payload))
+        val over = centreOf("alpha")
+        sendDrag(DragEvent.ACTION_DRAG_LOCATION, over, payload)
+        assertTrue(sendDrag(DragEvent.ACTION_DROP, over, payload))
+        awaitCondition("Writable destination checked", 10_000) { viewModel.state.value.overlay is Overlay.Drop }
+        compose.onNode(hasText("Copy") and hasAnyAncestor(isDialog())).assertIsEnabled()
+        compose.onNode(hasText("Move") and hasAnyAncestor(isDialog())).assertDoesNotExist()
+        compose.onNode(hasText("Cancel") and hasAnyAncestor(isDialog())).performClick()
+        assertEquals(DropAction.MOVE, viewModel.state.value.dropAction)
+    }
+
     // Section headers occupy list positions, so a visible list index is not an entry index.
     @Test
     @Config(qualifiers = "w393dp-h852dp-xhdpi")
@@ -258,6 +278,7 @@ class BrowserDragUiTest : RobolectricBrowserUiTest() {
         sendDrag(DragEvent.ACTION_DRAG_LOCATION, over, payload)
         sendDrag(DragEvent.ACTION_DROP, over, payload)
 
+        awaitCondition("Writable destination checked", 10_000) { viewModel.state.value.overlay is Overlay.Drop }
         val overlay = viewModel.state.value.overlay
         assertTrue("The row under the pointer must be the destination: $overlay", overlay is Overlay.Drop)
         overlay as Overlay.Drop

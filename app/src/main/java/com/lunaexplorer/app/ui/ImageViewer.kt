@@ -32,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BurstMode
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -68,7 +69,6 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.exifinterface.media.ExifInterface
 import com.lunaexplorer.app.storage.MAX_SVG_BYTES
 import com.lunaexplorer.app.storage.SvgPreview
-import com.lunaexplorer.app.storage.isPsd
 import com.lunaexplorer.app.storage.isSvg
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Gif
@@ -95,7 +95,7 @@ private data class ImageTextPage(val entry: Entry, val picture: ImageTextPicture
 internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: () -> Unit) {
     val siblings = remember(entry.ref) {
         viewModel.siblingsOf(entry) {
-            !isPsd(it) && (it.mimeType.startsWith("image/") || isSvg(it) || isEditablePhoto(it)) &&
+            isGalleryImage(it) &&
                 (it.ref.provider == entry.ref.provider ||
                 !it.ref.isVaultEntry && !entry.ref.isVaultEntry)
         }
@@ -103,11 +103,30 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
     val start = remember(siblings, entry.ref) {
         siblings.indexOfFirst { it.ref == entry.ref }.coerceAtLeast(0)
     }
+    ImageGallery(siblings, start, viewModel, onDismiss)
+}
+
+// A filtered gallery supplies its entire page set, including the preloader's only candidates.
+@Composable
+internal fun ImageGallery(siblings: List<Entry>, start: Int, viewModel: BrowserViewModel, onDismiss: () -> Unit,
+    onSettled: ((Entry) -> Unit)? = null, onTagSearch: ((String) -> Unit)? = null,
+    onDetails: ((Entry) -> Unit)? = null) {
+    val entry = siblings[start]
     val pager = rememberPagerState(initialPage = start) { siblings.size }
     // Reset on page changes so a previous image's zoom cannot disable paging.
     var pageScale by remember { mutableFloatStateOf(1f) }
-    LaunchedEffect(pager) { snapshotFlow { pager.settledPage }.collect { pageScale = 1f } }
-    val current = siblings.getOrNull(pager.currentPage) ?: entry
+    LaunchedEffect(pager) {
+        snapshotFlow { pager.settledPage }.collect { page ->
+            pageScale = 1f
+            onSettled?.invoke(siblings[page])
+        }
+    }
+    // Tag edits change the operation source version without changing the image bytes.
+    val retagged = remember(entry.ref) { mutableStateMapOf<NodeRef, Entry>() }
+    val pageEntry = siblings.getOrNull(pager.currentPage) ?: entry
+    val current = retagged[pageEntry.ref] ?: pageEntry
+    val settled = pager.currentPage == pager.settledPage && !pager.isScrollInProgress
+    var tagSearch by remember(current.ref) { mutableStateOf<String?>(null) }
     // The bytes of each loaded GIF with more than one frame, so its frames open without a second read.
     val animated = remember { mutableStateMapOf<NodeRef, ByteArray>() }
     val editable = remember { mutableStateMapOf<NodeRef, Boolean>() }
@@ -134,7 +153,7 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
         }
         val unlocked by viewModel.unlockedFileVaults.collectAsState()
         val visible = LocalVaultThumbnailsVisible.current && entry.ref.provider in unlocked &&
-            framesOf == null && textPage == null
+            framesOf == null && textPage == null && tagSearch == null
         SideEffect { loader.setEnabled(visible) }
         DisposableEffect(loader) {
             app.registerComponentCallbacks(loader)
@@ -168,7 +187,8 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
                     if (enabled) editable[siblings[page].ref] = true else editable -= siblings[page].ref
                 },
                 onTextPicture = { picture ->
-                    if (picture != null) textPictures[siblings[page].ref] = picture else textPictures -= siblings[page].ref
+                    if (picture != null) textPictures[siblings[page].ref] = picture
+                    else textPictures -= siblings[page].ref
                 },
                 onTap = { barShown = !barShown },
             )
@@ -178,6 +198,19 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
         } else if (framesOf != null) {
             GifFrames(framesOf.name, animated.getValue(framesOf.ref), onBack = { frames = null })
         } else {
+            if (current.ref.isVaultEntry && viewModel.isLockbox(current.ref.provider)) {
+                AnimatedVisibility(barShown, Modifier.align(Alignment.BottomCenter), enter = fadeIn(), exit = fadeOut()) {
+                    LockboxImageTags(current.ref, viewModel, protectedGallery = onDetails != null,
+                        settled = settled,
+                        onTagSearch = if (onDetails == null) ({ query -> tagSearch = query }) else onTagSearch,
+                        onTagsCommitted = { updated -> retagged[updated.ref] = updated })
+                }
+                tagSearch?.let { query ->
+                    LockboxSearchDialog(current.ref.provider, viewModel, initialQuery = query, onReveal = onDismiss) {
+                        tagSearch = null
+                    }
+                }
+            }
             AnimatedVisibility(barShown, enter = fadeIn(), exit = fadeOut()) {
                 // The bar lies over the picture in either theme, so it is white on a scrim.
                 CompositionLocalProvider(LocalContentColor provides Color.White) {
@@ -187,7 +220,8 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
                             onDismiss = onDismiss,
                             entry = current,
                             viewModel = viewModel,
-                            subtitle = if (siblings.size > 1) "${pager.currentPage + 1} of ${siblings.size}" else null,
+                            fileActionsEnabled = settled,
+                            subtitle = if (onDetails != null || siblings.size > 1) "${pager.currentPage + 1} of ${siblings.size}" else null,
                             subtitleColor = Color.White.copy(alpha = 0.7f),
                             menuItems = { dismiss ->
                                 textPictures[current.ref]?.let { picture ->
@@ -199,8 +233,11 @@ internal fun ImageGallery(entry: Entry, viewModel: BrowserViewModel, onDismiss: 
                                 }
                             },
                         ) {
-                            if (current.ref in animated) ToolIcon(Icons.Outlined.BurstMode, "Frames") { frames = current }
-                            if (current.ref in editable) ToolIcon(Icons.Outlined.Edit, "Edit photo") { editing = current }
+                            if (onDetails != null) IconButton(enabled = settled, onClick = { onDetails(current) }) {
+                                Icon(Icons.Outlined.Info, "File details")
+                            }
+                            if (current.ref in animated) ToolIcon(Icons.Outlined.BurstMode, "Frames", settled) { frames = current }
+                            if (current.ref in editable) ToolIcon(Icons.Outlined.Edit, "Edit photo", settled) { editing = current }
                         }
                     }
                 }
@@ -346,9 +383,9 @@ private fun ImagePage(
                             onEditable(stillPhoto)
                         }
                     }
-                    val frames = withContext(Dispatchers.Default) {
-                        if (gif) runCatching { Gif.frameCount(bytes) }.getOrDefault(0) else 0
-                    }
+                    val frames = if (gif) withContext(Dispatchers.Default) {
+                        runCatching { Gif.frameCount(bytes) }.getOrDefault(0)
+                    } else 0
                     if (frames > 1) {
                         hasFrames = true
                         onFrames(bytes)

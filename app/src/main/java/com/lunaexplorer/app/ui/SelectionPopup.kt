@@ -37,21 +37,16 @@ internal fun SelectionPopup(
     val surface = ExplorerSurface.SELECTION_MENU
     val items = selectionActionItems(state, viewModel, selection, surface, dialogs,
         onOpenAs, onRename, onDelete, onProperties, onArchive, onExtract)
-    val customized = state.preferences.explorerMenus.isCustomized(surface)
-    val trailingDelete = !customized && items.lastOrNull()?.id == ExplorerAction.DELETE
-    var group: SelectionActionGroup? = null
-    for (item in items) {
-        val next = if (!customized && item.group in setOf(SelectionActionGroup.LOCATION, SelectionActionGroup.ARCHIVES)) {
-            SelectionActionGroup.TRANSFER
-        } else item.group
-        if (trailingDelete && item.id == ExplorerAction.DELETE) {
-            SelectionMenuItem(Icons.Outlined.MoreHoriz, "More actions", dismiss, onMore)
-        }
-        if (group != null && group != next) HorizontalDivider()
-        SelectionMenuItem(item.icon, item.label, dismiss, item.activate)
-        group = next
+    val menus = state.preferences.explorerMenus
+    val available = items.associateBy { it.id }
+    if (!menus.isCustomized(surface)) {
+        available[ExplorerAction.GO_TO_LOCATION]?.let { SelectionMenuItem(it.icon, it.label, dismiss, it.activate) }
     }
-    if (!trailingDelete) SelectionMenuItem(Icons.Outlined.MoreHoriz, "More actions", dismiss, onMore)
+    ExplorerPopupSections(menus, surface, available) {
+        SelectionMenuItem(it.icon, it.label, dismiss, it.activate)
+    }
+    if (items.isNotEmpty()) HorizontalDivider()
+    SelectionMenuItem(Icons.Outlined.MoreHoriz, "More actions", dismiss, onMore)
 }
 
 @Composable

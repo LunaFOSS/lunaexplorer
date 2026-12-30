@@ -9197,7 +9197,16 @@ LunaCrypt’s CLI and platform-specific dependencies for Windows and macOS.
 Luna's native bridge uses the listed rustix and nix crates for file locking
 and SHA-2 for the encrypted header fingerprint used by saved-password unlock.
 
-LunaCrypt Android runtime crates
+==============================================================================
+LunaLockbox 1.0.0 — GPL-3.0-only
+Source: https://github.com/LunaFOSS/lunalockbox/tree/7ddc5b1051da0f2e0cf73890d09b345cb515c3a6
+==============================================================================
+
+The GNU General Public License version 3 appears above. Luna uses the
+LunaLockbox library with local storage and adapted CLI manifest parser, without standalone transport crates.
+On 32-bit Android shared storage Luna's compatibility adapter uses libc for locking and getrandom for temporary names.
+
+LunaCrypt and LunaLockbox Android runtime crates
 
 aead 0.6.1 — MIT OR Apache-2.0
 aes 0.9.2 — MIT OR Apache-2.0
@@ -9222,12 +9231,14 @@ cpufeatures 0.3.1 — MIT OR Apache-2.0
 crypto-common 0.2.2 — MIT OR Apache-2.0
 ctr 0.10.1 — MIT OR Apache-2.0
 ctutils 0.4.8 — Apache-2.0 OR MIT
+deranged 0.5.9 — MIT OR Apache-2.0
 digest 0.11.3 — MIT OR Apache-2.0
 errno 0.3.15 — MIT OR Apache-2.0
 focaccia 2.0.0 — MIT AND Unicode-3.0
 fs-set-times 0.20.4 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 fs2 0.4.3 — MIT/Apache-2.0
-getrandom 0.4.3 — MIT OR Apache-2.0
+getrandom 0.4.4 — MIT OR Apache-2.0
+hex 0.4.3 — MIT OR Apache-2.0
 hkdf 0.13.0 — MIT OR Apache-2.0
 hmac 0.13.0 — MIT OR Apache-2.0
 hybrid-array 0.4.15 — MIT OR Apache-2.0
@@ -9236,33 +9247,329 @@ io-extras 0.19.1 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 io-lifetimes 2.0.4 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 io-lifetimes 3.0.2 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 ipnet 2.12.3 — MIT OR Apache-2.0
-libc 0.2.191 — MIT OR Apache-2.0
+itoa 1.0.19 — MIT OR Apache-2.0
+libc 0.2.192 — MIT OR Apache-2.0
 linux-raw-sys 0.12.1 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 maybe-owned 0.3.4 — MIT OR Apache-2.0
+memchr 2.8.4 — Unlicense OR MIT
 memmap2 0.9.12 — MIT OR Apache-2.0
 nix 0.31.4 — MIT (64-bit Android)
+nix 0.32.0 — MIT (64-bit Android)
+num-conv 0.2.2 — MIT OR Apache-2.0
 once_cell 1.21.4 — MIT OR Apache-2.0
 poly1305 0.9.1 — Apache-2.0 OR MIT
 polyval 0.7.3 — Apache-2.0 OR MIT
-region 4.0.2 — MIT
-rustix 1.1.6 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+powerfmt 0.2.1 — MIT OR Apache-2.0
+region 4.1.2 — MIT
+rustix 1.1.7 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 rustix-linux-procfs 0.1.1 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 secrecy 0.10.3 — Apache-2.0 OR MIT
+serde 1.0.230 — MIT OR Apache-2.0
+serde_core 1.0.230 — MIT OR Apache-2.0
+serde_json 1.0.157 — MIT OR Apache-2.0
 sha2 0.11.0 — MIT OR Apache-2.0
 thiserror 2.0.21 — MIT OR Apache-2.0
+time 0.3.55 — MIT OR Apache-2.0
+time-core 0.1.9 — MIT OR Apache-2.0
 tinyvec 1.13.3 — Zlib OR Apache-2.0 OR MIT
 typenum 1.20.1 — MIT OR Apache-2.0
 unicode-normalization 0.1.24 — MIT/Apache-2.0
 universal-hash 0.6.1 — MIT OR Apache-2.0
 zeroize 1.9.2 — Apache-2.0 OR MIT
+zmij 1.0.23 — MIT
 
-LunaCrypt Android build-time crates
+LunaCrypt and LunaLockbox Android build-time crates
 
 cfg_aliases 0.2.2 — MIT (used by nix)
+proc-macro2 1.0.107 — MIT OR Apache-2.0
+quote 1.0.47 — MIT OR Apache-2.0
+serde_derive 1.0.230 — MIT OR Apache-2.0
+syn 2.0.119 and 3.0.10 — MIT OR Apache-2.0
+thiserror-impl 2.0.21 — MIT OR Apache-2.0
+unicode-ident 1.0.27 — (MIT OR Apache-2.0) AND Unicode-3.0
+zeroize_derive 1.5.0 — Apache-2.0 OR MIT
 
 Source: https://crates.io/crates/<crate>/<version> for each resolved crate.
 Common Apache License 2.0 terms appear above. Crates with two or more
 notice files are listed under each applicable text.
+
+==============================================================================
+deranged 0.5.9: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2024 Jacob Pratt et al.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+nix 0.32.0: LICENSE
+==============================================================================
+
+The MIT License (MIT)
+
+Copyright (c) 2015 Carl Lerche + nix-rust Authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+==============================================================================
+num-conv 0.2.2: LICENSE-MIT
+==============================================================================
+
+Copyright (c) Jacob Pratt
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+powerfmt 0.2.1: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2023 Jacob Pratt et al.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+time 0.3.55: LICENSE-MIT
+==============================================================================
+
+Copyright (c) Jacob Pratt et al.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+time-core 0.1.9: LICENSE-MIT
+==============================================================================
+
+Copyright (c) Jacob Pratt et al.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+hex-0.4.3: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2013-2014 The Rust Project Developers.
+Copyright (c) 2015-2020 The rust-hex Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+zeroize_derive-1.5.0: LICENSE-MIT
+==============================================================================
+
+Copyright (c) 2019-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+syn-2.0.119: LICENSE-MIT
+unicode-ident-1.0.27: LICENSE-MIT
+proc-macro2-1.0.107: LICENSE-MIT
+quote-1.0.47: LICENSE-MIT
+syn-3.0.10: LICENSE-MIT
+thiserror-impl-2.0.21: LICENSE-MIT
+==============================================================================
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+unicode-ident-1.0.27: LICENSE-UNICODE
+==============================================================================
+
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2023 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
 
 ==============================================================================
 Rust standard library and compiler runtime
@@ -9414,7 +9721,7 @@ io-extras 0.19.1: LICENSE-Apache-2.0_WITH_LLVM-exception
 io-lifetimes 2.0.4: LICENSE-Apache-2.0_WITH_LLVM-exception
 io-lifetimes 3.0.2: LICENSE-Apache-2.0_WITH_LLVM-exception
 linux-raw-sys 0.12.1: LICENSE-Apache-2.0_WITH_LLVM-exception
-rustix 1.1.6: LICENSE-Apache-2.0_WITH_LLVM-exception
+rustix 1.1.7: LICENSE-Apache-2.0_WITH_LLVM-exception
 rustix-linux-procfs 0.1.1: LICENSE-Apache-2.0_WITH_LLVM-exception
 ==============================================================================
 
@@ -9646,11 +9953,17 @@ fs-set-times 0.20.4: LICENSE-MIT
 io-extras 0.19.1: LICENSE-MIT
 io-lifetimes 2.0.4: LICENSE-MIT
 io-lifetimes 3.0.2: LICENSE-MIT
+itoa 1.0.19: LICENSE-MIT
 linux-raw-sys 0.12.1: LICENSE-MIT
 once_cell 1.21.4: LICENSE-MIT
-rustix 1.1.6: LICENSE-MIT
+rustix 1.1.7: LICENSE-MIT
 rustix-linux-procfs 0.1.1: LICENSE-MIT
+serde 1.0.230: LICENSE-MIT
+serde_core 1.0.230: LICENSE-MIT
+serde_derive 1.0.230: LICENSE-MIT
+serde_json 1.0.157: LICENSE-MIT
 thiserror 2.0.21: LICENSE-MIT
+zmij 1.0.23: LICENSE-MIT
 ==============================================================================
 
 Permission is hereby granted, free of charge, to any
@@ -10417,7 +10730,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-getrandom 0.4.3: LICENSE-MIT
+getrandom 0.4.4: LICENSE-MIT
 ==============================================================================
 
 Copyright (c) 2018-2026 The rust-random Project Developers
@@ -10621,7 +10934,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-libc 0.2.191: LICENSE-MIT
+libc 0.2.192: LICENSE-MIT
 ==============================================================================
 
 Copyright (c) The Rust Project Developers
@@ -10715,6 +11028,69 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
+memchr 2.8.4: COPYING
+==============================================================================
+
+This project is dual-licensed under the Unlicense and MIT licenses.
+
+You may use this code under the terms of either license.
+
+==============================================================================
+memchr 2.8.4: LICENSE-MIT
+==============================================================================
+
+The MIT License (MIT)
+
+Copyright (c) 2015 Andrew Gallant
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+==============================================================================
+memchr 2.8.4: UNLICENSE
+==============================================================================
+
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+In jurisdictions that recognize copyright laws, the author or authors
+of this software dedicate any and all copyright interest in the
+software to the public domain. We make this dedication for the benefit
+of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this
+software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <http://unlicense.org/>
+
+==============================================================================
 memmap2 0.9.12: LICENSE-MIT
 ==============================================================================
 
@@ -10802,7 +11178,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-region 4.0.2: LICENSE
+region 4.1.2: LICENSE
 ==============================================================================
 
 Copyright (c) 2016 Elliott Linder
@@ -10832,7 +11208,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-rustix 1.1.6: COPYRIGHT
+rustix 1.1.7: COPYRIGHT
 ==============================================================================
 
 Short version for non-lawyers:

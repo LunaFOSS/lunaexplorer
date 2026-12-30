@@ -80,6 +80,18 @@ class AssistedLocalProviderTest {
         assertFalse(Capability.CREATE in children.getValue("obb").capabilities)
     }
 
+    @Test fun `browser and size scans preserve helper routing and use lean rows on direct paths`() = runBlocking {
+        val notes = provider.listForSize(at("Download")).toList().flatten().single()
+        assertEquals(5L, notes.size)
+        assertNull(notes.version)
+        assertTrue(Capability.READ in provider.listForBrowser(at("Download")).toList().flatten().single().capabilities)
+        assertTrue(counting.asked.isEmpty())
+        val restricted = at("Android/data/com.game/files")
+        assertEquals("save.dat", provider.listForBrowser(restricted).toList().flatten().single().name)
+        assertEquals(8L, provider.listForSize(restricted).toList().flatten().single().size)
+        assertEquals(List(2) { "list primary Android/data/com.game/files" }, counting.asked)
+    }
+
     @Test fun `only what Android closes to apps goes to the helper`() = runBlocking {
         provider.list(at("Download")).toList()
         provider.stat(at("Download/notes.txt"))

@@ -2,6 +2,10 @@ package com.lunaexplorer.app.storage.cryptomator
 
 import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.storage.VaultKind
+import com.lunaexplorer.app.storage.lockbox.LockboxStore
+import com.lunaexplorer.app.storage.lockbox.LockboxSmbLocation
+import com.lunaexplorer.app.storage.lockbox.SmbLockboxStore
+import com.lunaexplorer.app.storage.lockbox.WebDavLockboxStore
 import java.io.File
 import java.net.URI
 import java.net.URISyntaxException
@@ -14,23 +18,17 @@ internal sealed interface RemoteVaultConnection {
     val locationId: String
     val title: String get() = bookmark.defaultTitle
     val bookmark: Destination.RemoteVault
-    fun openStore(stagingDirectory: File): CryptomatorStore
+    sealed interface Cryptomator : RemoteVaultConnection {
+        fun openStore(stagingDirectory: File): CryptomatorStore
+    }
 
     class WebDav(folderUrl: String, private val username: String, private val password: String,
-        private val approvedCertificate: WebDavCertificate? = null) : RemoteVaultConnection {
+        private val approvedCertificate: WebDavCertificate? = null) : Cryptomator {
         internal val folder = endpointUrl(folderUrl)
         override val locationId = identity("webdav", folder.toString().removeSuffix("/"), username)
         override val bookmark = Destination.RemoteVault(locationId, VaultKind.WEBDAV, folder.toString())
         fun withRememberedApproval(approvals: Map<String, String>): WebDav {
-            val origin = WebDavCertificate.originOf(folder)
-            val saved = approvals[origin] ?: return this
-            if (approvedCertificate != null) {
-                check(approvedCertificate.origin == origin && approvedCertificate.base64Der == saved) {
-                    "A different WebDAV certificate is remembered for this server"
-                }
-                return this
-            }
-            val certificate = checkNotNull(WebDavCertificate.fromSaved(origin, saved)) { "Invalid remembered WebDAV certificate" }
+            val certificate = rememberedApproval(folder, approvals, approvedCertificate) ?: return this
             return WebDav(folder.toString(), username, password, certificate)
         }
         override fun openStore(stagingDirectory: File) = WebDavVaultStore(folder, username, password, stagingDirectory,
@@ -39,7 +37,7 @@ internal sealed interface RemoteVaultConnection {
     }
 
     class S3(endpoint: String, private val region: String, private val bucket: String, private val prefix: String,
-        private val accessKey: String, private val secretKey: String, private val sessionToken: String = "") : RemoteVaultConnection {
+        private val accessKey: String, private val secretKey: String, private val sessionToken: String = "") : Cryptomator {
         init {
             require(accessKey.isNotEmpty() && secretKey.isNotEmpty() && accessKey.all { it.code in 33..126 && it !in "/,=" } &&
                 sessionToken.all { it.code in 33..126 }) { "Invalid S3 credentials" }
@@ -66,6 +64,46 @@ internal sealed interface RemoteVaultConnection {
                     if (prefix.isEmpty() || prefix.endsWith('/')) prefix else "$prefix/", accessKey)
         }
     }
+
+    class Lockbox(
+        private val kind: VaultKind, endpoint: String, private val username: String, private val password: String,
+        val writable: Boolean = false, private val approvedCertificate: WebDavCertificate? = null, val cipher: Int = 1,
+    ) : RemoteVaultConnection {
+        init {
+            require(kind.remote && kind.lockbox && cipher in 1..3)
+            require(username.none(Char::isISOControl) && password.none(Char::isISOControl)) { "Invalid credentials" }
+            if (kind.webDav) {
+                require(':' !in username && (username.isNotEmpty() || password.isEmpty())) { "Invalid WebDAV credentials" }
+            } else {
+                require(approvedCertificate == null && LockboxSmbLocation.validAccount(username)) { "Invalid SMB credentials" }
+            }
+        }
+        private val folder = if (kind.webDav) endpointUrl(endpoint) else null
+        private val address = folder?.toString() ?: SmbLockboxStore.normalize(endpoint)
+        override val locationId = identity(kind.name, address.removeSuffix("/"), username)
+        override val bookmark = Destination.RemoteVault(locationId, kind, address)
+
+        fun withRememberedApproval(approvals: Map<String, String>): Lockbox {
+            val approved = rememberedApproval(folder ?: return this, approvals, approvedCertificate) ?: return this
+            return Lockbox(kind, address, username, password, writable, approved, cipher)
+        }
+
+        fun openStore(): LockboxStore = if (folder == null) SmbLockboxStore(address, username, password, writable)
+            else WebDavLockboxStore(folder, username, password, writable, approvedCertificate)
+        override fun toString() = "LunaLockbox"
+    }
+}
+
+private fun rememberedApproval(folder: HttpUrl, approvals: Map<String, String>, current: WebDavCertificate?): WebDavCertificate? {
+    val origin = WebDavCertificate.originOf(folder)
+    val saved = approvals[origin] ?: return null
+    if (current != null) {
+        check(current.origin == origin && current.base64Der == saved) {
+            "A different WebDAV certificate is remembered for this server"
+        }
+        return null
+    }
+    return checkNotNull(WebDavCertificate.fromSaved(origin, saved)) { "Invalid remembered WebDAV certificate" }
 }
 
 private fun identity(vararg fields: String): String {

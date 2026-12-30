@@ -5,6 +5,7 @@ import com.lunaexplorer.app.storage.MediaCategory
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
@@ -46,6 +47,11 @@ object SettingsRegistry {
                 if (scale == null || scale !in 0.7f..1.6f) refuse("A size from 70% to 160%")
                 else applied(source, source.preferences.copy(uiScale = scale))
             }))
+        for (context in ThumbnailContext.entries) {
+            add(int("appearance.thumbnailQuality." + context.name, "Appearance", context.label + " thumbnail quality",
+                THUMBNAIL_PERCENT, { it.thumbnailPercentages[context] ?: context.defaultPercent },
+                { p, v -> p.withThumbnailQuality(context, v) }, claims = setOf("thumbnailPercentages")))
+        }
         add(flag("appearance.colorfulIcons", "Appearance", "Colorful icons",
             { it.colorfulIcons }, { p, v -> p.copy(colorfulIcons = v) }))
         add(int("appearance.hiddenIconFade", "Appearance", "Hidden item icon fade", HIDDEN_FADE_PERCENT,
@@ -94,6 +100,17 @@ object SettingsRegistry {
                 } else applied(source, source.preferences.copy(vaultThumbnailCacheMiB = size))
             }))
         add(vaultThumbnailOverrides())
+        add(flag("vaults.lockboxGalleryByDefault", "Vaults", "Open Lockbox searches in gallery view",
+            { it.lockboxGalleryByDefault }, { p, v -> p.copy(lockboxGalleryByDefault = v) }))
+        add(TransferUnit("vaults.lockboxWritesByDefault", "Vaults", "Allow LunaLockbox writes by default",
+            suggestOnImport = false,
+            read = { JsonPrimitive(it.preferences.lockboxWritesByDefault) },
+            write = { value, source ->
+                val allow = (value.json as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                if (allow == null) refuse("Choose true or false")
+                else applied(source, source.preferences.copy(lockboxWritesByDefault = allow))
+            }))
+        add(lockboxWriteOverrides())
         add(int("files.vaultLockTimeoutMinutes", "Vaults", "Background vault lock timeout (minutes)", 0..Int.MAX_VALUE,
             { it.vaultLockTimeoutMinutes }, { p, v -> p.copy(vaultLockTimeoutMinutes = v) }))
         add(vaultPasswords())
@@ -440,19 +457,36 @@ private fun explorerMenu(surface: ExplorerSurface): TransferUnit {
         ExplorerSurface.SELECTION_MENU -> "explorer.selectionMenu"
         ExplorerSurface.SELECTION_BAR -> "explorer.selectionBar"
         ExplorerSurface.SELECTION_MORE -> "explorer.selectionMore"
+        ExplorerSurface.VIEWER_MENU -> "explorer.viewerMenu"
+        ExplorerSurface.LOCKBOX_BAR -> "explorer.lockboxBar"
+        ExplorerSurface.LOCKBOX_MORE -> "explorer.lockboxMore"
     }
     val available = ExplorerMenus().available(surface).associateBy { it.name }
-    val expected = "Default or an ordered list of actions for ${surface.label}"
+    val expected = "Invalid layout for ${surface.label}"
     return unit(id, "Explorer actions", surface.label, claims = setOf("explorerMenus"),
         read = { source ->
             val menus = source.preferences.explorerMenus
-            if (menus.isCustomized(surface)) JsonArray(menus.actions(surface).map { JsonPrimitive(it.name) })
-            else JsonPrimitive("default")
+            val layout = menus.customLayout(surface)
+            when {
+                layout != null -> TransferCodec.json.encodeToJsonElement(ExplorerMenuLayout.serializer(), layout)
+                menus.isCustomized(surface) -> JsonArray(menus.actions(surface).map { JsonPrimitive(it.name) })
+                else -> JsonPrimitive("default")
+            }
         },
         write = { value, source ->
             val menus = source.preferences.explorerMenus
             val next = when (val json = value.json) {
                 JsonPrimitive("default") -> menus.reset(surface)
+                is JsonObject -> {
+                    if (!surface.supportsSections) return@unit refuse(expected)
+                    val layout = try {
+                        TransferCodec.json.decodeFromJsonElement(ExplorerMenuLayout.serializer(), json)
+                    } catch (_: IllegalArgumentException) {
+                        return@unit refuse(expected)
+                    }
+                    if (!layout.validFor(surface)) return@unit refuse(expected)
+                    menus.withLayout(surface, layout)
+                }
                 is JsonArray -> {
                     if (json.size > available.size) return@unit refuse(expected)
                     val actions = json.map { item ->

@@ -12,7 +12,6 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.URLConnection
 import java.nio.channels.Channels
 import java.nio.channels.FileChannel
 import java.nio.channels.SeekableByteChannel
@@ -30,7 +29,10 @@ import java.nio.file.attribute.FileTime
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -43,6 +45,8 @@ import kotlinx.coroutines.withContext
 internal interface DocumentListing {
     fun listDocuments(parent: NodeRef): Flow<List<Entry>>
 }
+
+internal enum class LocalListing { STANDARD, DOCUMENTS, BROWSER, SIZE }
 
 internal fun localConcurrency(path: String, direct: Boolean, inferName: Boolean = false, writable: Boolean = direct): StorageConcurrency {
     val parts = path.split('/').filter { it.isNotEmpty() }
@@ -57,8 +61,8 @@ class LocalStorageProvider(
     private val probe: PathProbe = SystemProbe,
     private val openDirectory: (Path) -> DirectoryStream<Path> = Files::newDirectoryStream,
     override val id: String = "local",
-) : CheckedDeletion, PathAddressable, OverwriteDeletion, DocumentListing {
-    override val features = setOf(Feature.STABLE_KEYS, Feature.SET_TIMES, Feature.RANGE_READ)
+) : CheckedDeletion, PathAddressable, OverwriteDeletion, DocumentListing, BrowserListing, SizeListing {
+    override val features = setOf(Feature.STABLE_KEYS, Feature.SET_TIMES, Feature.RANGE_READ, Feature.DEFERRED_CREATE_CHECK)
     override fun concurrency(ref: NodeRef): StorageConcurrency? = locationOf(ref)?.let { localConcurrency(it, true) }
     override fun schedulingLocation(ref: NodeRef, location: StorageConcurrency): StorageConcurrency? {
         val path = locationOf(ref) ?: return null
@@ -163,58 +167,107 @@ class LocalStorageProvider(
         else NodeRef(id, key(location.root, location.relative.substringBeforeLast('/', "")))
     }
 
-    override fun list(parent: NodeRef, complete: Boolean) = list(parent, complete, probeWrites = false)
+    override fun list(parent: NodeRef, complete: Boolean) = list(parent, complete, LocalListing.STANDARD)
+    override fun listDocuments(parent: NodeRef) = list(parent, false, LocalListing.DOCUMENTS)
+    override fun listForBrowser(parent: NodeRef) = list(parent, false, LocalListing.BROWSER)
+    override fun listForSize(parent: NodeRef) = list(parent, true, LocalListing.SIZE)
 
-    override fun listDocuments(parent: NodeRef) = list(parent, complete = false, probeWrites = true)
-
-    private fun list(parent: NodeRef, complete: Boolean, probeWrites: Boolean): Flow<List<Entry>> = flow {
+    internal fun list(parent: NodeRef, complete: Boolean, mode: LocalListing): Flow<List<Entry>> = flow {
         mapped {
-            val location = decode(parent)
-            val root = rootDefinition(location.root)
+            val root = rootDefinition(decode(parent).root)
             val path = resolve(parent)
             if (!Files.isDirectory(path)) fail(StorageError.IO, "This item is not a folder")
-            val writable = Files.isWritable(path)
+            val writable = mode != LocalListing.SIZE && Files.isWritable(path)
             val parentRelative = basePath(root).relativize(path.toAbsolutePath().normalize()).toString()
-            var batch = ArrayList<Entry>(128)
-            var produced = 0
-            suspend fun add(child: Path) {
-                currentCoroutineContext().ensureActive()
-                batch.add(entryOrPlaceholder(root, child, writable, parentRelative, probeWrites))
-                produced++
-                if (batch.size == 128) { emit(batch); batch = ArrayList(128) }
-            }
+            fun row(child: Path) = entryOrPlaceholder(root, child, writable, parentRelative, mode)
 
-            var failure: Exception? = null
-            try {
-                openDirectory(path).use { stream -> for (child in stream) add(child) }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                // Rows read before a DirectoryIteratorException stand unless the caller needs a complete listing.
-                if (produced == 0 || complete) failure = error
-            }
-
-            // File.list() can succeed where the directory stream failed; it needs the same permissions.
-            if (failure != null && produced == 0) {
-                path.toFile().list()?.let { names ->
-                    for (name in names.sorted()) add(path.resolve(name))
-                    failure = null
+            if (mode == LocalListing.BROWSER || mode == LocalListing.SIZE) {
+                readBatches(parent, path, complete, ::row) { emit(it) }
+            } else {
+                var batch = ArrayList<Entry>(BATCH_SIZE)
+                val failure = scan(path, complete) { child ->
+                    batch.add(row(child))
+                    if (batch.size == BATCH_SIZE) { emit(batch); batch = ArrayList(BATCH_SIZE) }
                 }
+                failure?.let { throw it }
+                if (batch.isNotEmpty()) emit(batch)
             }
-
-            // With search (x) but not read permission readdir is denied, yet known child names still resolve.
-            if (failure != null && produced == 0) {
-                for (name in probeCandidates(path)) {
-                    if (probe.exists(path.resolve(name).toString())) add(path.resolve(name))
-                }
-                // A probed listing is partial, so it cannot satisfy a complete one.
-                if (produced > 0 && !complete) failure = null
-            }
-
-            failure?.let { throw it }
-            if (batch.isNotEmpty()) emit(batch)
         }
     }.flowOn(Dispatchers.IO)
+
+    private suspend fun readBatches(
+        parent: NodeRef,
+        path: Path,
+        complete: Boolean,
+        row: (Path) -> Entry,
+        publish: suspend (List<Entry>) -> Unit,
+    ) {
+        val control = currentCoroutineContext()[OperationControl]
+        val extra = ArrayList<AutoCloseable>(READ_AHEAD - 1)
+        try {
+            coroutineScope {
+                val pending = ArrayDeque<Deferred<List<Entry>>>()
+                var batch = ArrayList<Path>(BATCH_SIZE)
+                var width = 0
+                val failure = scan(path, complete) { child ->
+                    batch.add(child)
+                    if (batch.size == BATCH_SIZE) {
+                        val paths = batch
+                        batch = ArrayList(BATCH_SIZE)
+                        if (width <= 1) {
+                            publish(paths.map { ensureActive(); row(it) })
+                            if (width == 0) {
+                                // FolderSizer already holds one slot. Never wait for a second.
+                                if (control != null) {
+                                    while (extra.size < READ_AHEAD - 1) extra.add(control.tryExtra(parent) ?: break)
+                                }
+                                width = if (control == null) READ_AHEAD else 1 + extra.size
+                            }
+                        } else {
+                            // Only the directory reader emits, in the original order.
+                            pending.addLast(async(metadataReads) { paths.map { ensureActive(); row(it) } })
+                            if (pending.size == width) publish(pending.removeFirst().await())
+                        }
+                    }
+                }
+                for (work in pending) publish(work.await())
+                if (batch.isNotEmpty()) publish(batch.map { ensureActive(); row(it) })
+                failure?.let { throw it }
+            }
+        } finally {
+            extra.forEach { it.close() }
+        }
+    }
+
+    private suspend fun scan(path: Path, complete: Boolean, consume: suspend (Path) -> Unit): Exception? {
+        var produced = 0
+        var consuming = false
+        suspend fun add(child: Path) {
+            currentCoroutineContext().ensureActive()
+            consuming = true
+            consume(child)
+            consuming = false
+            produced++
+        }
+
+        try {
+            openDirectory(path).use { stream -> for (child in stream) add(child) }
+            return null
+        } catch (error: Exception) {
+            if (consuming || error is CancellationException) throw error
+            if (produced > 0) return error.takeIf { complete }
+            // File.list() can succeed where the directory stream failed.
+            path.toFile().list()?.let { names ->
+                for (name in names.sorted()) add(path.resolve(name))
+                return null
+            }
+            // With search but not read permission known child names may still resolve.
+            for (name in probeCandidates(path)) {
+                if (probe.exists(path.resolve(name).toString())) add(path.resolve(name))
+            }
+            return error.takeIf { complete || produced == 0 }
+        }
+    }
 
     private fun probeCandidates(path: Path): List<String> {
         val here = path.toString().trimEnd('/').ifEmpty { "/" }
@@ -588,9 +641,9 @@ class LocalStorageProvider(
         path: Path,
         parentWritable: Boolean,
         parentRelative: String,
-        probeWrites: Boolean,
+        mode: LocalListing,
     ): Entry = try {
-        entry(root, path, parentWritable, parentRelative, probeWrites)
+        entry(root, path, parentWritable, parentRelative, mode)
     } catch (error: CancellationException) {
         throw error
     } catch (_: Exception) {
@@ -610,7 +663,7 @@ class LocalStorageProvider(
         path: Path,
         parentWritable: Boolean? = null,
         parentRelative: String? = null,
-        probeWrites: Boolean = true,
+        mode: LocalListing = LocalListing.DOCUMENTS,
     ): Entry {
         val linkAttributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
         val followed = root.followLinks && linkAttributes.isSymbolicLink
@@ -619,6 +672,12 @@ class LocalStorageProvider(
         } else linkAttributes
         val childName = path.fileName?.toString().orEmpty()
         val ref = if (parentRelative != null) childReference(root, parentRelative, childName) else reference(root, path)
+        if (mode == LocalListing.SIZE) {
+            val link = followed && (attrs.isRegularFile || attrs.isDirectory)
+            val canList = attrs.isDirectory && !link && Files.isReadable(path)
+            return Entry(ref, childName, attrs.isDirectory, if (attrs.isDirectory) null else attrs.size(),
+                link = link, capabilities = if (canList) LIST_ONLY else emptySet())
+        }
         val version = versionOf(attrs)
         if (attrs.isSymbolicLink || (!attrs.isDirectory && !attrs.isRegularFile)) {
             return Entry(ref, childName, directory = false,
@@ -627,9 +686,14 @@ class LocalStorageProvider(
                 capabilities = emptySet(), version = version)
         }
         val isRoot = parentRelative == null && path.toAbsolutePath().normalize() == basePath(root)
+        val readable = Files.isReadable(path)
+        if (mode == LocalListing.BROWSER && !followed && attrs.isRegularFile && readable) {
+            return Entry(ref, childName, false, attrs.size(), attrs.lastModifiedTime().toMillis(), mimeTypeForFileName(childName),
+                if (parentWritable == true) WRITABLE_FOLDER_FILE else READ_ONLY_FILE, version = version)
+        }
         val caps = mutableSetOf(Capability.HIDDEN)
-        if (Files.isReadable(path)) caps += if (attrs.isDirectory) Capability.LIST else Capability.READ
-        if (probeWrites && Files.isWritable(path)) {
+        if (readable) caps += if (attrs.isDirectory) Capability.LIST else Capability.READ
+        if (mode == LocalListing.DOCUMENTS && Files.isWritable(path)) {
             if (attrs.isDirectory) {
                 caps += Capability.CREATE
                 if (attrs.fileKey() != null) caps.addAll(listOf(Capability.REPLACE, Capability.ATOMIC_REPLACE))
@@ -645,7 +709,7 @@ class LocalStorageProvider(
         }
         return Entry(ref, if (isRoot) root.title else childName, attrs.isDirectory,
             if (attrs.isDirectory) null else attrs.size(), attrs.lastModifiedTime().toMillis(),
-            if (attrs.isDirectory) "vnd.android.document/directory" else mimeFor(path.fileName.toString()), caps,
+            if (attrs.isDirectory) "vnd.android.document/directory" else mimeTypeForFileName(path.fileName.toString()), caps,
             link = followed, version = version)
     }
 
@@ -653,10 +717,6 @@ class LocalStorageProvider(
     private fun versionOf(attrs: BasicFileAttributes): String? = attrs.fileKey()?.let { key ->
         "$key:${attrs.size()}:${attrs.lastModifiedTime()}:${attrs.creationTime()}"
     }
-
-    private fun mimeFor(name: String): String = URLConnection.guessContentTypeFromName(name)
-        ?: EXTENSION_TYPES[name.substringAfterLast('.', "").lowercase()]
-        ?: "application/octet-stream"
 
     private suspend fun <T : java.io.Closeable?> handle(block: suspend () -> T): T = openStorageHandle { mapped(block) }
     private suspend fun <T> io(block: suspend () -> T): T = withContext(Dispatchers.IO) { mapped(block) }
@@ -674,13 +734,17 @@ class LocalStorageProvider(
     private fun fail(reason: StorageError, message: String, cause: Throwable? = null): Nothing = throw StorageException(reason, message, cause)
 
     private companion object {
+        const val BATCH_SIZE = 128
+        const val READ_AHEAD = 4
+        val metadataReads = Dispatchers.IO.limitedParallelism(READ_AHEAD)
+        val LIST_ONLY = setOf(Capability.LIST)
+        val READ_ONLY_FILE = buildSet { add(Capability.HIDDEN); add(Capability.READ) }
+        val WRITABLE_FOLDER_FILE = buildSet {
+            addAll(READ_ONLY_FILE)
+            add(Capability.DELETE)
+            add(Capability.RENAME)
+        }
         const val CALLER_CHECK_BYTES = 4L * 1024 * 1024
         const val SEPARATOR = ' '
-        val EXTENSION_TYPES = mapOf(
-            "apk" to "application/vnd.android.package-archive", "webp" to "image/webp", "heic" to "image/heic",
-            "heif" to "image/heif", "mkv" to "video/x-matroska", "webm" to "video/webm", "opus" to "audio/opus",
-            "flac" to "audio/flac", "m4a" to "audio/mp4", "md" to "text/markdown", "json" to "application/json",
-            "7z" to "application/x-7z-compressed", "rar" to "application/vnd.rar", "epub" to "application/epub+zip",
-        )
     }
 }

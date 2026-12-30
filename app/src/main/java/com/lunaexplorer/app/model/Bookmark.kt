@@ -37,9 +37,11 @@ sealed interface Destination {
         internal val defaultTitle get() = if (kind == VaultKind.S3) {
             prefix.split('/').lastOrNull(String::isNotEmpty) ?: bucket
         } else {
-            endpoint.toHttpUrlOrNull()?.let { url -> url.pathSegments.lastOrNull(String::isNotEmpty) ?: url.host } ?: "Vault"
+            val url = if (kind == VaultKind.LOCKBOX_SMB) "https://" + endpoint.substringAfter("://") else endpoint
+            url.toHttpUrlOrNull()?.let { it.pathSegments.lastOrNull(String::isNotEmpty) ?: it.host } ?: "Vault"
         }
-        override fun sameAs(other: Destination): Boolean = other is RemoteVault && other.vaultId == vaultId
+        override fun sameAs(other: Destination): Boolean = other is RemoteVault && other.kind == kind && other.vaultId == vaultId
+        override fun toString() = "RemoteVault"
     }
 
     @Serializable

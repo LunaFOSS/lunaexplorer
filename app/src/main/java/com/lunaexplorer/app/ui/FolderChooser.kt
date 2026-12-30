@@ -25,7 +25,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CreateNewFolder
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.HideImage
 import androidx.compose.material.icons.outlined.Image
@@ -63,9 +65,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.SecureFlagPolicy
+import com.lunaexplorer.app.model.ThumbnailContext
 import com.lunaexplorer.app.model.Bookmark
 import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.model.Location
@@ -102,14 +106,15 @@ internal fun LocalVaultFolderChooser(viewModel: BrowserViewModel, kind: VaultKin
 
 @Composable
 internal fun LocalVaultFileChooser(viewModel: BrowserViewModel, showHidden: Boolean, opening: Boolean,
-    onDismiss: () -> Unit, onChoose: (Entry) -> Unit) {
-    FolderChooserContent(viewModel, showHidden, onDismiss, pathsOnly = false, localContainer = true,
+    onDismiss: () -> Unit, title: String? = null, onChoose: (Entry) -> Unit) {
+    FolderChooserContent(viewModel, showHidden, onDismiss, pathsOnly = false, localContainer = true, localTitle = title,
         onChoose = { entry, _ -> entry?.let(onChoose) }, onChooseLunaCryptFile = onChoose.takeIf { opening })
 }
 
 internal enum class LocalVaultFolder(val message: String, val action: FileVaultAction? = null, val kind: VaultKind? = null) {
     GOCRYPTFS("gocryptfs vault", FileVaultAction.UNLOCK, VaultKind.GOCRYPTFS),
     CRYPTOMATOR("Cryptomator vault", FileVaultAction.CRYPTOMATOR_UNLOCK, VaultKind.CRYPTOMATOR),
+    LOCKBOX("LunaLockbox vault", FileVaultAction.LOCKBOX_UNLOCK, VaultKind.LOCKBOX_LOCAL),
     EMPTY("Empty folder", FileVaultAction.CREATE),
     NOT_EMPTY("Folder must be empty to create a vault"),
     READ_ONLY("Folder is read-only"),
@@ -118,8 +123,11 @@ internal enum class LocalVaultFolder(val message: String, val action: FileVaultA
     MISSING_KEY("Missing masterkey.cryptomator", kind = VaultKind.CRYPTOMATOR),
     MISSING_CONFIG("Missing vault.cryptomator", kind = VaultKind.CRYPTOMATOR);
 
-    fun selectableFor(requested: VaultKind, existingOnly: Boolean = false) =
-        action == FileVaultAction.CREATE && !existingOnly || action != null && kind == requested
+    fun selectableFor(requested: VaultKind, existingOnly: Boolean = false) = when (action) {
+        null -> false
+        FileVaultAction.CREATE -> !existingOnly && entries.any { it.kind == requested }
+        else -> kind == requested
+    }
 
     fun description(requested: VaultKind, existingOnly: Boolean = false) = when {
         existingOnly && kind == null -> "Choose an existing ${requested.formatName} vault"
@@ -158,11 +166,13 @@ internal fun ReadableFileChooser(viewModel: BrowserViewModel, showHidden: Boolea
 
 @Composable
 internal fun VaultImportChooser(viewModel: BrowserViewModel, showHidden: Boolean, destination: NodeRef,
-    onDismiss: () -> Unit, onImport: (List<Entry>) -> Unit) {
+    onDismiss: () -> Unit, allowTagManifest: Boolean = false, onTagOptions: ((Entry) -> Unit)? = null,
+    onImport: (List<Entry>, Entry?) -> Unit) {
     var showThumbnails by remember(destination) { mutableStateOf(viewModel.state.value.preferences.thumbnails) }
     CompositionLocalProvider(LocalThumbnails provides viewModel.thumbnails.takeIf { showThumbnails }) {
         FolderChooserContent(viewModel, showHidden, onDismiss, pathsOnly = false, importDestination = destination,
-            onToggleThumbnails = { showThumbnails = !showThumbnails }, onImport = onImport)
+            onToggleThumbnails = { showThumbnails = !showThumbnails }, allowTagManifest = allowTagManifest,
+            onTagOptions = onTagOptions, onImport = onImport)
     }
 }
 
@@ -191,7 +201,7 @@ private fun ImportPreviews(entries: List<Entry>, list: LazyListState, sizePx: In
     }
 }
 
-private data class PickedImport(val entry: Entry, val ancestors: List<NodeRef>)
+private class PickedImport(val entry: Entry, val trail: List<Pair<NodeRef, String>>)
 private val Entry.canImport get() = (if (directory) Capability.LIST else Capability.READ) in capabilities
 
 @Composable
@@ -207,12 +217,16 @@ private fun FolderChooserContent(
     deviceOnly: Boolean = false,
     importDestination: NodeRef? = null,
     onToggleThumbnails: () -> Unit = {},
-    onImport: (List<Entry>) -> Unit = {},
+    onImport: (List<Entry>, Entry?) -> Unit = { _, _ -> },
+    allowTagManifest: Boolean = false,
+    onTagOptions: ((Entry) -> Unit)? = null,
+    manifestFor: PickedImport? = null,
     readableRoots: List<StorageRoot>? = null,
     serving: Boolean = false,
     onChooseReadable: ((NodeRef, String) -> Unit)? = null,
     onChooseReadableFile: ((Entry, String) -> Unit)? = null,
     localContainer: Boolean = false,
+    localTitle: String? = null,
     onChooseLunaCryptFile: ((Entry) -> Unit)? = null,
     saveFavorites: List<Bookmark> = emptyList(),
     sameFolder: Location? = null,
@@ -220,7 +234,7 @@ private fun FolderChooserContent(
     footer: (@Composable () -> Unit)? = null,
 ) {
     // The way down from a storage; empty at the list of storages.
-    var trail by remember { mutableStateOf(emptyList<Pair<NodeRef, String>>()) }
+    var trail by remember(manifestFor) { mutableStateOf(manifestFor?.trail.orEmpty()) }
     val here = trail.lastOrNull()?.first
     var rows by remember(here) { mutableStateOf<List<Entry>?>(null) }
     var failure by remember(here) { mutableStateOf<String?>(null) }
@@ -257,12 +271,17 @@ private fun FolderChooserContent(
     }?.map { it.ref to it.name }
     val importing = importDestination != null
     var selected by remember(importDestination) { mutableStateOf(emptyMap<NodeRef, PickedImport>()) }
-    val ancestors = remember(trail) { trail.map { it.first } }
-    val insideSelection = ancestors.any { it in selected }
+    val insideSelection = trail.any { it.first in selected }
+    val source = selected.values.singleOrNull()?.takeIf {
+        allowTagManifest && !it.entry.link && viewModel.isLocalFolder(it.entry.ref)
+    }
+    var manifest by remember(source) { mutableStateOf<Entry?>(null) }
+    var choosingManifest by remember(source) { mutableStateOf(false) }
     fun addSelection(entries: List<Entry>) {
+        if (manifest != null) return
         val folders = entries.asSequence().filter { it.directory }.map { it.ref }.toSet()
-        val kept = if (folders.isEmpty()) selected else selected.filterValues { picked -> picked.ancestors.none { it in folders } }
-        selected = kept + entries.associate { it.ref to PickedImport(it, ancestors) }
+        val kept = if (folders.isEmpty()) selected else selected.filterValues { picked -> picked.trail.none { it.first in folders } }
+        selected = kept + entries.associate { it.ref to PickedImport(it, trail) }
     }
     fun select(entry: Entry, checked: Boolean) {
         if (checked) addSelection(listOf(entry)) else selected = selected - entry.ref
@@ -272,7 +291,8 @@ private fun FolderChooserContent(
         LaunchedEffect(here) { onDismiss() }
         return
     }
-    ProtectDialogOverview(localVault || localContainer || vault && LocalVaultScreenshots.current.block)
+    val privateImport = allowTagManifest || manifestFor != null
+    ProtectDialogOverview(localVault || localContainer || privateImport || vault && LocalVaultScreenshots.current.block)
 
     LaunchedEffect(here, favorite) {
         val requested = favorite ?: return@LaunchedEffect
@@ -309,6 +329,7 @@ private fun FolderChooserContent(
         try {
             if (here == null) {
                 val roots = when {
+                    manifestFor != null -> browser.roots.filter { !it.hidden && viewModel.isLocalFolder(it.ref) }
                     serving -> viewModel.state.value.roots.filter {
                         !it.hidden && (viewModel.isLocalFolder(it.ref) ||
                             it.kind == RootKind.NETWORK && it.ref.provider in NetworkDocumentRoot.providers)
@@ -337,7 +358,9 @@ private fun FolderChooserContent(
                 rows = if (vaultFolder?.kind != null) emptyList()
                     else viewModel.files.chooserEntries(here, showHidden, includeFiles = importing || filesOnly)
                         .let { entries ->
-                            if (remoteFolder != null) entries.filterNot { it.link }
+                            if (manifestFor != null) entries.filter {
+                                !it.link && it.ref != manifestFor.entry.ref && viewModel.isLocalFolder(it.ref) && it.canImport
+                            } else if (remoteFolder != null || localVault || localContainer) entries.filter { !it.link && (it.directory || Capability.READ in it.capabilities) }
                             else if (filesOnly) entries.filter { it.directory || !it.link && Capability.READ in it.capabilities }
                             else entries
                         }
@@ -347,7 +370,8 @@ private fun FolderChooserContent(
         } catch (error: Exception) {
             ensureActive()
             rows = emptyList(); failure = error.message ?: "This folder could not be read"
-            needsCredentials = (importing || readable) && here != null && !vault &&
+            destination = null
+            needsCredentials = here != null && !vault &&
                 (error as? StorageException)?.reason == StorageError.AUTH && viewModel.vault.locked &&
                 !viewModel.vault.isOpen && viewModel.files.overNetwork(here)
         }
@@ -381,20 +405,30 @@ private fun FolderChooserContent(
                 val direct = viewModel.canUseLunaCryptBacking(entry.ref)
                 if (trail !== request) return@launch
                 if (direct) onChooseLunaCryptFile?.invoke(entry)
-                else backingError = "Choose a directly accessible vault file"
+                else backingError = "Choose a directly accessible local file"
             } catch (error: Exception) {
                 ensureActive()
-                if (trail === request) backingError = error.message ?: "Could not read vault file"
+                if (trail === request) backingError = "Could not read the selected file"
             } finally {
                 if (trail === request) inspectingBacking = false
             }
         }
     }
 
+    val importList = if (privateImport) remember { LazyListState() } else null
+    if (choosingManifest && source != null) {
+        FolderChooserContent(viewModel, showHidden, onDismiss = { choosingManifest = false }, pathsOnly = false,
+            manifestFor = source, onChooseReadableFile = { entry, _ ->
+                manifest = entry
+                choosingManifest = false
+            })
+        return
+    }
     val up = { if (naming) naming = false else if (trail.isEmpty()) onDismiss() else trail = trail.dropLast(1) }
     FullScreenDialog(onDismissRequest = up,
-        securePolicy = if (localVault || localContainer) SecureFlagPolicy.SecureOn
-            else LocalVaultScreenshots.current.dialog(here?.takeIf { it.isVaultEntry }?.provider)) {
+        securePolicy = if (localVault || localContainer || privateImport) SecureFlagPolicy.SecureOn
+            else LocalVaultScreenshots.current.dialog(here?.takeIf { it.isVaultEntry }?.provider),
+        content = vaultDialogContent(if (privateImport) true else null) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
                 if (here?.isVaultEntry == true) VaultViewerLabel(here.provider)
@@ -403,8 +437,10 @@ private fun FolderChooserContent(
                     Column(Modifier.padding(start = 8.dp).weight(1f)) {
                         Text(trail.lastOrNull()?.second ?: when {
                             importing -> "Import files and folders"
+                            manifestFor != null -> "Tag manifest"
                             sourceVault != null -> "Move to vault"
                             vaultKind != null -> "Choose a ${vaultKind.formatName} folder"
+                            localTitle != null -> localTitle
                             choosingFile -> "Choose a LunaCrypt vault"
                             onChooseReadableFile != null -> "Choose a file"
                             else -> "Choose a folder"
@@ -418,10 +454,12 @@ private fun FolderChooserContent(
                     if ((localVault || localContainer) && destination != null && failure == null && !naming) {
                         ToolIcon(Icons.Outlined.CreateNewFolder, "New folder", onClick = { naming = true })
                     }
+                    if (manifestFor != null) TextButton(onClick = onDismiss) { Text("Cancel") }
                     if (importing && here != null) {
                         val importable = remember(rows) { rows.orEmpty().filter { it.canImport } }
                         ToolIcon(Icons.Outlined.SelectAll, "Select all",
-                            enabled = !insideSelection && importable.any { it.ref !in selected }, onClick = { addSelection(importable) })
+                            enabled = manifest == null && !insideSelection && importable.any { it.ref !in selected },
+                            onClick = { addSelection(importable) })
                         val enabled = LocalThumbnails.current != null
                         ToolIcon(if (enabled) Icons.Outlined.HideImage else Icons.Outlined.Image,
                             if (enabled) "Hide thumbnails" else "Show thumbnails", onClick = onToggleThumbnails)
@@ -445,9 +483,20 @@ private fun FolderChooserContent(
                     onChooseReadableFile != null -> listModifier.testTag("readable-file-chooser")
                     else -> listModifier
                 }
-                val list = rememberLazyListState()
-                if (showSelections && !vault) ImportPreviews(rows.orEmpty(), list, thumbPx)
+                val list = importList ?: rememberLazyListState()
+                if (showSelections && !vault) {
+                    val pixels = ThumbnailContext.PICKER.pixels(LocalThumbnailPercentages.current, thumbPx)
+                    ImportPreviews(rows.orEmpty(), list, pixels)
+                }
                 LazyColumn(pickerModifier, state = list) {
+                    if (manifestFor != null) item {
+                        Column(Modifier.padding(horizontal = 20.dp, vertical = 8.dp)) {
+                            Text("JSONL, JSON, CSV, TSV or TXT. Keep the plaintext manifest outside the source folder.",
+                                style = MaterialTheme.typography.bodyMedium)
+                            Text("""{"path":"pets/cat.jpg","tags":["animal:cat"]}""" + "\n" + """{"path":"notes.txt","tags":[]}""",
+                                style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                        }
+                    }
                     if (sameFolderTrail != null && here != sameFolderTrail.last().first) item {
                         TextButton(onClick = {
                             favorite = null
@@ -488,7 +537,7 @@ private fun FolderChooserContent(
                             value = viewModel.inspectLocalVaultFolder(ref)
                         }.value?.takeIf { it.kind != null } else null
                         val picked = insideSelection || ref in selected
-                        val canSelect = !insideSelection && entry.canImport
+                        val canSelect = !insideSelection && entry.canImport && (manifest == null || ref in selected)
                         val action = when {
                             entry.directory -> Modifier.clickable(role = Role.Button) { trail = trail + (ref to entry.name) }
                             choosingFile -> Modifier.clickable(enabled = !inspectingBacking, role = Role.Button) { chooseLunaCryptFile(entry) }
@@ -516,7 +565,7 @@ private fun FolderChooserContent(
                                     if (entry.isLunaCryptFile) Icon(Icons.Outlined.Lock, null, tint = MaterialTheme.colorScheme.primary)
                                     else Icon(fileKind(entry).icon, null, tint = fileColor(entry))
                                 } else {
-                                    val thumbnail = rememberThumbnail(entry, thumbPx)
+                                    val thumbnail = rememberThumbnail(entry, thumbPx, ThumbnailContext.PICKER)
                                     if (thumbnail == null) Icon(fileKind(entry).icon, null, tint = fileColor(entry))
                                     else Image(thumbnail, null, Modifier.fillMaxSize().clip(RoundedCornerShape(5.dp)).testTag("pickerThumbnail"),
                                         contentScale = ContentScale.Crop)
@@ -561,6 +610,13 @@ private fun FolderChooserContent(
                     }
                 }
                 HorizontalDivider()
+                manifest?.let { file ->
+                    Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Tag manifest · ${file.name}", Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        ToolIcon(Icons.Outlined.Edit, "Change tag manifest") { choosingManifest = true }
+                        ToolIcon(Icons.Outlined.Close, "Remove tag manifest") { manifest = null }
+                    }
+                }
                 if (vaultKind != null && here != null && failure == null) {
                     Text(vaultFolder?.description(vaultKind, existingOnly) ?: "Checking folder", Modifier.padding(start = 16.dp, end = 16.dp, top = 10.dp),
                         style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -570,7 +626,11 @@ private fun FolderChooserContent(
                     if (here != null) footer?.invoke()
                     if (importing) {
                         TextButton(onClick = onDismiss) { Text("Cancel") }
-                        FilledTonalButton(enabled = selected.isNotEmpty(), onClick = { onImport(selected.values.map { it.entry }) }) {
+                        if (source != null && manifest == null) {
+                            if (onTagOptions != null) TextButton(onClick = { onTagOptions(source.entry) }) { Text("Tag options…") }
+                            if (source.entry.directory) TextButton(onClick = { choosingManifest = true }) { Text("Tag manifest…") }
+                        }
+                        FilledTonalButton(enabled = selected.isNotEmpty(), onClick = { onImport(selected.values.map { it.entry }, manifest) }) {
                             Text(if (selected.isEmpty()) "Import" else "Import (${selected.size})")
                         }
                     } else FilledTonalButton(enabled = when {
@@ -597,7 +657,7 @@ private fun FolderChooserContent(
                 }
             }
         }
-    }
+    })
 }
 
 @Composable

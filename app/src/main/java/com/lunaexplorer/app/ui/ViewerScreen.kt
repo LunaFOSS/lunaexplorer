@@ -2,19 +2,14 @@
 
 package com.lunaexplorer.app.ui
 
-import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.outlined.DeleteOutline
-import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Save
 import androidx.compose.material.icons.outlined.Screenshot
-import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -29,10 +24,7 @@ import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.ViewerKind
 import com.lunaexplorer.app.model.ExplorerAction
-import com.lunaexplorer.app.storage.isPsd
-import com.lunaexplorer.app.storage.metadataFormat
-import com.lunaexplorer.app.storage.isSvg
-import com.lunaexplorer.core.ArchiveEngine
+import com.lunaexplorer.app.model.ExplorerSurface
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
@@ -43,48 +35,6 @@ import kotlinx.coroutines.flow.first
 internal suspend fun BrowserViewModel.awaitViewerClose(ref: NodeRef) {
     if (ref.isVaultEntry) unlockedFileVaults.first { ref.provider !in it } else awaitCancellation()
 }
-
-fun viewerFor(entry: Entry): ViewerKind = when {
-    entry.directory || Capability.READ !in entry.capabilities -> ViewerKind.NONE
-    isChecksumManifest(entry.name) -> ViewerKind.CHECKSUM_MANIFEST
-    looksLikeDatabase(entry) && !entry.ref.isVaultEntry -> ViewerKind.DATABASE
-    documentExtension(entry) == "pdf" && (!entry.ref.isVaultEntry || Build.VERSION.SDK_INT >= 30) -> ViewerKind.PDF
-    documentExtension(entry) != null && !entry.ref.isVaultEntry -> ViewerKind.DOCUMENT
-    isMarkdown(entry.name, entry.mimeType) -> ViewerKind.MARKDOWN
-    isRtf(entry.name, entry.mimeType) -> ViewerKind.RTF
-    isJson(entry.name, entry.mimeType) -> ViewerKind.JSON
-    isPsd(entry) -> ViewerKind.PSD
-    entry.mimeType.startsWith("image/") || isSvg(entry) || isEditablePhoto(entry) -> ViewerKind.IMAGE
-    entry.mimeType.startsWith("audio/") || entry.mimeType.startsWith("video/") -> ViewerKind.MEDIA
-    isTextual(entry.name, entry.mimeType) -> ViewerKind.TEXT
-    else -> ViewerKind.NONE
-}
-
-/** A file with a viewer of its own opens in it: an EPUB is a zip, but it is a book first. */
-internal fun opensAsArchive(entry: Entry, archives: ArchiveEngine): Boolean =
-    viewerFor(entry) == ViewerKind.NONE && archives.canBrowse(entry)
-
-private val TEXT_EXTENSIONS = setOf(
-    "txt", "log", "json", "xml", "yml", "yaml", "toml", "ini", "cfg", "conf",
-    "properties", "csv", "tsv", "sql", "sh", "bash", "zsh", "fish", "bat", "ps1", "kt", "kts", "java",
-    "c", "h", "cpp", "hpp", "cc", "cs", "m", "py", "rb", "php", "pl", "lua", "go", "rs", "swift",
-    "js", "ts", "jsx", "tsx", "css", "scss", "html", "htm", "gradle", "pro", "gitignore", "env",
-    "lst", "diff", "patch", "m3u", "m3u8", "sha256",
-)
-
-private val TEXT_MIME_TYPES = setOf("application/xml", "application/x-sh", "application/javascript")
-
-internal fun isJson(name: String, mimeType: String): Boolean {
-    val type = mimeType.substringBefore(';').trim().lowercase()
-    return name.endsWith(".json", ignoreCase = true) || type == "application/json" ||
-        (type.startsWith("application/") && type.endsWith("+json"))
-}
-
-/** [mimeType] may be one the user picked under "Open as" rather than the file's own. */
-internal fun isTextual(name: String, mimeType: String): Boolean =
-    mimeType.startsWith("text/") || mimeType in TEXT_MIME_TYPES || isJson(name, mimeType) ||
-        isSubtitleFile(name) || isMarkdown(name, mimeType) ||
-        name.substringAfterLast('.', "").lowercase() in TEXT_EXTENSIONS
 
 @Composable
 fun ViewerScreen(entry: Entry, kind: ViewerKind, viewModel: BrowserViewModel, initialPage: Int = 0, onDismiss: () -> Unit) {
@@ -216,8 +166,10 @@ internal fun ViewerBar(
         }
         actions()
         if (entry != null && viewModel != null) {
-            ViewerOverflow(entry, viewModel, onDismiss, fileActionsEnabled, closeOnRename, preserveInputFocus,
-                onOverlayVisibilityChange, menuItems)
+            key(entry.ref) {
+                ViewerOverflow(entry, viewModel, onDismiss, fileActionsEnabled, closeOnRename, preserveInputFocus,
+                    onOverlayVisibilityChange, menuItems)
+            }
         }
     }
 }
@@ -233,24 +185,33 @@ private fun ViewerOverflow(
     onOverlayVisibilityChange: (Boolean) -> Unit,
     menuItems: @Composable (dismissMenu: () -> Unit) -> Unit,
 ) {
+    val lockbox = entry.ref.isVaultEntry && viewModel.isLockbox(entry.ref.provider)
+    if (entry.ref.isVaultEntry) {
+        val unlocked by viewModel.unlockedFileVaults.collectAsState()
+        if (entry.ref.provider !in unlocked || entry.directory || Capability.READ !in entry.capabilities) return
+    }
+    val selection = remember(entry, lockbox) {
+        SelectionCapabilities(listOf(entry), allowTransfer = viewModel.canTransferFromViewer(entry),
+            writable = !lockbox || viewModel.canSetLockboxTags(entry.ref.provider))
+    }
     var menu by remember { mutableStateOf(false) }
     var menuFocusable by remember { mutableStateOf(true) }
     val inputMode = LocalInputModeManager.current
-    var renaming by remember { mutableStateOf(false) }
-    var properties by remember { mutableStateOf(false) }
-    var deleting by remember { mutableStateOf(false) }
+    var dialog by remember { mutableStateOf<ExplorerAction?>(null) }
+    var deleting by remember { mutableStateOf<List<Entry>?>(null) }
     var savingCopy by remember { mutableStateOf(false) }
-    var editingMetadata by remember(entry.ref) { mutableStateOf(false) }
-    var cleanShare by remember(entry.ref) { mutableStateOf(false) }
-    var conversion by remember(entry.ref) { mutableStateOf<Boolean?>(null) }
-    val metadata = remember(entry) { metadataFormat(entry) }
     val subtitle = remember(entry.name) { isSubtitleFile(entry.name) }
-    val canConvert = remember(entry) { canConvertFile(entry) }
-    val canReduce = remember(entry) { canConvertImage(entry) }
-    val overlayOpen = menu || properties || renaming || deleting || savingCopy || editingMetadata || cleanShare || conversion != null
+    val overlayOpen = menu || dialog != null || deleting != null || savingCopy
     DisposableEffect(overlayOpen) {
         onOverlayVisibilityChange(overlayOpen)
         onDispose { onOverlayVisibilityChange(false) }
+    }
+
+    fun transfer(move: Boolean) {
+        if (!viewModel.canTransferFromViewer(entry)) return
+        if (lockbox) viewModel.operations.copyLockboxEntries(selection.entries, move)
+        else viewModel.operations.copyViewerEntry(entry, move)
+        onDismiss()
     }
 
     BackHandler(enabled = menu && preserveInputFocus) { menu = false }
@@ -271,42 +232,23 @@ private fun ViewerOverflow(
                     leadingIcon = { Icon(Icons.Outlined.Save, null) },
                     onClick = { menu = false; savingCopy = true })
             }
-            DropdownMenuItem(text = { Text("File info") },
-                leadingIcon = { Icon(Icons.Outlined.Info, null) },
-                onClick = { menu = false; properties = true })
-            DropdownMenuItem(text = { Text("Rename") },
-                leadingIcon = { Icon(Icons.Outlined.Edit, null) },
-                onClick = { menu = false; renaming = true })
-            DropdownMenuItem(text = { Text("Share") },
-                leadingIcon = { Icon(Icons.Outlined.Share, null) },
-                onClick = { menu = false; viewModel.shareFromViewer(entry) })
-            if (metadata != null) {
-                DropdownMenuItem(text = { Text("Share without metadata") },
-                    leadingIcon = { Icon(Icons.Outlined.Share, null) },
-                    onClick = { menu = false; viewModel.requireArchivePassword(entry) { cleanShare = true } })
-                DropdownMenuItem(text = { Text(if (metadata.photo != null) "Edit metadata" else "Clear metadata") },
-                    leadingIcon = { Icon(Icons.Outlined.Edit, null) },
-                    onClick = { menu = false; viewModel.requireArchivePassword(entry) { editingMetadata = true } })
+            val browser by viewModel.state.collectAsState()
+            val surface = ExplorerSurface.VIEWER_MENU
+            for (id in browser.preferences.explorerMenus.actions(surface)) {
+                val item = selection.fileAction(id, surface, viewModel,
+                    transfer = ::transfer, share = { viewModel.shareFromViewer(entry) },
+                    delete = { deleting = selection.entries.also { viewModel.requestDelete(it, viewer = true) } },
+                    dialog = { dialog = it }) ?: continue
+                FileMenuItem(item) { menu = false }
             }
-            if (canConvert) {
-                DropdownMenuItem(text = { Text(ExplorerAction.CONVERT_FILE.label) },
-                    leadingIcon = { Icon(ExplorerAction.CONVERT_FILE.actionIcon, null) },
-                    onClick = { menu = false; viewModel.requireArchivePassword(entry) { conversion = false } })
-            }
-            if (canReduce) {
-                DropdownMenuItem(text = { Text(ExplorerAction.REDUCE_FILE_SIZE.label) },
-                    leadingIcon = { Icon(ExplorerAction.REDUCE_FILE_SIZE.actionIcon, null) },
-                    onClick = { menu = false; viewModel.requireArchivePassword(entry) { conversion = true } })
-            }
-            DropdownMenuItem(text = { Text("Delete") },
-                leadingIcon = { Icon(Icons.Outlined.DeleteOutline, null) },
-                onClick = { menu = false; deleting = true; viewModel.requestDelete(listOf(entry), viewer = true) })
         }
     }
 
-    if (cleanShare) ShareWithoutMetadataDialog(listOf(entry), viewModel) { cleanShare = false }
-    if (editingMetadata) MediaMetadataDialog(entry, viewModel) { editingMetadata = false }
-    conversion?.let { FileConversionDialog(entry, it, viewModel) { conversion = null } }
+    dialog?.let { action ->
+        FileActionDialog(action, selection.entries, viewModel, dismiss = { dialog = null },
+            canRename = { !lockbox || viewModel.canSetLockboxTags(entry.ref.provider) },
+            onRenamed = { if (closeOnRename || lockbox) onDismiss() })
+    }
     if (savingCopy) {
         val state by viewModel.state.collectAsState()
         SaveToFolderDialog(viewModel, entry.name, state.preferences.showHidden, state.session.skipVaultTransferWarning,
@@ -315,21 +257,15 @@ private fun ViewerOverflow(
             viewModel.files.saveSubtitleFile(entry, folder, name, confirmed)
         }
     }
-    if (properties) PropertiesScreen(listOf(entry), viewModel) { properties = false }
-    if (deleting) {
+    deleting?.let { target ->
         val state by viewModel.state.collectAsState()
-        if (state.deleteCheck != null) DeleteDialog(state, viewModel, onDismiss = { deleting = false },
-            onDeleted = { deleting = false; onDismiss() })
-    }
-    if (renaming) {
-        val state by viewModel.state.collectAsState()
-        RenameDialog(entry, includeExtension = state.preferences.renameIncludesExtension,
-            verifyByDefault = viewModel.operations.renameVerification(listOf(entry)),
-            onRemember = { viewModel.setPreferences(viewModel.state.value.preferences.copy(renameIncludesExtension = it)) },
-            onDismiss = { renaming = false }) { name, verify ->
-            viewModel.operations.renameEntry(entry, name, verify)
-            renaming = false
-            if (closeOnRename) onDismiss()
+        // A gallery refresh can dispose this viewer while its confirmation is open.
+        DisposableEffect(target) {
+            onDispose {
+                if (viewModel.state.value.deleteCheck?.entries === target) viewModel.cancelDeleteCheck()
+            }
         }
+        if (state.deleteCheck?.entries === target) DeleteDialog(state, viewModel, onDismiss = { deleting = null },
+            onDeleted = { deleting = null; onDismiss() })
     }
 }

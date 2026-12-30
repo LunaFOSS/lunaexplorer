@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -36,15 +37,20 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lunaexplorer.app.model.ThumbnailContext
+import com.lunaexplorer.app.model.THUMBNAIL_PERCENT
+import com.lunaexplorer.app.model.withThumbnailQuality
 import com.lunaexplorer.app.model.Accent
 import com.lunaexplorer.app.model.HIDDEN_FADE_PERCENT
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.SyntaxScheme
 import com.lunaexplorer.app.model.ThemeMode
 import kotlin.math.round
+import kotlin.math.roundToInt
 
 @Composable
-internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences) -> Unit, onEditColor: (ThemeColor) -> Unit) {
+internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences) -> Unit,
+    onThumbnails: () -> Unit, onEditColor: (ThemeColor) -> Unit) {
     LunaColors(preferences, onChange)
     if (preferences.theme == ThemeMode.CUSTOM) {
         CustomThemeColors(preferences.customTheme, onEditColor) { onChange(preferences.copy(customTheme = it)) }
@@ -58,6 +64,8 @@ internal fun AppearanceSettings(preferences: Preferences, onChange: (Preferences
 
     Spacer(Modifier.height(10.dp))
     SwitchRow("Colorful icons", preferences.colorfulIcons) { onChange(preferences.copy(colorfulIcons = it)) }
+
+    SettingsLink("Thumbnail quality", "", onOpen = onThumbnails)
 
     SettingsSectionHeading("Interface size")
     PercentSetting("Size", "Interface size", round(preferences.uiScale * 100).toInt(), SIZE_PERCENT) {
@@ -252,4 +260,45 @@ private fun ColorSlider(label: String, value: Float, colors: List<Color>, maximu
                 .padding(2.dp).border(2.dp, Color.White, CircleShape))
         },
     )
+}
+
+@Composable
+internal fun ThumbnailQualitySettings(preferences: Preferences, onChange: (Preferences) -> Unit) {
+    for (context in ThumbnailContext.entries) {
+        when (context) {
+            ThumbnailContext.FILE_LIST -> SettingsSectionHeading("Local folders")
+            ThumbnailContext.NETWORK -> SettingsSectionHeading("Network and vault folders")
+            ThumbnailContext.SEARCH -> SettingsSectionHeading("Search and pickers")
+            ThumbnailContext.LOCKBOX_LIST -> SettingsSectionHeading("Lockbox tag browser")
+            else -> Unit
+        }
+        ThumbnailSlider(context, preferences.thumbnailPercentages[context] ?: context.defaultPercent) {
+            onChange(preferences.withThumbnailQuality(context, it))
+        }
+    }
+    TextButton(onClick = { onChange(preferences.copy(thumbnailPercentages = emptyMap())) },
+        enabled = preferences.thumbnailPercentages.isNotEmpty()) { Text("Reset thumbnail quality") }
+}
+
+@Composable
+private fun ThumbnailSlider(context: ThumbnailContext, value: Int, onChange: (Int) -> Unit) {
+    var percent by remember(context, value) { mutableIntStateOf(value) }
+    Column(Modifier.fillMaxWidth().settingsSearchAnchor(context.label).padding(vertical = 4.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(context.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            Text("$percent%", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium)
+        }
+        Slider(
+            value = percent.toFloat(),
+            onValueChange = { percent = it.roundToInt() },
+            onValueChangeFinished = { if (percent != value) onChange(percent) },
+            valueRange = THUMBNAIL_PERCENT.first.toFloat()..THUMBNAIL_PERCENT.last.toFloat(),
+            steps = THUMBNAIL_PERCENT.last - THUMBNAIL_PERCENT.first - 1,
+            track = { SliderDefaults.Track(sliderState = it, drawTick = { _, _ -> }) },
+            modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = context.label
+                stateDescription = "$percent%"
+            },
+        )
+    }
 }

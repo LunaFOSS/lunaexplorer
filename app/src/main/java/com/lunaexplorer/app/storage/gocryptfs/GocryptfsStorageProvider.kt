@@ -19,6 +19,7 @@ import com.lunaexplorer.core.StorageErrno
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageFailureDetail
 import com.lunaexplorer.core.StorageRoot
+import com.lunaexplorer.core.mimeTypeForFileName
 import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import com.lunaexplorer.core.StorageConcurrency
@@ -27,7 +28,6 @@ import java.io.Closeable
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.URLConnection
 import java.nio.ByteBuffer
 import java.nio.channels.Channels
 import java.nio.channels.ClosedChannelException
@@ -210,7 +210,7 @@ class GocryptfsStorageProvider : MountedFileVault, CheckedDeletion {
         }
         return Entry(ref(path), name, directory, attrs[1].takeIf { mode == 0x8000 },
             attrs[3] * 1000L + attrs[4] / 1_000_000,
-            if (directory) "vnd.android.document/directory" else URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream",
+            if (directory) "vnd.android.document/directory" else mimeTypeForFileName(name),
             caps, link = mode == 0xa000, version = attrs.joinToString("."))
     }
 

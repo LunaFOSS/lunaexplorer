@@ -118,7 +118,7 @@ class OperationScheduling(private val registry: ProviderRegistry) {
             }
             return result
         }
-        val modifying = request.type in setOf(OperationType.MOVE, OperationType.DELETE, OperationType.RENAME) ||
+        val modifying = request.type in setOf(OperationType.MOVE, OperationType.DELETE, OperationType.RENAME, OperationType.CATALOG_EDIT) ||
             request.deleteAfterArchive
         for (ref in request.sources) {
             val access = locate(ref, modifying) ?: return null
@@ -128,6 +128,7 @@ class OperationScheduling(private val registry: ProviderRegistry) {
             }
         }
         request.emptyFolderRoot?.let { result += locate(it, true) ?: return null }
+        request.tagManifest?.let { result += locate(it.ref, false) ?: return null }
         request.destination?.let { target ->
             fun ambiguous(name: String?) = name.isNullOrBlank() || '/' in name || '\\' in name ||
                 ':' in name || '~' in name || name.endsWith('.') || name.endsWith(' ') ||

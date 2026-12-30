@@ -103,6 +103,13 @@ enum class Feature {
     PREFIX_FOLDERS,
     // Replacement cannot exclude concurrent changes at the destination.
     UNGUARDED_REPLACE,
+    /** A listing may omit CREATE on a writable folder. Check that specific folder with stat before writing. */
+    DEFERRED_CREATE_CHECK,
+}
+
+/** Display-only listing. Operations must still use the provider's normal listing contract. */
+interface BrowserListing {
+    fun listForBrowser(parent: NodeRef): Flow<List<Entry>>
 }
 
 /** Implemented by providers whose references map to local filesystem paths. */
@@ -199,6 +206,7 @@ sealed interface StorageFailureDetail {
     data class Http(val method: StorageHttpMethod, val status: Int) : StorageFailureDetail
     data object MissingStrongETag : StorageFailureDetail
     data object UncertainVaultCommit : StorageFailureDetail
+    class InvalidTagManifest(val line: Int? = null, val missing: Boolean = false, val tooLarge: Boolean = false) : StorageFailureDetail
     /** May be included in a vault report. Never attach item or server data. */
     enum class Delete : StorageFailureDetail {
         CHANGED, NOT_EMPTY, UNEXPECTED_CONTENT, UNEXPECTED_WRAPPER, BUSY, LOCK_CHANGED, REPLACED, LINK, INCOMPLETE
@@ -332,6 +340,50 @@ interface StorageProvider {
 }
 
 /**
+ * A provider with private file metadata can carry it into a staged copy. Called only
+ * within one provider instance. The metadata never passes through the operation engine.
+ * The same publication, abort and verification rules as [StorageProvider.openWrite] apply.
+ */
+interface CopyWithMetadata {
+    suspend fun openCopy(source: Entry, staged: NodeRef): OutputStream
+}
+
+class TagImportOptions(
+    val sharedTags: List<String> = emptyList(),
+    val excludeHidden: Boolean = false,
+    val listedOnly: Boolean = false,
+    val strict: Boolean = false,
+    val mode: CatalogTagMode = CatalogTagMode.ADD,
+    val singleFile: Boolean = false,
+)
+
+data class TagImportReport(
+    val files: Int,
+    val matched: Int,
+    val missing: Int,
+    val unlisted: Int,
+    val duplicatesRemoved: Long,
+    val hidden: Int,
+    val unsupported: Int,
+)
+
+// The provider validates the entire manifest and stages the files and tags in one snapshot.
+interface TaggedTreeImport : AtomicTreeDeletion {
+    class Stage(val root: Entry, val generation: Long, val files: Int)
+
+    /** Validate a single catalog component. Only Keep both may shorten the stem to fit a suffix. */
+    fun taggedImportName(stem: String, keepBothSuffix: String = ""): String
+
+    suspend fun stageTaggedTree(source: String, manifest: String?, parent: NodeRef, stageName: String, finalName: String,
+        options: TagImportOptions,
+        progress: (OperationCounts, Long, Long) -> Unit,
+        onHash: ((NodeRef, Long, ByteArray) -> Unit)?,
+        onStaged: (Stage) -> Unit)
+
+    suspend fun publishTaggedTree(stage: Stage, parent: NodeRef, name: String): Entry
+}
+
+/**
  * A provider that holds a run's writes until [flush], because any change rewrites the whole
  * container (an archive). Pending writes must already be visible through [StorageProvider.list] and
  * [StorageProvider.stat], so conflict checks, merges and verification see them.
@@ -365,6 +417,7 @@ class ProviderRegistry(providers: List<StorageProvider>) {
     private val reservedBackings = mutableSetOf<File>()
     val all: List<StorageProvider> get() = registered.toList()
     internal fun find(ref: NodeRef) = registered.firstOrNull { it.id == ref.provider }
+    fun hasFeature(ref: NodeRef, feature: Feature): Boolean = find(ref)?.features?.contains(feature) == true
     fun provider(ref: NodeRef): StorageProvider = find(ref)
         ?: throw StorageException(StorageError.DISCONNECTED, "Storage provider '${ref.provider}' is unavailable")
 

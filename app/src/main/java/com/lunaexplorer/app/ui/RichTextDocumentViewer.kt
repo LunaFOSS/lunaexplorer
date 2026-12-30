@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.ViewerKind
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.FileTypes
 import com.lunaexplorer.core.RichTextFormat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -38,12 +39,11 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-private val markdownExtensions = setOf("md", "markdown", "mdown", "mkd")
 private val markdownTypes = setOf("text/markdown", "text/x-markdown", "application/markdown")
 private val rtfTypes = setOf("text/rtf", "application/rtf", "application/x-rtf")
 
 internal fun isMarkdown(name: String, mime: String): Boolean =
-    name.substringAfterLast('.', "").lowercase() in markdownExtensions || mime.substringBefore(';').lowercase() in markdownTypes
+    name.substringAfterLast('.', "").lowercase() in FileTypes.markdown || mime.substringBefore(';').lowercase() in markdownTypes
 
 internal fun isRtf(name: String, mime: String): Boolean =
     name.substringAfterLast('.', "").equals("rtf", ignoreCase = true) || mime.substringBefore(';').lowercase() in rtfTypes

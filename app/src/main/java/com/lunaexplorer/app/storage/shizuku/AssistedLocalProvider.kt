@@ -2,7 +2,10 @@ package com.lunaexplorer.app.storage.shizuku
 
 import android.os.Build
 import com.lunaexplorer.app.storage.DocumentListing
+import com.lunaexplorer.app.storage.LocalListing
 import com.lunaexplorer.app.storage.LocalStorageProvider
+import com.lunaexplorer.core.BrowserListing
+import com.lunaexplorer.core.SizeListing
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.NodeRef
@@ -29,7 +32,7 @@ internal class AssistedLocalProvider(
     private val ownPackage: String,
     /** Null while the helper is switched off or not connected. */
     private val helper: () -> HelperFiles?,
-) : CheckedDeletion, PathAddressable, OverwriteDeletion, DocumentListing {
+) : CheckedDeletion, PathAddressable, OverwriteDeletion, DocumentListing, BrowserListing, SizeListing {
     override val id get() = direct.id
     override val features get() = direct.features
     override fun concurrency(ref: NodeRef) = direct.concurrency(ref)
@@ -65,11 +68,13 @@ internal class AssistedLocalProvider(
         return files.child(parent, name)
     }
 
-    override fun list(parent: NodeRef, complete: Boolean) = list(parent, complete, documents = false)
+    override fun list(parent: NodeRef, complete: Boolean) = list(parent, complete, LocalListing.STANDARD)
+    override fun listDocuments(parent: NodeRef) = list(parent, false, LocalListing.DOCUMENTS)
+    override fun listForBrowser(parent: NodeRef) = list(parent, false, LocalListing.BROWSER)
+    override fun listForSize(parent: NodeRef) = list(parent, true, LocalListing.SIZE)
 
-    override fun listDocuments(parent: NodeRef) = list(parent, complete = false, documents = true)
-
-    private fun list(parent: NodeRef, complete: Boolean, documents: Boolean): Flow<List<Entry>> = flow {
+    private fun list(parent: NodeRef, complete: Boolean, mode: LocalListing): Flow<List<Entry>> = flow {
+        val documents = mode == LocalListing.DOCUMENTS
         // The picker needs a writable file descriptor, which helper-only paths cannot supply.
         fun helperEntry(entry: Entry): Entry = if (documents) {
             entry.copy(capabilities = entry.capabilities - Capability.CREATE - Capability.WRITE)
@@ -81,7 +86,7 @@ internal class AssistedLocalProvider(
             emitAll(if (documents) children.map { it.map(::helperEntry) } else children)
             return@flow
         }
-        val children = if (documents) direct.listDocuments(parent) else direct.list(parent, complete)
+        val children = direct.list(parent, complete, mode)
         val files = helper()
         val here = direct.locationOf(parent)
         // In a volume's Android folder, "data" and "obb" are described by whoever will open them.

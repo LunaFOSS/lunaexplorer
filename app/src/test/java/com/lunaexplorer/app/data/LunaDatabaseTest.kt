@@ -17,7 +17,12 @@ import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.SortOrder
 import com.lunaexplorer.app.model.ViewMode
 import com.lunaexplorer.app.model.ThemeMode
+import com.lunaexplorer.core.CatalogTagMode
+import com.lunaexplorer.core.VaultCatalogEdit
+import com.lunaexplorer.core.VaultTreeExport
 import com.lunaexplorer.core.ConflictPolicy
+import com.lunaexplorer.core.ExpectedOperationSource
+import com.lunaexplorer.core.TagImportOptions
 import com.lunaexplorer.core.TrashedItem
 import com.lunaexplorer.core.ItemOutcome
 import com.lunaexplorer.core.ItemStatus
@@ -97,6 +102,75 @@ class LunaDatabaseTest {
         assertNull(database.request(job.id))
         assertNull(database.resolveConflict(job.id, ConflictPolicy.REPLACE))
         assertEquals("INTERRUPTED", database.queue.value.single().status)
+    }
+
+    @Test fun `queued catalog edits and tree exports discard private fields on lock and never store them`() = runBlocking {
+        val vault = NodeRef("vault-private-id", "private-source")
+        val parent = NodeRef("local", "private-parent")
+        val edit = OperationRequest(type = OperationType.CATALOG_EDIT, sources = listOf(vault), vaultConfirmed = true,
+            expectedSources = listOf(ExpectedOperationSource(vault, false, 1, 82, "private-version")),
+            catalogEdit = VaultCatalogEdit("private-folder", false, CatalogTagMode.ADD, listOf("private-tag"), false))
+        val extract = OperationRequest(type = OperationType.EXPORT_TREE, sources = listOf(vault), vaultConfirmed = true,
+            expectedSources = listOf(ExpectedOperationSource(vault, true, null, 82, "private-version")),
+            destination = parent, name = "private-export",
+            vaultExport = VaultTreeExport(ExpectedOperationSource(parent, true, null, 30, "private-target"), 1))
+        for (job in listOf(edit, extract)) {
+            database.enqueue(job, "private-title")
+            assertEquals(job, database.request(job.id))
+        }
+        fun checkHistory() {
+            database.readableDatabase.rawQuery("SELECT payload,title,detail,conflicts FROM operations", null).use { cursor ->
+                assertEquals(2, cursor.count)
+                while (cursor.moveToNext()) assertTrue((0 until cursor.columnCount).none { "private-" in cursor.getString(it).orEmpty() })
+            }
+        }
+        checkHistory()
+        database.closeVault(vault.provider)
+        assertNull(database.request(edit.id))
+        assertNull(database.request(extract.id))
+        checkHistory()
+    }
+
+    @Test fun `tagged folder retries keep the manifest in memory until lock`() = runBlocking {
+        val vault = NodeRef("vault-import", "root")
+        val manifest = ExpectedOperationSource(NodeRef(source.provider, "private-tags.jsonl"), false, 300, 81, "guard")
+        val folder = ExpectedOperationSource(source, true, null, 82, "folder")
+        val job = operation().copy(destination = vault, vaultConfirmed = true,
+            expectedSources = listOf(folder), tagManifest = manifest, tagImportOptions = TagImportOptions(listedOnly = true))
+        database.enqueue(job, "Vault import")
+        database.saveConflicts(job.id, listOf(ItemOutcome(source, status = ItemStatus.CONFLICT,
+            sourceDirectory = true, conflictName = "private-folder", canMerge = false)), vault = true)
+        database.finish(job.id, "CONFLICT", "1 conflict")
+        assertFalse(database.queue.value.single().conflictFolders)
+        assertTrue(database.queue.value.single().taggedImportConflict)
+        val retry = requireNotNull(database.resolveConflict(job.id, ConflictPolicy.KEEP_BOTH))
+        assertEquals(manifest, database.request(retry)?.tagManifest)
+        assertTrue(database.request(retry)?.tagImportOptions?.listedOnly == true)
+        assertEquals(listOf(folder), database.request(retry)?.expectedSources)
+        database.readableDatabase.rawQuery("SELECT payload,title,detail,conflicts FROM operations", null).use { cursor ->
+            while (cursor.moveToNext()) assertTrue((0 until cursor.columnCount).none { "private-" in cursor.getString(it) })
+        }
+        database.closeVault(vault.provider)
+        assertNull(database.request(retry))
+    }
+
+    @Test fun `tagged imports keep shared labels and private names out of queued and retried payloads`() = runBlocking {
+        val vault = NodeRef("vault-import", "root")
+        val tag = "private-label"
+        val job = operation().copy(destination = vault, vaultConfirmed = true, name = "private-album",
+            expectedSources = listOf(ExpectedOperationSource(source, true, null, 82, "folder")),
+            tagImportOptions = TagImportOptions(sharedTags = listOf(tag)))
+        database.enqueue(job, "Vault import")
+        database.saveConflicts(job.id, listOf(ItemOutcome(source, status = ItemStatus.CONFLICT,
+            sourceDirectory = true, conflictName = "private-album", canMerge = false)), vault = true)
+        database.finish(job.id, "CONFLICT", "1 conflict")
+        val retry = requireNotNull(database.resolveConflict(job.id, ConflictPolicy.KEEP_BOTH))
+        assertEquals(listOf(tag), database.request(retry)?.tagImportOptions?.sharedTags)
+        database.readableDatabase.rawQuery("SELECT payload,title,detail,conflicts FROM operations", null).use { cursor ->
+            while (cursor.moveToNext()) assertTrue((0 until cursor.columnCount).none { "private-" in cursor.getString(it) })
+        }
+        database.closeVault(vault.provider)
+        assertNull(database.request(retry))
     }
 
     @Test fun `cancel and a late conflict callback cannot expose names in a vault history entry`() = runBlocking {

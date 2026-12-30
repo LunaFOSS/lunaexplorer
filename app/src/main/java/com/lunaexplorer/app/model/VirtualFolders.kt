@@ -1,5 +1,7 @@
 package com.lunaexplorer.app.model
 
+import com.lunaexplorer.core.FilterMode
+import com.lunaexplorer.core.FilterOperator
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.isVaultEntry
 import java.util.UUID
@@ -111,7 +113,10 @@ sealed interface VirtualFolderRule {
     }
 }
 
-enum class VirtualRuleMode(val label: String) { ALL("All"), ANY("Any"), NONE("None") }
+typealias VirtualRuleMode = FilterMode
+typealias VirtualRuleOperator = FilterOperator
+
+private val indexedText = VirtualRuleOperator.text - VirtualRuleOperator.PATTERN
 
 enum class VirtualRuleField(val label: String) {
     NAME("Name"), EXTENSION("Extension"), MIME_TYPE("File type"), KIND("Kind"), SIZE("Size"),
@@ -120,15 +125,9 @@ enum class VirtualRuleField(val label: String) {
 
     val operators: List<VirtualRuleOperator> get() = when (this) {
         KIND, TAG -> listOf(VirtualRuleOperator.EQUALS)
-        MODIFIED, CAPTURED -> listOf(VirtualRuleOperator.WITHIN_DAYS, VirtualRuleOperator.OLDER_THAN_DAYS)
-        SIZE, WIDTH, HEIGHT, DURATION -> listOf(VirtualRuleOperator.AT_LEAST, VirtualRuleOperator.AT_MOST, VirtualRuleOperator.EQUALS)
+        MODIFIED, CAPTURED -> VirtualRuleOperator.dates
+        SIZE, WIDTH, HEIGHT, DURATION -> VirtualRuleOperator.numbers
         CONTENT -> listOf(VirtualRuleOperator.CONTAINS)
-        else -> listOf(VirtualRuleOperator.CONTAINS, VirtualRuleOperator.EQUALS, VirtualRuleOperator.STARTS_WITH,
-            VirtualRuleOperator.ENDS_WITH, VirtualRuleOperator.REGEX)
+        else -> indexedText
     }
-}
-
-enum class VirtualRuleOperator(val label: String) {
-    CONTAINS("Contains"), EQUALS("Equals"), STARTS_WITH("Starts with"), ENDS_WITH("Ends with"), REGEX("Matches regex"),
-    AT_LEAST("At least"), AT_MOST("At most"), WITHIN_DAYS("Within days"), OLDER_THAN_DAYS("Older than days"),
 }

@@ -9,7 +9,9 @@ import android.os.Build
 import androidx.exifinterface.media.ExifInterface
 import com.lunaexplorer.core.ApkFacts
 import com.lunaexplorer.core.ApkReport
+import com.lunaexplorer.core.BROWSABLE_ARCHIVE_EXTENSIONS
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.FileTypes
 import com.lunaexplorer.core.MetadataReport
 import com.lunaexplorer.core.FileMetadata
 import java.io.File
@@ -24,7 +26,7 @@ class FormatDetails(private val context: Context) {
         when {
             entry.mimeType.startsWith("image/") -> image(path, uri)
             entry.mimeType.startsWith("audio/") || entry.mimeType.startsWith("video/") -> media(path, uri)
-            entry.mimeType == "application/vnd.android.package-archive" -> apk(path)
+            entry.mimeType == FileTypes.apkMime -> apk(path)
             isArchive(entry) -> archive(path)
             else -> emptyList()
         }
@@ -42,22 +44,22 @@ class FormatDetails(private val context: Context) {
 
     private fun worthReading(entry: Entry): Boolean =
         entry.mimeType.startsWith("image/") || entry.mimeType.startsWith("video/") ||
-            entry.mimeType.startsWith("audio/") ||
+            entry.mimeType.startsWith("audio/") || isPsd(entry) ||
             entry.name.substringAfterLast('.', "").lowercase() in
             setOf("jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tif", "tiff", "dng", "raw",
-                "cr2", "nef", "arw", "orf", "rw2", "psd", "ico", "bmp", "avi", "mp4", "mov", "m4v",
+                "cr2", "nef", "arw", "orf", "rw2", "ico", "bmp", "avi", "mp4", "mov", "m4v",
                 "3gp", "mkv", "webm", "mp3", "m4a", "wav", "aac", "flac", "ogg", "opus", "pcx", "eps")
 
     fun packageReport(entry: Entry, path: String?): ApkReport? {
         if (path == null) return null
         val extension = entry.name.substringAfterLast('.', "").lowercase()
-        if (extension !in setOf("apk", "apks", "xapk", "apkm")) return null
+        if (extension !in FileTypes.packages) return null
         return ApkFacts.read(File(path))
     }
 
     private fun isArchive(entry: Entry): Boolean {
         val extension = entry.name.substringAfterLast('.', "").lowercase()
-        return entry.mimeType.contains("zip") || extension in setOf("zip", "jar", "apk", "epub")
+        return entry.mimeType.contains("zip") || extension in BROWSABLE_ARCHIVE_EXTENSIONS
     }
 
     private fun open(path: String?, uri: Uri?): InputStream? = runCatching {

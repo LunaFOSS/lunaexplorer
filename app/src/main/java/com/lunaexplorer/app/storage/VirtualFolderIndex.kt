@@ -3,19 +3,18 @@ package com.lunaexplorer.app.storage
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
-import com.lunaexplorer.app.model.SortOrder
 import com.lunaexplorer.app.model.VirtualFolder
 import com.lunaexplorer.app.model.VirtualFolderRule
 import com.lunaexplorer.app.model.VirtualFolderSource
 import com.lunaexplorer.app.model.VirtualRuleField
 import com.lunaexplorer.app.model.VirtualRuleMode
-import com.lunaexplorer.app.model.VirtualRuleOperator
+import com.lunaexplorer.app.model.entryComparator
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.FileAnnotation
 import com.lunaexplorer.core.LocalPathComparison
-import com.lunaexplorer.core.NaturalOrder
 import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.NumberFilter
 import com.lunaexplorer.core.PathAddressable
 import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.SearchFilter
@@ -23,6 +22,8 @@ import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageFailureDetail
 import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.TextFilter
+import com.lunaexplorer.core.hasTag
 import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.core.storageFailureDetail
 import java.io.File
@@ -535,7 +536,6 @@ private fun StorageError.indexLabel(): String = when (this) {
 private val mediaStatus = Regex("setDataSource failed: status = (-?(?:0x[0-9A-Fa-f]{1,8}|[0-9]{1,10}))")
 
 private const val TEXT_MASK = VIRTUAL_TEXT or VIRTUAL_OCR
-private const val DAY_MILLIS = 86_400_000L
 
 private data class VirtualRuleOutcome(val matches: Boolean?, val hit: VirtualTextHit? = null)
 
@@ -552,21 +552,7 @@ private class VirtualRuleMatcher(
             val rules = rule.rules.map(::compile)
             val evaluate: (VirtualIndexRow) -> VirtualRuleOutcome = { row ->
                 val outcomes = rules.map { it(row) }
-                val match = when (rule.mode) {
-                    VirtualRuleMode.ALL -> when {
-                        outcomes.any { it.matches == false } -> false
-                        outcomes.any { it.matches == null } -> null
-                        else -> true
-                    }
-                    VirtualRuleMode.ANY, VirtualRuleMode.NONE -> {
-                        val any = when {
-                            outcomes.any { it.matches == true } -> true
-                            outcomes.any { it.matches == null } -> null
-                            else -> false
-                        }
-                        if (rule.mode == VirtualRuleMode.NONE) any?.not() else any
-                    }
-                }
+                val match = rule.mode.evaluate(outcomes) { it.matches }
                 VirtualRuleOutcome(match, outcomes.firstNotNullOfOrNull { it.hit }.takeIf { match == true && rule.mode != VirtualRuleMode.NONE })
             }
             evaluate
@@ -576,7 +562,7 @@ private class VirtualRuleMatcher(
 
     private fun compilePredicate(rule: VirtualFolderRule.Predicate): (VirtualIndexRow) -> VirtualRuleOutcome {
         if (rule.field == VirtualRuleField.TAG) return { row ->
-            VirtualRuleOutcome(annotations[row.match.entry.ref]?.tags?.contains(rule.value) == true)
+            VirtualRuleOutcome(annotations[row.match.entry.ref].hasTag(rule.value))
         }
         if (rule.field == VirtualRuleField.CONTENT) {
             val matches = hits(rule.value)
@@ -591,8 +577,21 @@ private class VirtualRuleMatcher(
                 }, hit)
             }
         }
-        val regex = if (rule.operator == VirtualRuleOperator.REGEX) Regex(rule.value, RegexOption.IGNORE_CASE) else null
-        val number = rule.value.toLongOrNull()
+        val number: ((VirtualIndexRow) -> Long?)? = when (rule.field) {
+            VirtualRuleField.SIZE -> { row -> row.match.entry.size }
+            VirtualRuleField.MODIFIED -> { row -> row.match.entry.modified }
+            VirtualRuleField.WIDTH -> { row -> row.media.width }
+            VirtualRuleField.HEIGHT -> { row -> row.media.height }
+            VirtualRuleField.DURATION -> { row -> row.media.duration?.div(1000) }
+            VirtualRuleField.CAPTURED -> { row -> row.media.captured }
+            else -> null
+        }
+        if (number != null) {
+            val value = rule.value.toLongOrNull() ?: return { VirtualRuleOutcome(null) }
+            val filter = NumberFilter(rule.operator, value, now)
+            return { row -> VirtualRuleOutcome(number(row)?.let(filter::matches)) }
+        }
+        val filter = TextFilter(rule.operator, rule.value)
         return { row ->
             val entry = row.match.entry
             val text = when (rule.field) {
@@ -600,49 +599,15 @@ private class VirtualRuleMatcher(
                 VirtualRuleField.EXTENSION -> entry.name.substringAfterLast('.', "")
                 VirtualRuleField.MIME_TYPE -> entry.mimeType
                 VirtualRuleField.KIND -> if (entry.directory) "folder" else "file"
-                else -> null
+                else -> error("Invalid text field")
             }
-            val value = when (rule.field) {
-                VirtualRuleField.SIZE -> entry.size
-                VirtualRuleField.MODIFIED -> entry.modified
-                VirtualRuleField.WIDTH -> row.media.width
-                VirtualRuleField.HEIGHT -> row.media.height
-                VirtualRuleField.DURATION -> row.media.duration?.div(1000)
-                VirtualRuleField.CAPTURED -> row.media.captured
-                else -> null
-            }
-            val result = if (text != null) when (rule.operator) {
-                VirtualRuleOperator.CONTAINS -> text.contains(rule.value, ignoreCase = true)
-                VirtualRuleOperator.EQUALS -> text.equals(rule.value, ignoreCase = true)
-                VirtualRuleOperator.STARTS_WITH -> text.startsWith(rule.value, ignoreCase = true)
-                VirtualRuleOperator.ENDS_WITH -> text.endsWith(rule.value, ignoreCase = true)
-                VirtualRuleOperator.REGEX -> regex?.containsMatchIn(text)
-                else -> null
-            } else if (value != null && number != null) when (rule.operator) {
-                VirtualRuleOperator.EQUALS -> value == number
-                VirtualRuleOperator.AT_LEAST -> value >= number
-                VirtualRuleOperator.AT_MOST -> value <= number
-                VirtualRuleOperator.WITHIN_DAYS -> value >= threshold(number)
-                VirtualRuleOperator.OLDER_THAN_DAYS -> value < threshold(number)
-                else -> null
-            } else null
-            VirtualRuleOutcome(result)
+            VirtualRuleOutcome(filter.matches(text))
         }
     }
-
-    private fun threshold(days: Long): Long = if (days > Long.MAX_VALUE / DAY_MILLIS) Long.MIN_VALUE else now - days * DAY_MILLIS
 }
 
 private fun matchOrder(folder: VirtualFolder): Comparator<VirtualFolderMatch> {
-    val byField = when (folder.sort) {
-        SortOrder.NATURAL -> NaturalOrder
-        SortOrder.NAME -> compareBy<Entry, String>(String.CASE_INSENSITIVE_ORDER) { it.name }
-        SortOrder.SIZE -> compareBy<Entry> { it.size ?: -1L }
-        SortOrder.MODIFIED -> compareBy<Entry> { it.modified ?: -1L }
-        SortOrder.TYPE -> compareBy<Entry> { it.mimeType }
-        SortOrder.EXTENSION -> compareBy<Entry, String>(String.CASE_INSENSITIVE_ORDER) { it.name.substringAfterLast('.', "") }
-    }.thenBy { it.name }.let { if (folder.descending) it.reversed() else it }
-    return compareByDescending<VirtualFolderMatch> { it.entry.directory }
-        .thenComparator { left, right -> byField.compare(left.entry, right.entry) }
+    val order = folder.sort.entryComparator(folder.descending)
+    return Comparator<VirtualFolderMatch> { left, right -> order.compare(left.entry, right.entry) }
         .thenBy { it.location }.thenBy { it.entry.ref.provider }.thenBy { it.entry.ref.key }
 }

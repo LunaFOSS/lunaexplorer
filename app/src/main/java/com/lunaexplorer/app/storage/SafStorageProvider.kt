@@ -486,9 +486,10 @@ class SafStorageProvider(context: Context) : CheckedDeletion, ContentAddressable
     private fun entry(cursor: Cursor, tree: Uri, parent: Uri?, permission: UriPermission): Entry {
         val documentId = cursor.string(Document.COLUMN_DOCUMENT_ID) ?: fail(StorageError.IO, "The provider returned an item without an identity")
         val document = DocumentsContract.buildDocumentUriUsingTree(tree, documentId)
-        val mime = cursor.string(Document.COLUMN_MIME_TYPE) ?: "application/octet-stream"
-        val directory = mime == Document.MIME_TYPE_DIR
+        val reported = cursor.string(Document.COLUMN_MIME_TYPE)
+        val directory = reported == Document.MIME_TYPE_DIR
         val name = cursor.string(Document.COLUMN_DISPLAY_NAME) ?: "Unnamed item"
+        val mime = if (directory) Document.MIME_TYPE_DIR else mimeTypeForFileName(name, reported)
         val flags = cursor.long(Document.COLUMN_FLAGS)?.toInt() ?: 0
         val caps = mutableSetOf(Capability.HIDDEN)
         if (permission.isReadPermission) {

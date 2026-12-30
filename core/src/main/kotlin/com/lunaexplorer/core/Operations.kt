@@ -10,16 +10,18 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-enum class OperationType { COPY, MOVE, DELETE, RENAME, CREATE_FOLDER, CREATE_ARCHIVE, EXTRACT_ARCHIVE, PROCEDURE }
+enum class OperationType { COPY, MOVE, DELETE, RENAME, CREATE_FOLDER, CREATE_ARCHIVE, EXTRACT_ARCHIVE, PROCEDURE, CATALOG_EDIT, EXPORT_TREE }
 enum class ConflictPolicy { ASK, REPLACE, SKIP, KEEP_BOTH, MERGE }
 enum class ItemStatus { SUCCESS, SKIPPED, CONFLICT, FAILED, CANCELLED }
 
@@ -82,20 +84,48 @@ data class OperationRequest(
     val emptyFolderDepth: ProcedureDepth = ProcedureDepth.ALL_LEVELS,
     val documentRootId: String? = null,
     val verify: Boolean? = null,
+    @kotlinx.serialization.Transient val vaultExport: VaultTreeExport? = null,
+    @kotlinx.serialization.Transient val catalogEdit: VaultCatalogEdit? = null,
+    @kotlinx.serialization.Transient val tagManifest: ExpectedOperationSource? = null,
+    @kotlinx.serialization.Transient val tagImportOptions: TagImportOptions? = null,
 )
 
+val OperationRequest.taggedImport: Boolean get() = tagManifest != null || tagImportOptions != null
+
 val OperationRequest.involvesVault: Boolean
-    get() = retryVaults.isNotEmpty() || destination?.isVaultEntry == true || sources.any { it.isVaultEntry } ||
+    get() = vaultExport != null || catalogEdit != null || taggedImport || retryVaults.isNotEmpty() || destination?.isVaultEntry == true || sources.any { it.isVaultEntry } ||
         expectedSources.any { it.ref.isVaultEntry }
 
 val OperationRequest.vaultProviders: Set<String>
     get() = retryVaults + (sources + listOfNotNull(destination) + expectedSources.map { it.ref })
         .filter { it.isVaultEntry }.map { it.provider }
 
-val OperationRequest.crossesVault: Boolean
-    get() = destination?.let { target ->
-        sources.any { source -> source.provider != target.provider && (source.isVaultEntry || target.isVaultEntry) }
-    } == true
+enum class VaultTransfer { INTO, OUT, BETWEEN }
+
+/**
+ * A generated save (for example a video clip) can have no input refs, or know
+ * only the input vaults. An ordinary operation with no sources, such as a new
+ * folder, does not transfer data.
+ */
+fun vaultTransfer(
+    sources: List<NodeRef>,
+    destination: NodeRef?,
+    sourceVaults: Set<String> = emptySet(),
+    generated: Boolean = false,
+): VaultTransfer? {
+    if (destination == null) return null
+    val target = destination.provider.takeIf { destination.isVaultEntry }
+    if (sourceVaults.any { it != target } || sources.any { it.isVaultEntry && it.provider != target }) {
+        return if (target == null) VaultTransfer.OUT else VaultTransfer.BETWEEN
+    }
+    if (target == null) return null
+    val external = sources.any { !it.isVaultEntry } || (generated && sources.isEmpty() && sourceVaults.isEmpty())
+    return if (external) VaultTransfer.INTO else null
+}
+
+val OperationRequest.vaultTransfer: VaultTransfer? get() = vaultTransfer(sources, destination)
+
+val OperationRequest.crossesVault: Boolean get() = vaultTransfer != null
 
 val OperationRequest.deletesVaultItems: Boolean
     get() = (type == OperationType.DELETE || deleteAfterArchive) && sources.any { it.isVaultEntry }
@@ -247,6 +277,72 @@ class OperationEngine(
                 request.sources.none { it.isVaultEntry })) {
             throw StorageException(StorageError.UNSUPPORTED, "Overwrite requires source deletion")
         }
+        if (request.taggedImport) {
+            val source = request.sources.singleOrNull()
+            val file = request.tagManifest
+            val options = request.tagImportOptions ?: TagImportOptions()
+            require(request.type == OperationType.COPY && request.destination?.isVaultEntry == true &&
+                source != null && !source.isVaultEntry && request.folderCopyTargets.isEmpty() &&
+                request.expectedReplacement == null && request.expectedSources.singleOrNull()?.let {
+                    it.ref == source && it.directory != options.singleFile && !it.link
+                } == true && request.conflictPolicy !in setOf(ConflictPolicy.MERGE, ConflictPolicy.REPLACE) &&
+                options.mode == CatalogTagMode.ADD && !(options.strict && options.listedOnly) && (!options.singleFile || !options.excludeHidden) &&
+                if (file == null) !options.listedOnly && !options.strict
+                else !options.singleFile && options.sharedTags.isEmpty() && source.provider == file.ref.provider &&
+                    !file.link && !file.directory && file.ref != source) { "Invalid tagged import" }
+            file?.let { registry.protectVaultBacking(it.ref) }
+        }
+        if (request.type == OperationType.EXPORT_TREE) {
+            val export = requireNotNull(request.vaultExport)
+            val source = request.sources.single()
+            val target = requireNotNull(request.destination)
+            val name = requireNotNull(request.name)
+            validateName(name)
+            require(request.vaultConfirmed && source.isVaultEntry && !target.isVaultEntry &&
+                requireNotNull(request.expectedSources.single()).ref == source && export.parent.ref == target)
+            val origin = registry.provider(source) as? VaultTreeExporter
+                ?: throw StorageException(StorageError.UNSUPPORTED, "Vault does not support extraction")
+            val destination = registry.provider(target)
+            registry.protectVaultBacking(target)
+            val folder = destination.stat(target)
+            if (!export.parent.matches(folder) || !folder.directory || folder.link || Capability.CREATE !in folder.capabilities)
+                throw StorageException(StorageError.CONFLICT, "Destination changed")
+            val path = (destination as? PathAddressable)?.pathOf(target)
+                ?: throw StorageException(StorageError.UNSUPPORTED, "Choose a local folder")
+            val output = java.io.File(path, name)
+            val ref = requireNotNull(destination.refFor(output.path))
+            registry.protectVaultBacking(ref)
+            onEvent(OperationEvent.Started(request.id, 1))
+            coroutineScope {
+                val updates = Channel<Long>(Channel.CONFLATED)
+                launch {
+                    for (bytes in updates) onEvent(OperationEvent.Progress(request.id, source, "", bytes, null, 0, 1,
+                        phase = ProgressPhase.EXTRACTING))
+                }
+                try {
+                    origin.extractTree(source, export.generation, output.path, request.verify == true) { updates.trySend(it) }
+                } finally { updates.close() }
+            }
+            val outcome = ItemOutcome(source, ref, ItemStatus.SUCCESS)
+            onEvent(OperationEvent.ItemFinished(request.id, outcome))
+            return@withContext OperationResult(request.id, listOf(outcome)).also { onEvent(OperationEvent.Finished(it)) }
+        }
+        require(request.vaultExport == null)
+        if (request.type == OperationType.CATALOG_EDIT) {
+            val edit = requireNotNull(request.catalogEdit)
+            val refs = request.sources
+            val owner = refs.first()
+            require(request.vaultConfirmed && owner.isVaultEntry && refs.all { it.provider == owner.provider } &&
+                request.expectedSources.map { it.ref } == refs && refs.distinct().size == refs.size &&
+                request.expectedSources.all { !it.directory && !it.link && it.version != null })
+            val catalog = registry.provider(owner) as? EditableVaultCatalog
+                ?: throw StorageException(StorageError.UNSUPPORTED, "Vault does not support catalog edits")
+            onEvent(OperationEvent.Started(request.id, refs.size))
+            edit.applyTo(catalog, request.expectedSources)
+            val outcomes = refs.map { ItemOutcome(it, status = ItemStatus.SUCCESS) }
+            return@withContext OperationResult(request.id, outcomes).also { onEvent(OperationEvent.Finished(it)) }
+        }
+        require(request.catalogEdit == null)
         protectOpenVaults(request)
         val sources = when (request.type) {
             OperationType.PROCEDURE -> throw IllegalArgumentException("Procedures must run through the operation queue")
@@ -323,6 +419,7 @@ class OperationEngine(
                     OperationType.CREATE_FOLDER -> session.createFolder()
                     OperationType.CREATE_ARCHIVE -> session.createArchive()
                     OperationType.EXTRACT_ARCHIVE -> session.extractArchive(requireNotNull(source))
+                    OperationType.EXPORT_TREE, OperationType.CATALOG_EDIT -> error("Vault batches run as one operation")
                     OperationType.PROCEDURE -> throw IllegalArgumentException("Procedures must run through the operation queue")
                 }
             } catch (failure: Exception) {
@@ -539,6 +636,7 @@ class OperationEngine(
         private val expectedSources: Map<NodeRef, ExpectedOperationSource>,
     ) {
         private var staged: Entry? = null
+        private var taggedStage: TaggedTreeImport.Stage? = null
         /** The last known state of a staged file outside the copy manifest, including an empty rename probe. */
         private var stageState: ExpectedOperationSource? = null
         /** A stage still owned by the archive writer, including when publication is uncertain. */
@@ -587,7 +685,7 @@ class OperationEngine(
             val original = selected ?: selectedSource(origin, ref)
             if (selected != null) expectedSources[ref]?.requireMatch(original)
             if (original.ref != ref) throw StorageException(StorageError.CONFLICT, "The provider returned a different item")
-            return if (original.directory) transfer(origin, original, folderCopy)
+            return if (original.directory || request.taggedImport) transfer(origin, original, folderCopy)
                 else transferFile(ref, request.destination) { transfer(origin, original, folderCopy) }
         }
 
@@ -608,7 +706,8 @@ class OperationEngine(
                 throw StorageException(StorageError.UNSUPPORTED, "A folder cannot be copied or moved into itself")
             }
             val wantedName = folderCopy?.path?.last() ?: request.name ?: original.name
-            validateName(wantedName)
+            if (request.taggedImport && target is TaggedTreeImport) target.taggedImportName(wantedName)
+            else validateName(wantedName)
             val existing = if (destinationChildren != null) {
                 destinationChildren.firstOrNull { target.namesEqual(it.name, wantedName) }
             } else {
@@ -655,18 +754,23 @@ class OperationEngine(
             if (request.type == OperationType.MOVE) scanForRemoval(origin, original)
             if (depth == 0 && !original.directory) itemProgress.size = original.size
             if (!original.directory) checkSpace(target, parent, original.size)
-            val created = createDestination(target, parent, targetFolder, original, finalName, replace)
             val before = itemProgress.copied
             // A vault or a deferred archive edit can transform the staging object at publication. Check its final bytes
             // before removing the source, except when an existing file needs protection first.
             verifyPublished = verify && replace == null &&
                 (target is DeferredWrites || request.type == OperationType.MOVE && request.involvesVault)
-            copyTree(origin, original, target, created, replacing = replace != null)
+            val created = if (request.taggedImport) {
+                stageTaggedTree(origin, original, request.tagManifest, target, parent, finalName) ?: return skipped(ref)
+            } else {
+                createDestination(target, parent, targetFolder, original, finalName, replace).also {
+                    copyTree(origin, original, target, it, replacing = replace != null)
+                }
+            }
             val transferred = itemProgress.copied - before
-            val checked = verify && !verifyPublished && manifest.any { !it.entry.directory }
+            val checked = verify && !verifyPublished && (taggedStage != null || manifest.any { !it.entry.directory })
             progress(original.name, if (checked) ProgressPhase.VERIFYING else ProgressPhase.COPYING,
                 transferred, transferred, force = true)
-            validateSourceTree(origin)
+            if (taggedStage == null) validateSourceTree(origin)
             folderCopy?.sourceSha256?.let { compared ->
                 if (manifest.single().hash?.digest?.toHexString() != compared) {
                     throw StorageException(StorageError.CONFLICT, "The source changed. Compare the folders again.")
@@ -707,7 +811,9 @@ class OperationEngine(
                 }
                 ensureOperationActive()
                 try {
-                    target.commit(created.ref, parent, finalName, verifiedReplace) { retained, message ->
+                    val tagged = taggedStage
+                    if (tagged != null) (target as TaggedTreeImport).publishTaggedTree(tagged, parent, finalName)
+                    else target.commit(created.ref, parent, finalName, verifiedReplace) { retained, message ->
                         retainedByCommit += retained
                         journal(JournalPhase.RETAINED_ARTIFACT, retained, message)
                     }
@@ -926,6 +1032,71 @@ class OperationEngine(
                     if (skippedChildren > 0) "; $skippedChildren kept in the source folder" else "")
         }
 
+        private suspend fun stageTaggedTree(origin: StorageProvider, original: Entry, file: ExpectedOperationSource?,
+            target: StorageProvider, parent: NodeRef, finalName: String): Entry? = transferFile(original.ref, parent) {
+            if (target !is TaggedTreeImport || origin !is PathAddressable || Feature.NETWORK in origin.features) {
+                throw StorageException(StorageError.UNSUPPORTED, "Tagged import needs a local folder and a writable vault")
+            }
+            requireCapability(original, if (original.directory) Capability.LIST else Capability.READ)
+            val sourcePath = origin.pathOf(original.ref)
+                ?: throw StorageException(StorageError.UNSUPPORTED, "Choose a directly accessible local source")
+            val manifestPath = file?.let {
+                val selected = origin.stat(it.ref)
+                it.requireMatch(selected)
+                requireCapability(selected, Capability.READ)
+                val path = origin.pathOf(it.ref)
+                if (path == null ||
+                    java.io.File(sourcePath).canonicalFile.toPath().containsLocalPath(java.io.File(path).canonicalFile.toPath())) {
+                    throw StorageException(StorageError.UNSUPPORTED, "Choose a separate local tag manifest",
+                        detail = StorageFailureDetail.InvalidTagManifest())
+                }
+                path
+            }
+            val stageName = ".luna-${request.id.take(12)}-${UUID.randomUUID()}.partial"
+            journal(JournalPhase.STAGING, stagingName = stageName)
+            progress("", ProgressPhase.SCANNING, force = true)
+            val hashes = mutableMapOf<NodeRef, Hash>()
+            try {
+                coroutineScope {
+                    // Native storage calls cannot suspend or wait for the UI while holding a vault lock.
+                    val updates = Channel<Triple<OperationCounts, Long, Long>>(Channel.CONFLATED)
+                    launch {
+                        for ((counts, bytes, total) in updates) {
+                            itemProgress.size = total
+                            itemProgress.files = counts
+                            progress("", ProgressPhase.COPYING, bytes, total, copied = bytes - itemProgress.copied,
+                                force = counts.completed == counts.total)
+                        }
+                    }
+                    try {
+                        target.stageTaggedTree(sourcePath, manifestPath, parent, stageName, finalName,
+                            options = request.tagImportOptions ?: TagImportOptions(),
+                            progress = { counts, bytes, total -> updates.trySend(Triple(counts, bytes, total)) },
+                            onHash = if (!verify) null else { ref, size, digest -> hashes[ref] = Hash(size, digest) },
+                            onStaged = { receipt ->
+                                staged = receipt.root
+                                taggedStage = receipt
+                            })
+                    } finally { updates.close() }
+                }
+                val receipt = taggedStage ?: return@transferFile null
+                journal(JournalPhase.STAGING, receipt.root.ref)
+                if (verify) {
+                    check(hashes.size == receipt.files)
+                    for ((index, pair) in hashes.entries.withIndex()) {
+                        itemProgress.files = OperationCounts(index, receipt.files, files = true)
+                        verifyFile(target, pair.key, "", pair.value)
+                    }
+                    itemProgress.files = OperationCounts(receipt.files, receipt.files, files = true)
+                }
+                recheckSelectedSource(origin, original.ref)
+                file?.requireMatch(origin.stat(file.ref))
+                receipt.root
+            } finally {
+                hashes.values.forEach { it.digest.fill(0) }
+            }
+        }
+
         private suspend fun copyTree(origin: StorageProvider, root: Entry, target: StorageProvider, created: Entry,
             replacing: Boolean) = coroutineScope {
             val control = if (!root.directory || target is DeferredWrites || origin is DeferredWrites) null
@@ -998,7 +1169,9 @@ class OperationEngine(
             } else {
                 origin.openRead(item.ref).use { input ->
                     ensureOperationActive()
-                    target.openWrite(created.ref).useForWrite { output ->
+                    val stream = if (origin === target && target is CopyWithMetadata) target.openCopy(item, created.ref)
+                        else target.openWrite(created.ref)
+                    stream.useForWrite { output ->
                         // A partial stream can change size and timestamps in place. Versioned
                         // storage instead retains the placeholder until the upload publishes.
                         if (Feature.VERSIONED !in target.features) snapshot.saved = null
@@ -1733,7 +1906,9 @@ class OperationEngine(
                         }
                         deleteTree(provider, artifact, 0, plan, actual)
                     }
-                    if (provider is CheckedDeletion) provider.withDeletionScope { purge() } else purge()
+                    val tagged = taggedStage
+                    if (tagged != null) (provider as TaggedTreeImport).deleteTreesChecked(listOf(tagged.root), tagged.generation)
+                    else if (provider is CheckedDeletion) provider.withDeletionScope { purge() } else purge()
                 }
                 if (control == null) remove()
                 else if (!control.cleanup(remove)) {
@@ -1792,8 +1967,9 @@ class OperationEngine(
 
         private suspend fun resolveName(provider: StorageProvider, parent: NodeRef, name: String, existing: Entry?, directory: Boolean): String? {
             if (existing == null) return name
-            if (directory && request.conflictPolicy == ConflictPolicy.ASK && (!existing.directory || existing.link)) {
-                throw NameConflictException("The name $name is in use. Choose keep both, rename or skip.", true, name, canMerge = false)
+            if (request.conflictPolicy == ConflictPolicy.ASK &&
+                (request.taggedImport || directory && (!existing.directory || existing.link))) {
+                throw NameConflictException("The name $name is in use. Choose keep both, rename or skip.", directory, name, canMerge = false)
             }
             return when (request.conflictPolicy) {
                 ConflictPolicy.ASK -> throw NameConflictException(
@@ -1808,15 +1984,17 @@ class OperationEngine(
                     val dot = if (directory) -1 else name.lastIndexOf('.').takeIf { it > 0 } ?: -1
                     val stem = if (dot > 0) name.substring(0, dot) else name
                     val suffix = if (dot > 0) name.substring(dot) else ""
+                    val importer = if (request.taggedImport) provider as? TaggedTreeImport else null
                     var number = 1
                     var candidate: String
                     do {
                         currentCoroutineContext().ensureActive()
                         val addition = " ($number)$suffix"
-                        candidate = stem.take((255 - addition.length).coerceAtLeast(1)) + addition
+                        candidate = importer?.taggedImportName(stem, addition)
+                            ?: (stem.take((255 - addition.length).coerceAtLeast(1)) + addition)
                         number++
                     } while (names.any { provider.namesEqual(it, candidate) })
-                    validateName(candidate)
+                    if (importer == null) validateName(candidate)
                     candidate
                 }
             }

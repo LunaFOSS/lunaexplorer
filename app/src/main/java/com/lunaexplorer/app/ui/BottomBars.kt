@@ -217,37 +217,6 @@ internal fun SearchStrip(state: BrowserState, viewModel: BrowserViewModel) {
     }
 }
 
-internal data class SelectionCapabilities(
-    val entries: List<Entry>,
-    val resolved: Boolean,
-    val insideArchive: Boolean,
-    val canCopy: Boolean,
-    val canMove: Boolean,
-    val canShare: Boolean,
-    val canRename: Boolean,
-    val canDelete: Boolean,
-) {
-    val single: Entry? get() = entries.singleOrNull().takeIf { resolved }
-    val canOpenAs: Boolean get() = single != null && canShare
-}
-
-internal fun selectionCapabilities(state: BrowserState, viewModel: BrowserViewModel): SelectionCapabilities {
-    val entries = state.selectedEntries
-    val resolved = state.screen == Screen.BROWSER && entries.isNotEmpty() && entries.size == state.selected.size
-    val canCopy = resolved && entries.all { it.directory || Capability.READ in it.capabilities }
-    val canDelete = resolved && entries.all { Capability.DELETE in it.capabilities }
-    val canRenameHere = when {
-        state.view is View.VirtualFolder -> entries.size == 1
-        state.searchActive -> entries.size > 1
-        else -> true
-    }
-    return SelectionCapabilities(entries, resolved, viewModel.insideArchive(), canCopy,
-        canMove = canCopy && canDelete,
-        canShare = resolved && entries.all { !it.directory && Capability.READ in it.capabilities },
-        canRename = resolved && canRenameHere && entries.all { Capability.RENAME in it.capabilities },
-        canDelete = canDelete)
-}
-
 @Composable
 internal fun SelectionBar(
     state: BrowserState,
@@ -265,6 +234,15 @@ internal fun SelectionBar(
     val selection = selectionCapabilities(state, viewModel)
     val entries = selection.entries
     val sourceVault = selection.sourceVault
+    if (dialogs.lockboxTags) selection.single?.let { entry ->
+        LockboxTagsDialog(entry.ref, viewModel) { dialogs.lockboxTags = false }
+    }
+    if (sourceVault != null) dialogs.lockboxBatch?.let { selected ->
+        LockboxBatchDialog(sourceVault, viewModel, selected, null, dismiss = { dialogs.lockboxBatch = null }) {
+            dialogs.lockboxBatch = null
+            viewModel.clearSelection()
+        }
+    }
     if (dialogs.movingToVault && sourceVault != null) {
         var verify by remember(sourceVault) { mutableStateOf(state.preferences.verifyTransfers) }
         FolderDestinationChooser(viewModel, state.preferences.showHidden, onDismiss = { dialogs.movingToVault = false },

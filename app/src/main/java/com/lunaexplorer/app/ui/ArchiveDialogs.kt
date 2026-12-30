@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.model.ExtractPlan
+import com.lunaexplorer.app.model.canDeleteFiles
 import com.lunaexplorer.core.ArchiveEngine
 import com.lunaexplorer.core.ArchiveFormat
 import com.lunaexplorer.core.archiveFormatOf
@@ -49,7 +50,7 @@ fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, verifyByDefault: 
     var reveal by rememberSaveable { mutableStateOf(false) }
     var deleteAfter by rememberSaveable { mutableStateOf(false) }
     var verify by rememberSaveable { mutableStateOf(verifyByDefault) }
-    val canDelete = entries.all { Capability.DELETE in it.capabilities }
+    val canDelete = entries.canDeleteFiles
     val fileName = "${name.trim()}.${format.extension}"
     val singleFileOnly = (format == ArchiveFormat.GZIP || format == ArchiveFormat.XZ) &&
         entries.count { !it.directory } != entries.size

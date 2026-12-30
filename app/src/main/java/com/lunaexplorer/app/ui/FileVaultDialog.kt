@@ -20,10 +20,13 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.withResumed
+import com.lunaexplorer.app.model.lockboxWriteKey
+import com.lunaexplorer.app.model.lockboxWritesFor
 import com.lunaexplorer.app.storage.RememberedVault
 import com.lunaexplorer.app.storage.SavedFileVaultPassword
 import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.app.storage.VaultLoginStatus
+import com.lunaexplorer.app.storage.vaultPasswordBacking
 import com.lunaexplorer.core.Entry
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -31,23 +34,29 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal enum class FileVaultAction { CREATE, UNLOCK, CRYPTOMATOR_UNLOCK }
+internal enum class FileVaultAction { CREATE, UNLOCK, CRYPTOMATOR_UNLOCK, LOCKBOX_UNLOCK }
 
 @Composable
 internal fun FileVaultDialog(folder: Entry, viewModel: BrowserViewModel, existingOnly: Boolean = false,
-    cryptomator: Boolean? = null, remembered: Boolean = false, rememberedTitle: String? = null, dismiss: () -> Unit) {
+    kind: VaultKind? = null, remembered: Boolean = false, rememberedTitle: String? = null, dismiss: () -> Unit
+): Unit = key(folder.ref, kind, existingOnly, remembered) {
     ProtectDialogOverview(true)
-    var action by remember(folder.ref) { mutableStateOf<FileVaultAction?>(null) }
-    var status by remember(folder.ref) { mutableStateOf(VaultLoginStatus(remembered, title = rememberedTitle)) }
+    var detected by remember { mutableStateOf<LocalVaultFolder?>(null) }
+    val action = detected?.action
+    val formatKind = kind ?: detected?.kind ?: VaultKind.GOCRYPTFS
+    var status by remember { mutableStateOf(VaultLoginStatus(remembered, title = rememberedTitle)) }
     val saved = status.hasCredential
     val wasRemembered = status.remembered
-    var manualEntry by remember(folder.ref) { mutableStateOf(false) }
-    var rememberVault by remember(folder.ref) { mutableStateOf(remembered) }
-    var name by remember(folder.ref) { mutableStateOf("") }
-    var save by remember(folder.ref) { mutableStateOf(false) }
-    var password by remember(folder.ref) { mutableStateOf("") }
-    var confirmation by remember(folder.ref) { mutableStateOf("") }
-    var failure by remember(folder.ref) { mutableStateOf<String?>(null) }
+    var manualEntry by remember { mutableStateOf(false) }
+    var rememberVault by remember { mutableStateOf(remembered) }
+    var name by remember { mutableStateOf("") }
+    var save by remember { mutableStateOf(false) }
+    var password by remember { mutableStateOf("") }
+    var confirmation by remember { mutableStateOf("") }
+    var writable by remember { mutableStateOf(false) }
+    var creation by remember { mutableStateOf(LockboxCreation()) }
+    var checkpoint by remember(folder.ref) { mutableStateOf<com.lunaexplorer.core.Entry?>(null) }
+    var failure by remember { mutableStateOf<String?>(null) }
     var working by remember { mutableStateOf(false) }
     var authenticating by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
@@ -55,29 +64,33 @@ internal fun FileVaultDialog(folder: Entry, viewModel: BrowserViewModel, existin
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val close by rememberUpdatedState(dismiss)
 
-    LaunchedEffect(folder.ref, existingOnly, cryptomator) {
+    LaunchedEffect(Unit) {
         try {
             if (!remembered && viewModel.enterOpenFileVault(folder.ref)) {
                 close()
                 return@LaunchedEffect
             }
-            val available = requireNotNull(viewModel.fileVaultAction(folder.ref)) { "Choose a vault or an empty folder" }
-            require(!existingOnly || available != FileVaultAction.CREATE) { "Vault configuration missing" }
-            require(available == FileVaultAction.CREATE || cryptomator == null ||
-                cryptomator == (available == FileVaultAction.CRYPTOMATOR_UNLOCK)) { "Vault format changed" }
+            val available = viewModel.inspectLocalVaultFolder(folder.ref)
+            require(available.action != null) { "Choose a vault or an empty folder" }
+            require(!existingOnly || available.action != FileVaultAction.CREATE) { "Vault configuration missing" }
+            val requested = kind ?: available.kind ?: VaultKind.GOCRYPTFS
+            require(available.selectableFor(requested, existingOnly)) { "Vault format changed" }
             val backing = viewModel.fileVaultBacking(folder.ref)
-            val kind = if (cryptomator == true || available == FileVaultAction.CRYPTOMATOR_UNLOCK) VaultKind.CRYPTOMATOR else VaultKind.GOCRYPTFS
-            status = withContext(Dispatchers.IO) {
-                val id = RememberedVault.localId(kind, backing.canonicalPath)
-                val hasPassword = viewModel.fileVaultPasswords.hasSaved(backing)
-                if (remembered) VaultLoginStatus(true, hasPassword, rememberedTitle)
-                else viewModel.rememberedVaults.loginStatus(id, hasPassword)
+            val (login, locationId) = withContext(Dispatchers.IO) {
+                val location = backing.vaultPasswordBacking(requested)
+                val id = RememberedVault.localId(requested, location.path)
+                val hasPassword = viewModel.fileVaultPasswords.hasSaved(location, requested)
+                val login = if (remembered) VaultLoginStatus(true, hasPassword, rememberedTitle)
+                    else viewModel.rememberedVaults.loginStatus(id, hasPassword)
+                login to id
             }
+            status = login
+            writable = available.action == FileVaultAction.LOCKBOX_UNLOCK &&
+                viewModel.state.value.preferences.lockboxWritesFor(requested.lockboxWriteKey(locationId))
             rememberVault = status.remembered
-            action = available
+            detected = available
         } catch (error: Exception) { ensureActive(); failure = error.message ?: "Could not read folder" }
     }
-    val isCryptomator = cryptomator ?: (action == FileVaultAction.CRYPTOMATOR_UNLOCK)
     suspend fun authenticateForVault(): Boolean {
         check(viewModel.vault.canLock()) { "Set a screen lock on this device first" }
         authenticating = true
@@ -102,25 +115,28 @@ internal fun FileVaultDialog(folder: Entry, viewModel: BrowserViewModel, existin
                     val pass = if (useSaved) {
                         val backing = viewModel.fileVaultBacking(folder.ref)
                         withContext(Dispatchers.IO) {
-                            val kind = if (isCryptomator) VaultKind.CRYPTOMATOR else VaultKind.GOCRYPTFS
-                            viewModel.rememberedVaults.readLocalPassword(RememberedVault.localId(kind, backing.canonicalPath)).also { credential = it }.password
+                            val id = RememberedVault.localId(formatKind, backing.vaultPasswordBacking(formatKind).path)
+                            viewModel.rememberedVaults.readLocalPassword(id).also { credential = it }.password
                         }
                     } else requireNotNull(typed)
                     val accept = credential?.let { it::matchesConfig }
-                    viewModel.openFileVault(folder.ref, pass.copyOf(), create, isCryptomator, accept, verifyExisting = true,
-                        rememberedTitle = status.title.takeIf { rememberVault }) { dir, mount ->
-                        val kind = if (isCryptomator) VaultKind.CRYPTOMATOR else VaultKind.GOCRYPTFS
+                    viewModel.openFileVault(folder.ref, pass.copyOf(), create, formatKind, accept, verifyExisting = true,
+                        rememberedTitle = status.title.takeIf { rememberVault }, writable = create || writable,
+                        cipher = creation.cipher.code, checkpoint = checkpoint) { dir, mount ->
                         if (savePassword || saveRemembered) viewModel.rememberAfterUnlock(authenticate) {
                             viewModel.withMountedVaultConfig(mount) { config ->
                                 val title = name.ifEmpty { folder.name.ifEmpty { dir.path } }
-                                val location = RememberedVault(kind, title, RememberedVault.digest(config), path = dir.canonicalPath)
+                                val location = RememberedVault(formatKind, title, RememberedVault.digest(config),
+                                    path = dir.vaultPasswordBacking(formatKind).path)
                                 if (savePassword) viewModel.rememberedVaults.enroll(location) {
-                                    viewModel.fileVaultPasswords.save(dir, config, pass)
+                                    viewModel.fileVaultPasswords.save(dir, config, pass, formatKind)
                                 } else viewModel.rememberedVaults.enroll(location)
                             }
                         }
                         if (forgetRemembered) viewModel.rememberAfterUnlock(authenticate) {
-                            val id = withContext(Dispatchers.IO) { RememberedVault.localId(kind, dir.canonicalPath) }
+                            val id = withContext(Dispatchers.IO) {
+                                RememberedVault.localId(formatKind, dir.vaultPasswordBacking(formatKind).path)
+                            }
                             viewModel.forgetRememberedVault(id)
                         }
                     }
@@ -136,16 +152,16 @@ internal fun FileVaultDialog(folder: Entry, viewModel: BrowserViewModel, existin
     val creating = action == FileVaultAction.CREATE
     val offerSaved = saved && rememberVault && !creating
     val useSaved = offerSaved && !manualEntry
-    val format = if (isCryptomator) "Cryptomator" else "gocryptfs"
+    val format = formatKind.formatName
     fun forgetPassword() {
         working = true
         scope.launch {
             try {
                 if (!authenticateForVault()) return@launch
                 val dir = viewModel.fileVaultBacking(folder.ref)
-                val kind = if (isCryptomator) VaultKind.CRYPTOMATOR else VaultKind.GOCRYPTFS
                 withContext(Dispatchers.IO) {
-                    viewModel.rememberedVaults.forgetCredential(RememberedVault.localId(kind, dir.canonicalPath))
+                    val id = RememberedVault.localId(formatKind, dir.vaultPasswordBacking(formatKind).path)
+                    viewModel.rememberedVaults.forgetCredential(id)
                 }
                 status = status.copy(hasCredential = false); save = false; failure = null
             } catch (error: Exception) {
@@ -160,7 +176,12 @@ internal fun FileVaultDialog(folder: Entry, viewModel: BrowserViewModel, existin
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Icon(Icons.Outlined.Lock, null, tint = MaterialTheme.colorScheme.primary)
                 Column(Modifier.weight(1f)) {
-                    Text(if (creating) "Create $format vault" else "Open $format vault", style = MaterialTheme.typography.titleLarge)
+                    val title = when {
+                        action == null && kind == null -> "Open vault"
+                        creating -> "Create $format vault"
+                        else -> "Open $format vault"
+                    }
+                    Text(title, style = MaterialTheme.typography.titleLarge)
                     Text(folder.name, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
@@ -179,6 +200,12 @@ internal fun FileVaultDialog(folder: Entry, viewModel: BrowserViewModel, existin
                         modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = !working,
                         visualTransformation = PasswordVisualTransformation(),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                    if (formatKind == VaultKind.LOCKBOX_LOCAL && creating) {
+                        LockboxCreationFields(creation, !working) { creation = it }
+                    }
+                    if (formatKind == VaultKind.LOCKBOX_LOCAL && !creating) {
+                        LockboxCheckpointPicker(viewModel, checkpoint, !working) { checkpoint = it }
+                    }
                     if (offerSaved) {
                         OutlinedButton(enabled = !working, onClick = {
                             if (useSaved) { manualEntry = true; failure = null } else open(useSaved = true)
@@ -190,6 +217,9 @@ internal fun FileVaultDialog(folder: Entry, viewModel: BrowserViewModel, existin
                     }
                     Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHighest) {
                         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                            if (formatKind == VaultKind.LOCKBOX_LOCAL && !creating) {
+                                SwitchRow("Allow writes for this session", writable) { if (!working) writable = it }
+                            }
                             SwitchRow("Remember vault", rememberVault) {
                                 if (!working) { rememberVault = it; if (!it) save = false }
                             }

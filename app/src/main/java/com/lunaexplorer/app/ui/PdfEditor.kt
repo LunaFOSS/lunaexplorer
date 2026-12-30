@@ -156,26 +156,15 @@ internal fun PdfEditor(
     SystemBars(shown = !fullScreen || draft != null || colorTarget != null)
     KeepPdfPageSizeWhileTyping(draft != null || colorTarget != null)
     val baseName = entry.name.takeIf { it.endsWith(".pdf", ignoreCase = true) }?.dropLast(4) ?: entry.name
-    val operationStatus = pending?.let { current -> browser.operations.firstOrNull { it.id == current.operationId }?.status }
-    LaunchedEffect(operationStatus) {
+    val operationStatus = saveStatus(pending?.let { current -> browser.operations.firstOrNull { it.id == current.operationId }?.status })
+    LaunchedEffect(operationStatus, pending?.operationId) {
         val finished = pending ?: return@LaunchedEffect
-        when (operationStatus) {
-            null, "QUEUED", "RUNNING" -> Unit
-            "SUCCEEDED" -> {
-                if (finished.request.countsAsSave) saved = finished.snapshot
-                pending = null
-                if (finished.request.replace) onClose(true)
-            }
-            else -> {
-                pending = null
-                warning = when (operationStatus) {
-                    "CONFLICT" -> "PDF save conflict"
-                    "INTERRUPTED" -> "Save interrupted"
-                    "CANCELLED" -> "Save cancelled"
-                    else -> "Could not save the PDF"
-                }
-            }
-        }
+        if (operationStatus.waiting) return@LaunchedEffect
+        pending = null
+        if (operationStatus.saved) {
+            if (finished.request.countsAsSave) saved = finished.snapshot
+            if (finished.request.replace) onClose(true)
+        } else warning = operationStatus.pdfMessage()
     }
 
     fun clearDraft() {

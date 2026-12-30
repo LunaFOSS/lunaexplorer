@@ -19,6 +19,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import com.lunaexplorer.app.storage.lockbox.LockboxStorageProvider
 import com.lunaexplorer.core.*
 import kotlin.math.round
 import com.lunaexplorer.app.model.*
@@ -86,6 +87,7 @@ internal fun RenameDialog(
     onRemember: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     options: (@Composable () -> Unit)? = null,
+    taggedImport: Boolean = false,
     onConfirm: (String) -> Unit,
 ) {
     val (initialBase, initialExtension) = remember(stateKey) { splitExtension(original, directory) }
@@ -94,7 +96,11 @@ internal fun RenameDialog(
     var text by rememberSaveable(stateKey) { mutableStateOf(if (include) original else initialBase) }
     var suffix by rememberSaveable(stateKey) { mutableStateOf(if (include) "" else initialExtension) }
     val name = if (suffix.isEmpty()) text else "$text.$suffix"
-    val error = remember(name) { runCatching { validateName(name) }.exceptionOrNull()?.message }
+    val error = remember(name, taggedImport) {
+        runCatching {
+            if (taggedImport) LockboxStorageProvider.validateComponent(name) else validateName(name)
+        }.exceptionOrNull()?.message
+    }
 
     fun setInclude(on: Boolean) {
         if (on == include) return
@@ -135,8 +141,9 @@ internal fun RenameDialog(
             }
         },
         confirmButton = {
+            val entered = if (taggedImport) text.isNotEmpty() else text.isNotBlank()
             TextButton(onClick = { onConfirm(name) },
-                enabled = error == null && text.isNotBlank() && name != original) { Text("Rename") }
+                enabled = error == null && entered && name != original) { Text("Rename") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
@@ -155,10 +162,10 @@ internal fun VaultOperationDialog(prompt: BrowserOperations.VaultPrompt, state: 
     LaunchedEffect(prompt) {
         eligible = prompt.importOptions && operations.canOverwriteFiles(request.sources)
     }
-    val incoming = request.destination?.isVaultEntry == true
-    val transferWarning = request.crossesVault && !state.session.skipVaultTransferWarning
+    val transfer = request.vaultTransfer
+    val warning = transfer.warning(state.session.skipVaultTransferWarning)
     val deleteWarning = request.deletesVaultItems && !state.session.skipVaultDeleteWarning
-    val offerVerification = request.crossesVault && request.verify == null
+    val offerVerification = transfer != null && request.verify == null
     var verify by remember(prompt) { mutableStateOf(state.preferences.verifyTransfers) }
     var move by remember(prompt) {
         mutableStateOf(if (prompt.chooseImportMode) prompt.importOptions && state.preferences.moveOnVaultImport
@@ -170,9 +177,7 @@ internal fun VaultOperationDialog(prompt: BrowserOperations.VaultPrompt, state: 
     var skipTransfer by remember(prompt) { mutableStateOf(false) }
     var skipDelete by remember(prompt) { mutableStateOf(false) }
     val title = when {
-        transferWarning && incoming && request.sources.any { it.isVaultEntry } -> "Transfer between vaults?"
-        transferWarning && incoming -> "Transfer into vault?"
-        transferWarning -> "Transfer out of vault?"
+        warning != null -> warning
         deleteWarning -> "Delete vault items?"
         prompt.chooseImportMode -> "Import into vault?"
         else -> "Original files"
@@ -181,8 +186,9 @@ internal fun VaultOperationDialog(prompt: BrowserOperations.VaultPrompt, state: 
         title = { Text(title) },
         text = {
             Column(Modifier.fastVerticalScroll(rememberScrollState())) {
-                if (transferWarning && !incoming) Text("The destination will receive decrypted files.")
+                if (warning != null && transfer == VaultTransfer.OUT) Text("The destination will receive decrypted files.")
                 if (deleteWarning) Text("Vault items bypass the recycle bin and are deleted permanently.")
+                if (request.taggedImport) Text("Copy with tags. Originals stay in place.")
                 if (prompt.chooseImportMode && prompt.importOptions) {
                     ChoiceRow("Copy", !move) { move = false }
                     ChoiceRow("Move", move) { move = true }
@@ -194,7 +200,7 @@ internal fun VaultOperationDialog(prompt: BrowserOperations.VaultPrompt, state: 
                     OverwriteLimit()
                 }
                 if (offerVerification) SwitchRow("Verify (SHA-256)", verify) { verify = it }
-                if (transferWarning) SwitchRow("Skip transfer warnings this session", skipTransfer) { skipTransfer = it }
+                if (warning != null) SwitchRow("Skip transfer warnings this session", skipTransfer) { skipTransfer = it }
                 if (deleteWarning) SwitchRow("Skip vault deletion warnings this session", skipDelete) { skipDelete = it }
             }
         },

@@ -103,7 +103,7 @@ class FolderDestinationChooserTest {
             assertTrue(arrived.await(5, TimeUnit.SECONDS))
             compose.setContent {
                 MaterialTheme {
-                    VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) {}
+                    VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) { _, _ -> }
                 }
             }
             choose("Harness")
@@ -131,7 +131,7 @@ class FolderDestinationChooserTest {
         val loader = harness.viewModel.thumbnails
         compose.setContent {
             MaterialTheme {
-                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) {}
+                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) { _, _ -> }
             }
         }
         choose("Harness")
@@ -155,7 +155,7 @@ class FolderDestinationChooserTest {
             val preferences = harness.viewModel.state.collectAsState().value.preferences
             CompositionLocalProvider(LocalThumbnails provides harness.viewModel.thumbnails.takeIf { preferences.thumbnails }) {
                 MaterialTheme {
-                    VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) {}
+                    VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) { _, _ -> }
                 }
             }
         }
@@ -193,7 +193,7 @@ class FolderDestinationChooserTest {
         var chosen = emptyList<Entry>()
         compose.setContent {
             MaterialTheme {
-                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) { chosen = it }
+                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) { files, _ -> chosen = files }
             }
         }
         choose("Read-only source")
@@ -212,7 +212,7 @@ class FolderDestinationChooserTest {
         compose.setContent {
             MaterialTheme {
                 VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"),
-                    onDismiss = {}) { chosen = it }
+                    onDismiss = {}) { files, _ -> chosen = files }
             }
         }
         choose("Harness")
@@ -221,12 +221,91 @@ class FolderDestinationChooserTest {
         compose.onNodeWithContentDescription("Up").performClick()
         compose.waitUntil(5_000) { compose.onAllNodesWithContentDescription("Select Clips").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithContentDescription("Select Clips").performClick()
+        compose.onNodeWithText("Tag manifest…").assertDoesNotExist()
         choose("Clips")
         compose.waitUntil(5_000) { compose.onAllNodesWithText("clip.txt").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("clip.txt").assertIsOn()
         choose("Import (1)")
         assertEquals(listOf("Clips"), chosen.map { it.name })
         assertTrue(chosen.single().directory)
+    }
+
+    @Test fun `Lockbox manifest stays separate from the single source folder and can be changed or removed`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        File(harness.directory, "tags.jsonl").writeText("")
+        File(harness.directory, "other.jsonl").writeText("")
+        var imported = emptyList<Entry>()
+        var attached: Entry? = null
+        compose.setContent {
+            MaterialTheme {
+                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"),
+                    onDismiss = {}, allowTagManifest = true) { files, manifest ->
+                    imported = files
+                    attached = manifest
+                }
+            }
+        }
+        choose("Harness")
+        choose("tags.jsonl")
+        compose.onNodeWithText("Tag manifest…").assertDoesNotExist()
+        choose("tags.jsonl")
+        compose.onNodeWithContentDescription("Select Clips").performClick()
+        choose("Tag manifest…")
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("tags.jsonl").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Clips").assertDoesNotExist()
+        choose("tags.jsonl")
+        compose.onNodeWithContentDescription("Select all").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Remove tag manifest").performClick()
+        compose.onNodeWithContentDescription("Select all").assertIsEnabled()
+        choose("Tag manifest…")
+        choose("tags.jsonl")
+        compose.onNodeWithContentDescription("Change tag manifest").performClick()
+        choose("Cancel")
+        compose.onNodeWithText("Tag manifest · tags.jsonl").assertExists()
+        compose.onNodeWithContentDescription("Change tag manifest").performClick()
+        choose("other.jsonl")
+        choose("Import (1)")
+        assertEquals(listOf("Clips"), imported.map { it.name })
+        assertEquals("other.jsonl", attached?.name)
+    }
+
+    @Test fun `a save destination can be unlocked in place and requires a successful retry`() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val vault = harness.viewModel.vault
+        assertTrue(vault.setLocked(true))
+        vault.close()
+        harness.vaultKeys.personPresent = false
+        val remote = MemoryStorageProvider("remote-save")
+        harness.graph.providers.register(object : StorageProvider by remote {
+            override val features = setOf(Feature.NETWORK)
+            override suspend fun roots() = listOf(StorageRoot(remote.root, "Save server", kind = RootKind.NETWORK))
+            override fun list(parent: NodeRef, complete: Boolean) = flow {
+                if (!vault.isOpen) throw StorageException(StorageError.AUTH, "Credentials are locked")
+                emitAll(remote.list(parent, complete))
+            }
+        })
+        harness.viewModel.refreshAccess()
+        assertTrue(harness.awaitUntil { harness.state.roots.any { it.ref == remote.root } })
+        var unlock: ((Boolean) -> Unit)? = null
+        compose.setContent {
+            CompositionLocalProvider(LocalUnlockCredentialVault provides { unlock = it }) {
+                MaterialTheme {
+                    FolderDestinationChooser(harness.viewModel, false, onDismiss = {}) { entry, path ->
+                        chosen = entry to path
+                    }
+                }
+            }
+        }
+        choose("Save server")
+        choose("Unlock")
+        compose.onNodeWithText("Choose this folder").assertIsNotEnabled()
+        compose.runOnIdle {
+            harness.vaultKeys.personPresent = true
+            requireNotNull(unlock)(true)
+        }
+        compose.waitUntil(5_000) { compose.onAllNodesWithText("No folders in here").fetchSemanticsNodes().isNotEmpty() }
+        choose("Choose this folder")
+        assertEquals(remote.root, chosen?.first?.ref)
     }
 
     @Test fun `import unlocks a network folder in place and keeps prior selections`() {
@@ -254,8 +333,8 @@ class FolderDestinationChooserTest {
         compose.setContent {
             CompositionLocalProvider(LocalUnlockCredentialVault provides { unlock = it }) {
                 MaterialTheme {
-                    VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) {
-                        imported = it
+                    VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) { files, _ ->
+                        imported = files
                     }
                 }
             }
@@ -304,7 +383,7 @@ class FolderDestinationChooserTest {
         compose.setContent {
             MaterialTheme {
                 VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"),
-                    onDismiss = {}) { chosen = it }
+                    onDismiss = {}) { files, _ -> chosen = files }
             }
         }
         choose("Bulk source")
@@ -335,7 +414,7 @@ class FolderDestinationChooserTest {
         assertTrue(harness.awaitUntil { harness.state.roots.any { it.ref.provider == source.id } })
         compose.setContent {
             CompositionLocalProvider(LocalThumbnails provides harness.viewModel.thumbnails) {
-                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) {}
+                VaultImportChooser(harness.viewModel, false, NodeRef("vault-destination", "folder"), onDismiss = {}) { _, _ -> }
             }
         }
         choose("Scanned documents")

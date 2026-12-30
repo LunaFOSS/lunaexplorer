@@ -23,6 +23,7 @@ import androidx.compose.ui.unit.dp
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.flow.first
 import com.lunaexplorer.app.model.*
+import com.lunaexplorer.app.storage.VaultKind
 
 @Composable
 internal fun PathBar(
@@ -44,9 +45,9 @@ internal fun PathBar(
     selectionMenu: (@Composable (dismiss: () -> Unit) -> Unit)? = null,
     pickingFiles: Boolean = false,
 ) {
-    var vaultFolder by remember { mutableStateOf<Pair<Entry, Boolean>?>(null) }
-    vaultFolder?.let { (entry, cryptomator) ->
-        FileVaultDialog(entry, viewModel, cryptomator = cryptomator) { vaultFolder = null }
+    var vaultFolder by remember { mutableStateOf<Pair<Entry, VaultKind>?>(null) }
+    vaultFolder?.let { (entry, kind) ->
+        FileVaultDialog(entry, viewModel, kind = kind) { vaultFolder = null }
     }
     var configId by remember { mutableStateOf<String?>(null) }
     configId?.let { VaultConfigDialog(it, viewModel) { configId = null } }
@@ -62,13 +63,45 @@ internal fun PathBar(
     val virtual = (state.view as? View.VirtualFolder)?.takeIf { browsing }
     val volume = if (virtual != null) null else search?.root ?: state.location?.ref
     val vault = volume?.takeIf { browsing && category == null && it.isVaultEntry }
+    var lockboxPage by remember(state.activeTabId, vault) { mutableStateOf<LockboxPage?>(null) }
+    if (vault != null) when (lockboxPage) {
+        LockboxPage.DETAILS -> LockboxDetailsDialog(vault.provider, viewModel,
+            browseTags = { lockboxPage = LockboxPage.DETAIL_TAGS }) { lockboxPage = null }
+        LockboxPage.IMPORT_TAGS -> LockboxImportDialog(vault, viewModel, state.preferences.showHidden,
+            onDismiss = { lockboxPage = null })
+        LockboxPage.EXPORT_TAGS -> LockboxExportTagsDialog(vault.provider, viewModel, state.preferences.showHidden) {
+            lockboxPage = null
+        }
+        LockboxPage.DETAIL_TAGS -> LockboxSearchDialog(vault.provider, viewModel, startWithTags = true,
+            onReveal = { lockboxPage = null }) { lockboxPage = LockboxPage.DETAILS }
+        LockboxPage.SEARCH, LockboxPage.TAGS ->
+            LockboxSearchDialog(vault.provider, viewModel, startWithTags = lockboxPage == LockboxPage.TAGS) { lockboxPage = null }
+        null -> Unit
+    }
     val selection = if (browsing && selectionMenu != null) state.selected else emptySet()
     var pathMenu by remember(state.activeTabId, state.screen, state.location?.ref, search?.filter, category, virtual?.id) { mutableStateOf(false) }
-    var importing by remember(vault, folder) { mutableStateOf(false) }
+    var importing by remember(state.activeTabId, vault, folder) { mutableStateOf(false) }
     if (importing && vault != null && folder) {
-        VaultImportChooser(viewModel, state.preferences.showHidden, vault, onDismiss = { importing = false }) { files ->
-            importing = false
-            viewModel.operations.importIntoVault(vault, files)
+        val unlocked by viewModel.unlockedFileVaults.collectAsState()
+        var source by remember(vault) { mutableStateOf<Entry?>(null) }
+        var attachment by remember(vault) { mutableStateOf<Entry?>(null) }
+        if (vault.provider !in unlocked) LaunchedEffect(vault) { importing = false }
+        else {
+            VaultImportChooser(viewModel, state.preferences.showHidden, vault, onDismiss = { importing = false },
+                allowTagManifest = viewModel.canSetLockboxTags(vault.provider),
+                onTagOptions = { source = it; attachment = null }) { files, manifest ->
+                if (manifest != null) {
+                    source = files.single()
+                    attachment = manifest
+                } else {
+                    importing = false
+                    viewModel.operations.importIntoVault(vault, files)
+                }
+            }
+            source?.let { entry ->
+                LockboxImportDialog(vault, viewModel, state.preferences.showHidden, entry, attachment,
+                    onDismiss = { source = null }, onImport = { importing = false })
+            }
         }
     }
     val crumbs = state.location?.crumbs.orEmpty()
@@ -195,11 +228,16 @@ internal fun PathBar(
                 Box {
                     ToolIcon(Icons.Outlined.MoreVert, label, onClick = { menu = true })
                     val dismiss = { menu = false }
-                    FastDropdownMenu(expanded = menu, onDismissRequest = dismiss) {
+                    if (menu) FastDropdownMenu(expanded = true, onDismissRequest = dismiss) {
+                        val lockable = vault?.takeUnless { pickingFiles }
+                        if (lockable != null) PathMenuItem(PathMenuAction(ExplorerAction.LOCK_VAULT) {
+                            viewModel.lockFileVaults(lockable.provider)
+                        }, dismiss)
                         if (selection.isNotEmpty()) {
                             selectionMenu?.invoke(dismiss)
                         } else {
-                            val menuActions = state.preferences.explorerMenus.actions(ExplorerSurface.LOCATION_MENU)
+                            val menus = state.preferences.explorerMenus
+                            val menuActions = menus.actions(ExplorerSurface.LOCATION_MENU)
                             val configured = if (!pickingFiles) menuActions else menuActions.filter { it in filePickerPathActions }
                             val directory = state.directory.takeIf { folder && it?.ref == volume }
                             val vaultBookmark = volume?.takeIf { it.isVaultEntry }?.let(viewModel.bookmarks::vaultProposal)
@@ -238,8 +276,13 @@ internal fun PathBar(
                                 if (browsing && tab != null && tab.index < tab.history.lastIndex) {
                                     add(PathMenuAction(ExplorerAction.FORWARD, onClick = viewModel::forward))
                                 }
-                                if (folder || !browsing) add(PathMenuAction(ExplorerAction.BOOKMARK,
-                                    label = if (state.proposesVaultRoot && vaultBookmark != null) "Bookmark vault" else "Bookmark", onClick = onAddBookmarkPath))
+                                if (folder || !browsing) {
+                                    val rootBookmark = state.proposesVaultRoot && vaultBookmark != null
+                                    val legacy = ExplorerSurface.LOCATION_MENU in menus.layouts
+                                    val action = if (rootBookmark && !legacy) ExplorerAction.BOOKMARK_VAULT else ExplorerAction.BOOKMARK
+                                    add(PathMenuAction(action, label = if (rootBookmark) "Bookmark vault" else "Bookmark",
+                                        onClick = onAddBookmarkPath))
+                                }
                                 if (folder && !path.isNullOrBlank() && viewModel.canPinShortcut()) {
                                     add(PathMenuAction(ExplorerAction.PIN_HOME, onClick = viewModel::pinCurrentFolder))
                                 }
@@ -274,8 +317,18 @@ internal fun PathBar(
                                 val exceptions by viewModel.vaultScreenshotExceptions.collectAsState()
                                 val allowed = vault.provider in exceptions
                                 buildList {
+                                    val lockbox = viewModel.isLockbox(vault.provider)
+                                    if (lockbox) {
+                                        add(PathMenuAction(ExplorerAction.SEARCH_LOCKBOX_TAGS) { lockboxPage = LockboxPage.SEARCH })
+                                        if (canCreate && viewModel.canSetLockboxTags(vault.provider)) {
+                                            add(PathMenuAction(ExplorerAction.IMPORT_LOCKBOX_TAGS) { lockboxPage = LockboxPage.IMPORT_TAGS })
+                                        }
+                                        add(PathMenuAction(ExplorerAction.EXPORT_LOCKBOX_TAGS) { lockboxPage = LockboxPage.EXPORT_TAGS })
+                                    }
                                     add(PathMenuAction(ExplorerAction.VAULT_THUMBNAILS) { thumbnailVault = vault.provider })
-                                    if (viewModel.hasLunaCryptDetails(vault.provider)) {
+                                    if (lockbox) {
+                                        add(PathMenuAction(ExplorerAction.VAULT_CONFIG, label = "Vault details") { lockboxPage = LockboxPage.DETAILS })
+                                    } else if (viewModel.hasLunaCryptDetails(vault.provider)) {
                                         add(PathMenuAction(ExplorerAction.VAULT_CONFIG, label = "Vault details") { detailsId = vault.provider })
                                     } else if (viewModel.fileVaultConfigName(vault.provider) != null) {
                                         add(PathMenuAction(ExplorerAction.VAULT_CONFIG) { configId = vault.provider })
@@ -285,19 +338,17 @@ internal fun PathBar(
                                         viewModel.allowVaultScreenshots(vault.provider, !allowed)
                                     })
                                     if (!state.proposesVaultRoot && vaultBookmark != null) add(PathMenuAction(ExplorerAction.BOOKMARK_VAULT) { viewModel.showOverlay(Overlay.AddBookmark(vaultBookmark)) })
-                                    add(PathMenuAction(ExplorerAction.LOCK_VAULT) { viewModel.lockFileVaults(vault.provider) })
                                 }
-                            } else if (menu && directory != null && viewModel.isLocalFolder(directory.ref) &&
-                                (ExplorerAction.GOCRYPTFS_VAULT in configured || ExplorerAction.CRYPTOMATOR_VAULT in configured)) {
-                                val action by produceState<FileVaultAction?>(null, directory, state.refreshing) {
-                                    value = viewModel.fileVaultAction(directory.ref)
+                            } else if (menu && directory != null && !directory.link && viewModel.isLocalFolder(directory.ref) &&
+                                folderVaultActions.keys.any { it in configured }) {
+                                val detected by produceState<LocalVaultFolder?>(null, directory, state.refreshing) {
+                                    value = viewModel.inspectLocalVaultFolder(directory.ref)
                                 }
                                 buildList {
-                                    if ((!pickingFiles && action == FileVaultAction.CREATE) || action == FileVaultAction.UNLOCK) {
-                                        add(PathMenuAction(ExplorerAction.GOCRYPTFS_VAULT) { vaultFolder = directory to false })
-                                    }
-                                    if ((!pickingFiles && action == FileVaultAction.CREATE) || action == FileVaultAction.CRYPTOMATOR_UNLOCK) {
-                                        add(PathMenuAction(ExplorerAction.CRYPTOMATOR_VAULT) { vaultFolder = directory to true })
+                                    for ((action, kind) in folderVaultActions) {
+                                        if (detected?.selectableFor(kind, existingOnly = pickingFiles) == true) {
+                                            add(PathMenuAction(action) { vaultFolder = directory to kind })
+                                        }
                                     }
                                 }
                             } else emptyList()
@@ -307,8 +358,12 @@ internal fun PathBar(
                                     HorizontalDivider()
                                 }
                             }
-                            PathMenuGroups(listOf(create, listing, navigation, tools, vaultActions), configured, dismiss,
-                                showEmpty = pickingFiles || virtual == null)
+                            val available = (create + listing + navigation + tools + vaultActions).associateBy { it.id }
+                            val visible = available.filterKeys { it in configured }
+                            if (visible.isEmpty() && lockable == null && (pickingFiles || virtual == null)) {
+                                DropdownMenuItem(text = { Text("No actions here") }, enabled = false, onClick = {})
+                            }
+                            ExplorerPopupSections(menus, ExplorerSurface.LOCATION_MENU, visible) { PathMenuItem(it, dismiss) }
                         }
                     }
                     if (procedureFolder != null && choosingProcedure) {
@@ -334,14 +389,38 @@ internal fun PathBar(
                 }
             }
         }
+        if (!pickingFiles && vault != null && viewModel.isLockbox(vault.provider)) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f).fastHorizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    FilledTonalButton(onClick = { lockboxPage = LockboxPage.SEARCH }) {
+                        Icon(Icons.Outlined.Search, null, Modifier.size(18.dp))
+                        Text("Search tags", Modifier.padding(start = 6.dp))
+                    }
+                    TextButton(onClick = { lockboxPage = LockboxPage.TAGS }) {
+                        Icon(ExplorerAction.LOCKBOX_TAGS.actionIcon, null, Modifier.size(18.dp))
+                        Text("Tag list", Modifier.padding(start = 6.dp))
+                    }
+                }
+                ToolIcon(Icons.Outlined.Info, "Vault details") { lockboxPage = LockboxPage.DETAILS }
+            }
+        }
         if (vault != null) VaultScreenshotStatus(vault.provider, Modifier.fillMaxWidth())
     }
 }
 
+private val folderVaultActions = mapOf(
+    ExplorerAction.GOCRYPTFS_VAULT to VaultKind.GOCRYPTFS,
+    ExplorerAction.CRYPTOMATOR_VAULT to VaultKind.CRYPTOMATOR,
+    ExplorerAction.LOCKBOX_VAULT to VaultKind.LOCKBOX_LOCAL,
+)
+
 private val filePickerPathActions = setOf(
     ExplorerAction.FILTER, ExplorerAction.VIEW_SORT, ExplorerAction.HIDDEN_FILES, ExplorerAction.REFRESH,
-    ExplorerAction.FORWARD, ExplorerAction.NEW_TAB, ExplorerAction.GOCRYPTFS_VAULT, ExplorerAction.CRYPTOMATOR_VAULT,
-)
+    ExplorerAction.FORWARD, ExplorerAction.NEW_TAB,
+) + folderVaultActions.keys
+
+private enum class LockboxPage { DETAILS, DETAIL_TAGS, SEARCH, TAGS, IMPORT_TAGS, EXPORT_TAGS }
 
 private data class PathMenuAction(
     val id: ExplorerAction,
@@ -351,23 +430,12 @@ private data class PathMenuAction(
 )
 
 @Composable
-private fun PathMenuGroups(groups: List<List<PathMenuAction>>, configured: List<ExplorerAction>, dismiss: () -> Unit,
-    showEmpty: Boolean) {
-    val available = groups.flatMapIndexed { index, group -> group.map { it.id to (index to it) } }.toMap()
-    val visible = configured.mapNotNull(available::get)
-    if (visible.isEmpty() && showEmpty) {
-        DropdownMenuItem(text = { Text("No actions here") }, enabled = false, onClick = {})
-    }
-    var previousGroup = -1
-    for ((group, action) in visible) {
-        if (previousGroup >= 0 && group != previousGroup) HorizontalDivider()
-        previousGroup = group
-        DropdownMenuItem(text = { Text(action.label) }, leadingIcon = { Icon(action.icon, null) },
-            trailingIcon = if (action.id == ExplorerAction.STORED_PROCEDURES) {
-                { Icon(Icons.Outlined.ChevronRight, null) }
-            } else null,
-            onClick = { dismiss(); action.onClick() })
-    }
+private fun PathMenuItem(action: PathMenuAction, dismiss: () -> Unit) {
+    DropdownMenuItem(text = { Text(action.label) }, leadingIcon = { Icon(action.icon, null) },
+        trailingIcon = if (action.id == ExplorerAction.STORED_PROCEDURES) {
+            { Icon(Icons.Outlined.ChevronRight, null) }
+        } else null,
+        onClick = { dismiss(); action.onClick() })
 }
 
 @Composable
@@ -384,10 +452,10 @@ internal fun TabsBar(state: BrowserState, viewModel: BrowserViewModel, pickingFi
                         virtual?.let { screenshots.virtualTitle(it, active && (state.view as? View.VirtualFolder)?.id == it.id) }
                             ?: screenshots.concealedTitle(tab.location, state.roots) ?: tab.location.title
                     }
-                    val droppable = !pickingFiles && tab.screen == Screen.BROWSER && tab.virtualFolderId == null
+                    val droppable = !pickingFiles && viewModel.canDropOnTab(tab)
                     var hovered by remember(tab.id) { mutableStateOf(false) }
                     val target = rememberDropTarget(onHover = { hovered = it }) { event ->
-                        if (event.localState == null && viewModel.tabShowsResults(tab.id)) false
+                        if (!droppable || !viewModel.canDropOnTab(tab)) false
                         else drops.drop(event, tab.location.ref, tab.location.title)
                     }
                     SpringLoad(hovered && !active) { viewModel.selectTab(tab.id) }

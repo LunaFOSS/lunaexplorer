@@ -31,6 +31,7 @@ class FolderComparisonUiTest : RobolectricBrowserUiTest() {
         awaitText("alpha-note.txt")
 
         openFolderActions()
+        compose.onNode(hasText("Tools") and hasAnyAncestor(isPopup())).performScrollTo().performClick()
         val compare = compose.onNode(hasText("Compare folders") and hasAnyAncestor(isPopup()))
         runCatching { compare.performScrollTo() }
         compare.performClick()

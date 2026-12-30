@@ -9,6 +9,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VaultScreenshotsTest {
+    @Test fun overlayReferencesProtectBothScreenshotsAndLockDismissal() {
+        val selected = Entry(second, "private", false)
+        for (overlay in listOf(
+            Overlay.Terminal(first, listOf(selected)),
+            Overlay.Terminal(second),
+            Overlay.VersionHistory(second, "private"),
+            Overlay.FileTags(listOf(selected)),
+            Overlay.Drop(emptyList(), second, "private"),
+            Overlay.CompareFolders(first, "one", second, "two"),
+        )) {
+            val state = BrowserState(overlay = overlay)
+            val policy = VaultScreenshots(allowed = first.provider)
+            assertTrue(policy.secureBrowser(state))
+            assertTrue(policy.protectRecents(state))
+            assertTrue(overlay.referencesFile { it.provider == second.provider })
+            assertFalse(overlay.referencesFile { it.provider == "unrelated" })
+        }
+    }
+
     private val first = NodeRef("vault-first", "a")
     private val second = NodeRef("vault-second", "b")
     private fun location(ref: NodeRef) = Location(listOf(Crumb(ref, "private folder")))

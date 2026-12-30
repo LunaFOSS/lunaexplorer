@@ -5,12 +5,12 @@ import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import com.lunaexplorer.app.model.BrowserState
-import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.View
 import com.lunaexplorer.app.model.VirtualFolder
+import com.lunaexplorer.app.model.referencesFile
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.isVaultEntry
@@ -58,29 +58,16 @@ internal data class VaultScreenshots(
             }
         }
         if (state.vaultShare?.any { blocks(it.ref) } == true || state.deleteCheck?.entries?.any { blocks(it.ref) } == true) return true
+        if (state.overlay.referencesFile(matches = ::blocks)) return true
         return when (val overlay = state.overlay) {
-            is Overlay.Viewer -> blocks(overlay.entry.ref)
-            is Overlay.Properties -> overlay.entries.any { blocks(it.ref) }
-            is Overlay.EditMediaMetadata -> overlay.entries.any { blocks(it.ref) }
-            is Overlay.ShareWithoutMetadata -> overlay.entries.any { blocks(it.ref) }
-            is Overlay.FileConversion -> blocks(overlay.entry.ref)
-            is Overlay.CompareFolders -> blocks(overlay.left) || blocks(overlay.right)
-            is Overlay.Terminal -> blocks(overlay.directory) || overlay.entries.any { blocks(it.ref) }
             Overlay.Queue -> state.operations.any { job ->
                 job.conflictVaults.any { it != allowed } || job.conflicts.any { blocks(it.ref) } ||
                     job.artifacts.any { it.provider in unlockedVaults && blocks(it) }
             }
             is Overlay.Overwrite -> overlay.inVault
-            is Overlay.Drop -> blocks(overlay.destination) || overlay.entries.any { blocks(it.ref) }
-            is Overlay.EditBookmark -> (overlay.bookmark.destination as? Destination.Place)?.location?.crumbs?.any { blocks(it.ref) } == true
-            is Overlay.AddBookmark -> (overlay.proposal.destination as? Destination.Place)?.location?.crumbs?.any { blocks(it.ref) } == true
             Overlay.VaultHub, is Overlay.ManageVaults, Overlay.CredentialSettings, is Overlay.OpenBookmarkedVault,
             is Overlay.OpenLocalVault, is Overlay.OpenLunaCryptVault, is Overlay.CreateLunaCryptVault,
             is Overlay.RemoteVaultLogin, is Overlay.ArchivePassword -> true
-            is Overlay.Package -> blocks(overlay.entry.ref)
-            is Overlay.Install -> blocks(overlay.entry.ref)
-            is Overlay.Manifest -> blocks(overlay.entry.ref)
-            is Overlay.Opening -> blocks(overlay.entry.ref)
             else -> false
         }
     }

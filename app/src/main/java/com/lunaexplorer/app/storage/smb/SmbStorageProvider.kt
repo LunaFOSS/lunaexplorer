@@ -24,6 +24,7 @@ import com.lunaexplorer.core.StorageConcurrency
 import com.lunaexplorer.core.StorageKind
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageRoot
+import com.lunaexplorer.core.mimeTypeForFileName
 import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.Dispatchers
@@ -36,7 +37,6 @@ import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.URLConnection
 import java.nio.channels.SeekableByteChannel
 import kotlin.coroutines.CoroutineContext
 
@@ -439,7 +439,7 @@ class SmbStorageProvider(
             directory = item.directory,
             size = if (item.directory) null else item.size,
             modified = item.modified,
-            mimeType = if (item.directory) "application/octet-stream" else mimeFor(item.name),
+            mimeType = if (item.directory) "application/octet-stream" else mimeTypeForFileName(item.name),
             capabilities = capabilities,
             hidden = item.hidden || item.name.startsWith("."),
             link = item.link,
@@ -448,9 +448,6 @@ class SmbStorageProvider(
     }
 
     private fun versionOf(item: SmbItem) = "${item.size}:${item.modified}"
-
-    private fun mimeFor(name: String): String =
-        URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream"
 
     private suspend fun <T> io(ref: NodeRef, what: String, block: (Place, SmbShare) -> T): T {
         val place = place(ref)

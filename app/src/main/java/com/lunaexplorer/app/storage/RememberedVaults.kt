@@ -12,7 +12,22 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 
 @Serializable
-enum class VaultKind { GOCRYPTFS, CRYPTOMATOR, WEBDAV, S3, LUNACRYPT }
+enum class VaultKind {
+    GOCRYPTFS, CRYPTOMATOR, WEBDAV, S3, LUNACRYPT, LOCKBOX_LOCAL, LOCKBOX_WEBDAV, LOCKBOX_SMB;
+
+    internal val lockbox get() = this == LOCKBOX_LOCAL || this == LOCKBOX_WEBDAV || this == LOCKBOX_SMB
+    internal val webDav get() = this == WEBDAV || this == LOCKBOX_WEBDAV
+    internal val remote get() = webDav || this == LOCKBOX_SMB || this == S3
+}
+
+internal fun VaultKind.remoteLocationId(endpoint: String, region: String, bucket: String, prefix: String, account: String) =
+    when (this) {
+        VaultKind.WEBDAV -> RemoteVaultConnection.WebDav(endpoint, account, "").locationId
+        VaultKind.S3 -> RemoteVaultConnection.S3.locationId(endpoint, region, bucket, prefix, account)
+        VaultKind.LOCKBOX_WEBDAV, VaultKind.LOCKBOX_SMB ->
+            RemoteVaultConnection.Lockbox(this, endpoint, account, "").locationId
+        else -> throw IllegalArgumentException("Expected a remote vault")
+    }
 
 @Serializable
 data class RememberedVault(
@@ -28,22 +43,17 @@ data class RememberedVault(
     val account: String = "",
 ) {
     val id: String get() = when (kind) {
-        VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT -> localId(kind, path)
-        VaultKind.WEBDAV, VaultKind.S3 -> remoteId
+        VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT, VaultKind.LOCKBOX_LOCAL -> localId(kind, path)
+        VaultKind.WEBDAV, VaultKind.S3, VaultKind.LOCKBOX_WEBDAV, VaultKind.LOCKBOX_SMB -> remoteId
     }
 
     fun matchesConfig(contents: ByteArray) = configDigest == digest(contents)
 
     internal val containerFile get() = kind == VaultKind.LUNACRYPT
-    internal val local get() = containerFile || kind == VaultKind.GOCRYPTFS || kind == VaultKind.CRYPTOMATOR
+    internal val local get() = !kind.remote
     internal val hasLocalPasswordIdentity get() = local && configDigest.isNotEmpty()
-    internal val localPasswordId get() = if (local) vaultPasswordId(path, containerFile) else null
-    internal val localPasswordFormat get() = when (kind) {
-        VaultKind.GOCRYPTFS -> GOCRYPTFS_PASSWORD_FORMAT
-        VaultKind.CRYPTOMATOR -> CRYPTOMATOR_PASSWORD_FORMAT
-        VaultKind.LUNACRYPT -> LUNACRYPT_PASSWORD_FORMAT
-        else -> null
-    }
+    internal val localPasswordId get() = if (local) vaultPasswordId(path, kind) else null
+    internal val localPasswordFormat get() = kind.localPasswordFormat
     internal val remoteBookmark get() = Destination.RemoteVault(remoteId, kind, endpoint, region, bucket, prefix)
     internal val defaultTitle get() = if (local) Destination.Vault(path, containerFile).defaultTitle else remoteBookmark.defaultTitle
     internal fun sameCredentialTarget(other: RememberedVault) = copy(title = other.title) == other
@@ -54,12 +64,16 @@ data class RememberedVault(
         if (!DIGEST.matches(configDigest) && !(containerFile && configDigest.isEmpty())) return false
         return try {
             when (kind) {
-                VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT -> File(path).isAbsolute && '\u0000' !in path &&
+                VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT, VaultKind.LOCKBOX_LOCAL -> File(path).isAbsolute && '\u0000' !in path &&
                     listOf(endpoint, region, bucket, prefix, remoteId, account).all(String::isEmpty)
                 VaultKind.WEBDAV -> {
                     val connection = RemoteVaultConnection.WebDav(endpoint, account, "")
                     ':' !in account && (account.isEmpty() || remoteId == connection.locationId) && DIGEST.matches(remoteId) && listOf(path, region, bucket, prefix).all(String::isEmpty)
                 }
+                VaultKind.LOCKBOX_WEBDAV, VaultKind.LOCKBOX_SMB ->
+                    listOf(path, region, bucket, prefix).all(String::isEmpty) &&
+                        (if (kind.webDav) ':' !in account else account.isNotEmpty()) &&
+                        remoteId == kind.remoteLocationId(endpoint, region, bucket, prefix, account)
                 VaultKind.S3 -> {
                     val id = RemoteVaultConnection.S3.locationId(endpoint, region, bucket, prefix, account)
                     (account.isEmpty() || remoteId == id) && DIGEST.matches(remoteId) && path.isEmpty()
@@ -74,7 +88,7 @@ data class RememberedVault(
         private val DIGEST = Regex("[a-f0-9]{64}")
         fun digest(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
         fun localId(kind: VaultKind, path: String): String {
-            require(kind == VaultKind.GOCRYPTFS || kind == VaultKind.CRYPTOMATOR || kind == VaultKind.LUNACRYPT)
+            require(!kind.remote)
             return digest(("${kind.name}\u0000" + path).encodeToByteArray())
         }
     }
@@ -166,7 +180,7 @@ internal class RememberedVaults(file: File, keys: VaultKeys,
         if (!changed && saveCredential == null) { write(next); return next }
         val priorCatalog = catalog.read()
         val restore = listOfNotNull(original, location).distinctBy { it.id }.map { record ->
-            if (record.local) localPasswords.snapshot(record.path, record.containerFile) else remoteCredentials.snapshot(record.id)
+            if (record.local) localPasswords.snapshot(record.path, record.kind) else remoteCredentials.snapshot(record.id)
         }
         // Both IDs stay registered until the new login is saved and the old login is removed.
         write(if (moving) records + location else next)
@@ -192,7 +206,7 @@ internal class RememberedVaults(file: File, keys: VaultKeys,
     }
 
     @Synchronized fun hasCredential(record: RememberedVault): Boolean = when {
-        record.local -> record.hasLocalPasswordIdentity && localPasswords.hasSavedAt(record.path, record.containerFile)
+        record.local -> record.hasLocalPasswordIdentity && localPasswords.hasSavedAt(record.path, record.kind)
         else -> remoteCredentials.hasSaved(record.id)
     }
 
@@ -210,14 +224,14 @@ internal class RememberedVaults(file: File, keys: VaultKeys,
     }
 
     private fun clearCredential(record: RememberedVault) {
-        if (record.local) localPasswords.forgetAt(record.path, record.containerFile)
+        if (record.local) localPasswords.forgetAt(record.path, record.kind)
         else remoteCredentials.forget(record.id)
     }
 
     @Synchronized fun readLocalPassword(id: String): SavedFileVaultPassword {
         val location = checkNotNull(read().find { it.id == id && it.local }) { "Vault is not remembered" }
         check(location.hasLocalPasswordIdentity) { "Saved credentials unavailable" }
-        val saved = if (location.containerFile) localPasswords.readLunaCrypt(location.path) else localPasswords.read(File(location.path))
+        val saved = if (location.containerFile) localPasswords.readLunaCrypt(location.path) else localPasswords.read(File(location.path), location.kind)
         if (saved.format != location.localPasswordFormat ||
             saved.configDigest.toHexString() != location.configDigest) {
             saved.password.fill(0)

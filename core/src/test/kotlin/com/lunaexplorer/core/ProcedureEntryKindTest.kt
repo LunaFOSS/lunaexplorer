@@ -10,6 +10,7 @@ class ProcedureEntryKindTest {
 
     @Test fun `media and document groups select individual formats with or without MIME information`() {
         for ((name, kind) in listOf("portrait.HEIC" to ProcedureEntryKind.IMAGES,
+            "poster.PSB" to ProcedureEntryKind.IMAGES,
             "movie.Mp4" to ProcedureEntryKind.VIDEOS, "music.FLAC" to ProcedureEntryKind.AUDIO)) {
             assertTrue(kind.matches(file(name)))
             assertTrue(ProcedureEntryKind.MEDIA.matches(file(name)))
@@ -26,6 +27,15 @@ class ProcedureEntryKindTest {
         assertTrue(ProcedureEntryKind.LINKS.matches(file("photo.png", "inode/symlink")))
         assertTrue(ProcedureEntryKind.LINKS.matches(file("shortcut").copy(directory = true, link = true)))
         assertFalse(ProcedureEntryKind.MEDIA.matches(file("photo.png").copy(link = true)))
+    }
+
+    @Test fun `extension filters cover the same file groups as matching without a MIME hint`() {
+        for (name in listOf("photo.JpG", "poster.PSB", "clip.mp4", "voice.opus", "report.PDF", "slides.odp", "archive.zip", "noext")) {
+            for (group in listOf(ProcedureEntryKind.IMAGES, ProcedureEntryKind.VIDEOS, ProcedureEntryKind.AUDIO,
+                ProcedureEntryKind.DOCUMENTS, ProcedureEntryKind.MEDIA)) {
+                assertEquals(group.matches(file(name)), name.substringAfterLast('.', "").lowercase() in group.extensions)
+            }
+        }
     }
 
     @Test fun `a recursive media selection moves matching files and leaves adjacent text and subtitles`() = runBlocking {

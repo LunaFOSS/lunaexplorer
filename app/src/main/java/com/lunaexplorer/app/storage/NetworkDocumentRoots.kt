@@ -1,7 +1,9 @@
 package com.lunaexplorer.app.storage
 
-import com.lunaexplorer.app.AppGraph
-import com.lunaexplorer.app.model.BrowserState
+import com.lunaexplorer.app.storage.b2.B2Account
+import com.lunaexplorer.app.storage.smb.SmbAccount
+import com.lunaexplorer.app.storage.transfer.TransferAccount
+import com.lunaexplorer.app.storage.webdav.WebDavAccount
 import com.lunaexplorer.app.storage.b2.b2DocumentRoot
 import com.lunaexplorer.app.storage.smb.smbDocumentRoot
 import com.lunaexplorer.app.storage.transfer.transferDocumentRoot
@@ -19,6 +21,13 @@ internal interface DocumentStat {
     suspend fun documentStat(ref: NodeRef): Entry
 }
 
+interface NetworkAccounts {
+    val smbAccounts: List<SmbAccount>
+    val b2Accounts: List<B2Account>
+    val transferAccounts: List<TransferAccount>
+    val webDavAccounts: List<WebDavAccount>
+}
+
 // Android enumerates roots even when the user hasn't opened a server or unlocked its credentials.
 internal class NetworkDocumentRoot private constructor(
     val ref: NodeRef,
@@ -33,16 +42,7 @@ internal class NetworkDocumentRoot private constructor(
         MessageDigest.getInstance("SHA-256").digest(fields.toByteArray()).toHexString()
     }
 
-    fun matches(graph: AppGraph): Boolean {
-        val current = when (ref.provider) {
-            "smb" -> smbDocumentRoot(graph.smbAccounts, ref)
-            "ftp", "sftp" -> transferDocumentRoot(graph.transferAccounts, ref)
-            "b2" -> b2DocumentRoot(graph.b2Accounts, ref)
-            "webdav" -> webDavDocumentRoot(graph.webDavAccounts, ref)
-            else -> null
-        }
-        return current?.endpoint == endpoint
-    }
+    fun matches(graph: NetworkAccounts): Boolean = resolve(graph, ref)?.endpoint == endpoint
 
     fun acceptsName(name: String): Boolean = validPart(ref.provider, name)
 
@@ -69,15 +69,25 @@ internal class NetworkDocumentRoot private constructor(
     }
 
     companion object {
-        val providers = setOf("smb", "ftp", "sftp", "b2", "webdav")
+        private class Protocol(
+            val writable: Boolean,
+            val root: (NetworkAccounts, NodeRef) -> NetworkDocumentRoot?,
+        )
 
-        fun resolve(state: BrowserState, ref: NodeRef): NetworkDocumentRoot? = when (ref.provider) {
-            "smb" -> smbDocumentRoot(state.smbAccounts, ref)
-            "ftp", "sftp" -> transferDocumentRoot(state.transferAccounts, ref)
-            "b2" -> b2DocumentRoot(state.b2Accounts, ref)
-            "webdav" -> webDavDocumentRoot(state.webDavAccounts, ref)
-            else -> null
-        }
+        private val transfer = Protocol(writable = true) { accounts, ref -> transferDocumentRoot(accounts.transferAccounts, ref) }
+        private val protocols = mapOf(
+            "smb" to Protocol(writable = true) { accounts, ref -> smbDocumentRoot(accounts.smbAccounts, ref) },
+            "ftp" to transfer,
+            "sftp" to transfer,
+            "b2" to Protocol(writable = true) { accounts, ref -> b2DocumentRoot(accounts.b2Accounts, ref) },
+            "webdav" to Protocol(writable = false) { accounts, ref -> webDavDocumentRoot(accounts.webDavAccounts, ref) },
+        )
+        val providers = protocols.keys
+
+        fun supportsWrites(provider: String): Boolean = protocols[provider]?.writable == true
+
+        fun resolve(state: NetworkAccounts, ref: NodeRef): NetworkDocumentRoot? =
+            protocols[ref.provider]?.root?.invoke(state, ref)
 
         private fun below(path: String, parent: String) =
             parent.isEmpty() || path == parent || path.startsWith("$parent/")
@@ -89,7 +99,8 @@ internal class NetworkDocumentRoot private constructor(
                 (provider != "ftp" || '\r' !in part && '\n' !in part)
 
         internal fun scoped(ref: NodeRef, endpoint: List<String>, needsCredentials: Boolean,
-            canWrite: Boolean = true, relative: (NodeRef) -> String?): NetworkDocumentRoot? {
+            relative: (NodeRef) -> String?): NetworkDocumentRoot? {
+            val canWrite = protocols[ref.provider]?.writable ?: return null
             val path = relative(ref) ?: return null
             return NetworkDocumentRoot(ref, needsCredentials, canWrite, endpoint, relative, path)
                 .takeIf { it.contains(ref) }

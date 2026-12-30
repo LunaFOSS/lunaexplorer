@@ -95,7 +95,7 @@
 # Debug log
 # SLF4J reflectively calls the no-argument constructor of the provider set in slf4j.provider.
 -keep class com.lunaexplorer.app.debug.LunaSlf4jProvider { public <init>(); }
-# Keep SMB class names readable in log tags; unused classes can still be removed.
+# The debug logger suppresses raw SMBJ messages by package name.
 -keepnames class com.hierynomus.** { }
 
 # SSHJ loads Bouncy Castle algorithm mappings and implementations by their registered names.
@@ -113,6 +113,12 @@
 -keep class com.lunaexplorer.app.storage.lunacrypt.NativeLunaCrypt { native <methods>; }
 -keep class com.lunaexplorer.app.storage.lunacrypt.LunaCryptNativeEntry { <init>(java.lang.String, long, boolean, long); }
 -keep class com.lunaexplorer.app.storage.lunacrypt.LunaCryptNativeException { <init>(int); }
+-keep class com.lunaexplorer.app.storage.lockbox.LockboxBridge { native <methods>; }
+-keep class com.lunaexplorer.app.storage.lockbox.LocalLockboxBridge { native <methods>; }
+-keep class com.lunaexplorer.app.storage.lockbox.NativeLockbox {
+    private byte[][] exchange(int, java.lang.String, byte[], byte[], int);
+    private void emit(java.lang.String, long);
+}
 -keep class com.lunaexplorer.app.ui.LibassNative { native <methods>; }
 -keep class com.lunaexplorer.app.storage.NativeAudio { native <methods>; }
 -keep class com.lunaexplorer.app.storage.AudioConversionStreams {

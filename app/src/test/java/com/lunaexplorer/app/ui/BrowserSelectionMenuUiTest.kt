@@ -4,6 +4,8 @@ import androidx.compose.ui.test.*
 import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.ExplorerAction
+import com.lunaexplorer.app.model.ExplorerMenuLayout
+import com.lunaexplorer.app.model.ExplorerSection
 import com.lunaexplorer.app.model.ExplorerSurface
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -34,8 +36,35 @@ class BrowserSelectionMenuUiTest : RobolectricBrowserUiTest() {
         compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java].clearSelection() }
         compose.onNode(hasText("Properties") and popup).assertDoesNotExist()
         openFolderActions()
+        compose.onNode(hasText("View and sort") and popup).assertDoesNotExist()
+        compose.onNode(hasText("View and filter") and popup).performScrollTo().performClick()
         compose.onNode(hasText("View and sort") and popup).assertExists()
         compose.onNode(hasText("hidden files", substring = true) and popup).assertExists()
+    }
+
+    @Test fun selectionSectionsRespectCapabilitiesAndReopenWithConfiguredExpansion() {
+        awaitListing()
+        compose.runOnUiThread {
+            val model = ViewModelProvider(compose.activity)[BrowserViewModel::class.java]
+            val prefs = model.state.value.preferences
+            val layout = ExplorerMenuLayout(listOf(
+                ExplorerSection("Inspect", listOf(ExplorerAction.PROPERTIES), collapsed = true),
+                ExplorerSection("Vault files", listOf(ExplorerAction.LOCKBOX_TAGS)),
+            ))
+            model.setPreferences(prefs.copy(explorerMenus = prefs.explorerMenus.withLayout(ExplorerSurface.SELECTION_MENU, layout)))
+        }
+        compose.onNodeWithContentDescription("Select beta.txt").performClick()
+        compose.onNodeWithContentDescription("Selection actions").performClick()
+        val popup = hasAnyAncestor(isPopup())
+        compose.onNode(hasText("Vault files") and popup).assertDoesNotExist()
+        compose.onNode(hasText("Properties") and popup).assertDoesNotExist()
+        compose.onNode(hasText("More actions") and popup).assertExists()
+        compose.onNode(hasText("Inspect") and popup).performClick()
+        compose.onNode(hasText("Properties") and popup).performClick()
+        compose.onNode(hasContentDescription("Back") and hasAnyAncestor(isDialog())).performClick()
+        compose.onNodeWithContentDescription("Selection actions").performClick()
+        compose.onNode(hasText("Inspect") and popup).assertExists()
+        compose.onNode(hasText("Properties") and popup).assertDoesNotExist()
     }
 
     @Test fun topMenuCanOpenMoreForAMultipleSelection() {

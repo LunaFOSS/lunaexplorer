@@ -32,13 +32,13 @@ class MediaIndexTest {
             return true
         }
 
-        fun add(file: File, mediaType: Int) {
+        fun add(file: File, mediaType: Int, mimeType: String = "image/jpeg") {
             database.insertOrThrow("media", null, ContentValues().apply {
                 put("_data", file.path)
                 put("_display_name", file.name)
                 put("_size", 100)
                 put("date_modified", 1)
-                put("mime_type", "image/jpeg")
+                put("mime_type", mimeType)
                 put("media_type", mediaType)
             })
         }
@@ -62,6 +62,13 @@ class MediaIndexTest {
 
     @Before fun media() { media = Robolectric.buildContentProvider(TestMediaStore::class.java).create("media").get() }
     @After fun close() { media.shutdown() }
+
+    @Test fun `APKM bundles appear in app packages even when indexed as zip files`() {
+        media.add(File(temporary.root, "game.APKM"), MEDIA_TYPE_NONE, "application/zip")
+        media.add(File(temporary.root, "ordinary.zip"), MEDIA_TYPE_NONE, "application/zip")
+        val packages = runBlocking { index.query(MediaCategory.PACKAGES).toList().flatMap { it.entries } }
+        assertEquals(listOf("game.APKM"), packages.map { it.name })
+    }
 
     private fun photos(): Set<String> = runBlocking {
         index.query(MediaCategory.IMAGES).toList().flatMap { it.entries }.map { it.name }.toSet()

@@ -25,6 +25,7 @@ import com.lunaexplorer.app.storage.ViewerAdvertising
 import com.lunaexplorer.app.storage.VaultKind
 
 internal enum class SettingsDetail(val title: String, val page: SettingsPage, val keywords: String = "") {
+    THUMBNAILS("Thumbnail quality", SettingsPage.APPEARANCE, "resolution percentage image preview"),
     MEDIA("Media categories", SettingsPage.FILES),
     DEFAULTS("Default apps", SettingsPage.FILES),
     FOLDERS("Per-folder display settings", SettingsPage.FILES),
@@ -71,7 +72,7 @@ private val settingsIndex by lazy {
         }
 
         for (page in SettingsPage.entries) addHit(page, page.title, keywords = when (page) {
-            SettingsPage.VAULTS -> "encrypted gocryptfs Cryptomator LunaCrypt"
+            SettingsPage.VAULTS -> "encrypted gocryptfs Cryptomator LunaLockbox LunaCrypt"
             SettingsPage.SIDEBAR -> "drawer navigation"
             SettingsPage.LOGS -> "debug diagnostic logs record view save troubleshoot"
             SettingsPage.EXPLORER -> "customize action menus rearrange reorder hide show"
@@ -80,10 +81,13 @@ private val settingsIndex by lazy {
         })
         for (surface in ExplorerSurface.entries) addHit(SettingsPage.EXPLORER, surface.label, explorerSurface = surface,
             keywords = when (surface) {
-                ExplorerSurface.LOCATION_MENU -> "three dot overflow folder page results"
-                ExplorerSurface.SELECTION_MENU -> "three dot overflow selected files"
+                ExplorerSurface.LOCATION_MENU -> "three dot overflow folder page results sections collapse expand"
+                ExplorerSurface.SELECTION_MENU -> "three dot overflow selected files sections collapse expand"
                 ExplorerSurface.SELECTION_BAR -> "bottom toolbar quick actions selected files"
                 ExplorerSurface.SELECTION_MORE -> "bottom sheet additional actions selected files"
+                ExplorerSurface.VIEWER_MENU -> "viewer overflow file actions"
+                ExplorerSurface.LOCKBOX_BAR -> "vault gallery search selection shortcuts"
+                ExplorerSurface.LOCKBOX_MORE -> "vault gallery search overflow"
             })
         for (detail in SettingsDetail.entries) addHit(detail.page, detail.title, detail = detail, keywords = detail.keywords)
         for (kind in NetworkKind.entries) {
@@ -101,8 +105,10 @@ private val settingsIndex by lazy {
                 network = kind)
         }
         addHit(SettingsPage.NETWORK, "Clear cached lists", "Cached lists", "cache", NetworkKind.B2)
-        addHit(SettingsPage.VAULTS, "Remembered vaults", keywords = "vault hub credentials gocryptfs Cryptomator")
+        addHit(SettingsPage.VAULTS, "Remembered vaults", keywords = "vault hub credentials gocryptfs Cryptomator LunaLockbox")
         addHit(SettingsPage.VAULTS, "Cryptomator", anchor = "Storage", vaultFormat = VaultFormat.CRYPTOMATOR)
+        addHit(SettingsPage.VAULTS, "LunaLockbox", anchor = "Storage", vaultFormat = VaultFormat.LOCKBOX,
+            keywords = "encrypted local folder SMB WebDAV vaults")
         addHit(SettingsPage.VAULTS, "LunaCrypt", anchor = "Open LunaCrypt vault", vaultFormat = VaultFormat.LUNACRYPT)
         addHit(SettingsPage.VAULTS, "Open LunaCrypt vault", vaultFormat = VaultFormat.LUNACRYPT,
             keywords = "local encrypted file unlock read-only password")
@@ -110,27 +116,28 @@ private val settingsIndex by lazy {
             keywords = "local encrypted file password capacity cipher")
         for (kind in VaultKind.entries) {
             if (kind == VaultKind.LUNACRYPT) continue
-            val remote = kind == VaultKind.WEBDAV || kind == VaultKind.S3
             val title = if (kind == VaultKind.GOCRYPTFS) kind.formatName else kind.storageName
-            addHit(SettingsPage.VAULTS, title, anchor = if (remote) "Cryptomator vault" else title,
-                vaultKind = kind.takeIf { remote }, vaultFormat = kind.format.takeIf { it == VaultFormat.CRYPTOMATOR },
+            addHit(SettingsPage.VAULTS, title, anchor = if (kind.remote) "${kind.formatName} vault" else title,
+                vaultKind = kind.takeIf { kind.remote }, vaultFormat = kind.format.takeUnless { it == VaultFormat.GOCRYPTFS },
                 keywords = "${kind.displayName} open unlock create encrypted vault password")
         }
-        addHit(SettingsPage.VAULTS, "Remembered certificate approvals", vaultKind = VaultKind.WEBDAV,
-            keywords = "Cryptomator HTTPS TLS trust forget fingerprint")
+        for (kind in VaultKind.entries.filter { it.webDav }) {
+            addHit(SettingsPage.VAULTS, "Remembered certificate approvals", vaultKind = kind, vaultFormat = kind.format,
+                keywords = "${kind.formatName} HTTPS TLS trust forget fingerprint")
+        }
         addHit(SettingsPage.NETWORK, "Remembered certificate approvals", network = NetworkKind.WEBDAV,
             keywords = "WebDAV HTTPS TLS trust forget fingerprint")
         addHit(SettingsPage.NETWORK, "Deleting on B2", "Deleting",
             VersionedDelete.entries.joinToString(" ") { it.label }, NetworkKind.B2)
         addHit(SettingsPage.CREDENTIALS, "Manage network credentials", keywords = "SMB B2 FTP SSH keys passwords")
-        addHit(SettingsPage.CREDENTIALS, "Manage vault credentials", keywords = "Cryptomator gocryptfs WebDAV S3 passwords")
+        addHit(SettingsPage.CREDENTIALS, "Manage vault credentials", keywords = "LunaLockbox Cryptomator gocryptfs WebDAV SMB S3 passwords")
         addHit(SettingsPage.CREDENTIALS, "Discard the vault", keywords = "clear credentials")
-        addHit(SettingsPage.VAULTS, "Vault thumbnails", keywords = "optional gocryptfs Cryptomator previews")
+        addHit(SettingsPage.VAULTS, "Vault thumbnails", keywords = "optional gocryptfs Cryptomator LunaLockbox previews")
         addHit(SettingsPage.ACCESS, "Turn on full access", keywords = "storage permission")
         addHit(SettingsPage.ACCESS, "Add a location", keywords = "storage grant")
         addHit(SettingsPage.TRANSFER, "Export settings", keywords = "backup settings file")
         addHit(SettingsPage.TRANSFER, "Import settings",
-            keywords = "restore backup settings file credentials gocryptfs Cryptomator " +
+            keywords = "restore backup settings file credentials gocryptfs Cryptomator LunaLockbox " +
                 SettingsRegistry.units.filter { it.sensitive }.joinToString(" ") { it.label })
         addHit(SettingsPage.ADVANCED, "Reset all settings", keywords = "restore defaults")
         addHit(SettingsPage.ABOUT, "App version", keywords = "release build number source GitHub")
@@ -141,13 +148,13 @@ private val settingsIndex by lazy {
         for (unit in SettingsRegistry.units) {
             if (!unit.selectedByDefaultForExport || unit.page == "Bookmarks") {
                 addHit(SettingsPage.TRANSFER, unit.label, exportCategory = unit.page, keywords = when (unit.page) {
-                    "Vaults" -> "gocryptfs Cryptomator encrypted vault credentials"
+                    "Vaults" -> "gocryptfs Cryptomator LunaLockbox encrypted vault credentials"
                     "Network" -> "network account credentials"
                     else -> ""
                 })
                 continue
             }
-            val detail = when (unit.page) {
+            val detail = if (unit.id.startsWith("appearance.thumbnailQuality.")) SettingsDetail.THUMBNAILS else when (unit.page) {
                 "Media categories" -> SettingsDetail.MEDIA
                 "Default apps" -> SettingsDetail.DEFAULTS
                 else -> null
@@ -166,7 +173,7 @@ private val settingsIndex by lazy {
                 "subtitles.edge" -> "Text edge"
                 else -> unit.label.replace("colour", "color")
             }
-            val anchor = when (unit.id) {
+            val anchor = if (detail == SettingsDetail.THUMBNAILS) title.removeSuffix(" thumbnail quality") else when (unit.id) {
                 "files.view", "files.gridCell" -> "Default view"
                 "files.descending" -> "Sort by"
                 "appearance.customTheme" -> "Theme"
@@ -180,6 +187,8 @@ private val settingsIndex by lazy {
                 else -> title
             }
             val keywords = when (unit.id) {
+                "vaults.lockboxGalleryByDefault" -> "list grid default tags"
+                "vaults.lockboxWritesByDefault", "vaults.lockboxWriteOverrides" -> "read only access global override"
                 "documents.folders" -> "serve network SMB CIFS Samba FTP FTPS SFTP WebDAV Backblaze B2 read only write permissions picker"
                 "network.vaultLocked" -> "biometrics fingerprint PIN network credentials"
                 "advanced.playbackWhileAppLocked" -> "app screen lock audio video music media vault"
@@ -194,11 +203,11 @@ private val settingsIndex by lazy {
                 "advanced.operationHistoryLimit" -> "operations queue retention keep completed entries reports custom"
                 "advanced.appScreenLockTimeoutSeconds" -> "app screen lock background authentication reenter delay hours minutes seconds"
                 "openWith.offerSoundPicker" -> "alarm ringtone notification"
-                "files.vaultLockTimeoutMinutes" -> "gocryptfs Cryptomator automatic background autolock"
-                "files.vaultThumbnailsMaxMb" -> "gocryptfs Cryptomator thumbnails preview limit"
-                "vaults.vaultThumbnailCacheMiB" -> "LunaCrypt gocryptfs Cryptomator previews cache RAM scrolling"
+                "files.vaultLockTimeoutMinutes" -> "gocryptfs Cryptomator LunaLockbox automatic background autolock"
+                "files.vaultThumbnailsMaxMb" -> "gocryptfs Cryptomator LunaLockbox thumbnails preview limit"
+                "vaults.vaultThumbnailCacheMiB" -> "LunaCrypt gocryptfs Cryptomator LunaLockbox previews cache RAM scrolling"
                 "vaults.moveOnVaultImport" -> "import files and folders vault copy move delete originals"
-                "vaults.thumbnailOverrides" -> "gocryptfs Cryptomator thumbnail previews override per vault"
+                "vaults.thumbnailOverrides" -> "gocryptfs Cryptomator LunaLockbox thumbnail previews override per vault"
                 "appearance.theme" -> "dark light follow system"
                 "appearance.customTheme" -> "background cards text accent hex hue saturation lightness contrast"
                 "appearance.accent" -> Accent.entries.joinToString(" ") { it.label }
@@ -215,7 +224,8 @@ private val settingsIndex by lazy {
                 "pdf.pageLayout" -> PdfPageLayout.entries.joinToString(" ") { it.label }
                 else -> ""
             }
-            addHit(page, title, anchor, "${unit.page} ${unit.label} $keywords", detail = detail)
+            addHit(page, title, anchor, "${unit.page} ${unit.label} $keywords", detail = detail,
+                vaultFormat = VaultFormat.LOCKBOX.takeIf { unit.id.startsWith("vaults.lockbox") })
         }
     }.distinctBy { it.location to it.title }
 }

@@ -8,10 +8,20 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 
 private const val MAX_DEPTH = 256
+
+/**
+ * Size rows need the reference, kind, link flag, file size and folder LIST capability.
+ * For a partial listing, emit the available rows and then throw to flag the folder as unreadable.
+ */
+interface SizeListing {
+    fun listForSize(parent: NodeRef): Flow<List<Entry>>
+}
 
 /** Running totals; only the final emission has [complete] set. */
 data class FolderTotals(
@@ -23,7 +33,7 @@ data class FolderTotals(
     val complete: Boolean = false,
 )
 
-/** Measures through stat and list only. A subtree that cannot be read is counted in [FolderTotals.unreadable] and skipped. */
+/** Measures through metadata only. Unreadable subtrees contribute to [FolderTotals.unreadable]. */
 class FolderSizer(
     private val registry: ProviderRegistry,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
@@ -50,16 +60,57 @@ class FolderSizer(
     }
 
     fun measure(refs: List<NodeRef>, emitEveryNanos: Long = 120_000_000L): Flow<FolderTotals> = flow {
-        var totals = FolderTotals()
+        var files = 0L
+        var folders = 0L
+        var bytes = 0L
+        var unknown = 0L
+        var unreadable = 0L
+
+        fun countFile(item: Entry) {
+            files++
+            if (item.link) return
+            if (item.size == null) unknown++ else bytes += item.size
+        }
+
         var lastEmit = 0L
-        suspend fun publish(force: Boolean) {
+        suspend fun publish(complete: Boolean) {
             val now = System.nanoTime()
-            if (force || now - lastEmit >= emitEveryNanos) {
+            if (complete || now - lastEmit >= emitEveryNanos) {
                 lastEmit = now
-                emit(totals)
+                emit(FolderTotals(files, folders, bytes, unknown, unreadable, complete))
             }
         }
         val seen = HashSet<NodeRef>()
+        suspend fun stream(provider: SizeListing, ref: NodeRef, entry: Entry?, depth: Int) = readWithSlot(ref) {
+            val directories = ArrayList<Entry>()
+            flow<List<Entry>> {
+                val item = entry ?: registry.provider(ref).stat(ref)
+                when {
+                    !item.directory || item.link -> countFile(item)
+                    Capability.LIST !in item.capabilities -> unreadable++
+                    else -> emitAll(provider.listForSize(item.ref))
+                }
+            }.catch { failure ->
+                if (failure !is Exception || failure is CancellationException) throw failure
+                currentCoroutineContext().ensureActive()
+                // Keep rows already measured if the provider failed partway through.
+                unreadable++
+            }.collect { batch ->
+                val context = currentCoroutineContext()
+                for (child in batch) {
+                    context.ensureActive()
+                    when {
+                        depth >= MAX_DEPTH -> unreadable++
+                        child.directory && !child.link -> directories.add(child)
+                        !seen.add(child.ref) -> unreadable++
+                        else -> countFile(child)
+                    }
+                }
+                publish(false)
+            }
+            directories
+        }
+
         val control = currentCoroutineContext()[OperationControl]
         // At most one sibling listing ahead across the entire walk, even for very deep folders.
         var prefetching = false
@@ -78,14 +129,24 @@ class FolderSizer(
                 }
                 if (depth > MAX_DEPTH || !seen.add(ref)) {
                     queued?.await()
-                    totals = totals.copy(unreadable = totals.unreadable + 1)
+                    unreadable++
                     continue
                 }
                 val leaf = entry != null && (!entry.directory || entry.link)
+                // Streaming listings publish from this collector, never from a prefetch coroutine.
+                val streaming = if (leaf || queued != null) null else registry.find(ref) as? SizeListing
+                if (streaming != null) {
+                    if (depth > 0) folders++
+                    val directories = stream(streaming, ref, entry, depth)
+                    publish(false)
+                    if (directories.isNotEmpty()) walk(directories, depth + 1)
+                    continue
+                }
                 if (!leaf && !prefetching && control != null && index + 1 < count) {
                     val sibling = entries?.get(index + 1)
                     val other = sibling?.ref ?: refs[index + 1]
                     if ((sibling == null || sibling.directory && !sibling.link) && other !in seen &&
+                        registry.find(other) !is SizeListing &&
                         control.readParallelism(ref) > 1 && control.readParallelism(other) > 1) {
                         next = asyncSibling { control.file { load(other, sibling) } }
                         prefetching = true
@@ -100,17 +161,13 @@ class FolderSizer(
                 val item = entry ?: listing?.item
                 // A link counts as one item and is not followed.
                 if (item != null && (!item.directory || item.link)) {
-                    totals = totals.copy(
-                        files = totals.files + 1,
-                        bytes = totals.bytes + if (item.link) 0L else (item.size ?: 0L),
-                        unknownSizes = totals.unknownSizes + if (item.size == null && !item.link) 1 else 0,
-                    )
+                    countFile(item)
                     publish(false)
                     continue
                 }
-                if (depth > 0) totals = totals.copy(folders = totals.folders + 1)
+                if (depth > 0) folders++
                 if (listing?.children == null) {
-                    totals = totals.copy(unreadable = totals.unreadable + 1)
+                    unreadable++
                     continue
                 }
                 publish(false)
@@ -119,7 +176,6 @@ class FolderSizer(
         }
 
         walk(null, 0)
-        totals = totals.copy(complete = true)
         publish(true)
     }.flowOn(dispatcher)
 }

@@ -9,7 +9,6 @@ import java.io.Closeable
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.URLConnection
 import java.nio.ByteBuffer
 import java.nio.channels.ClosedChannelException
 import java.nio.channels.NonWritableChannelException
@@ -231,7 +230,7 @@ internal class CryptomatorStorageProvider private constructor(
             }
         }
         return Entry(ref, name, node.directory, node.size, node.modified,
-            if (node.directory) "vnd.android.document/directory" else URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream",
+            if (node.directory) "vnd.android.document/directory" else mimeTypeForFileName(name),
             capabilities, link = node.link, version = node.version)
     }
 

@@ -21,6 +21,8 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, Zeroizing};
 
+mod lockbox;
+
 const INVALID: i32 = 1;
 const NOT_FOUND: i32 = 2;
 const CONFLICT: i32 = 3;
@@ -114,10 +116,10 @@ impl Mounted {
 
     fn token(&mut self, path: &str) -> NativeResult<i64> {
         let revision = self.volume.file_revision(path).map_err(vault_error)?;
-        if let Some((token, current)) = self.revisions.get(path) {
-            if current == &revision {
-                return Ok(*token);
-            }
+        if let Some((token, current)) = self.revisions.get(path)
+            && current == &revision
+        {
+            return Ok(*token);
         }
         let token = handle()?;
         self.revisions
@@ -1111,10 +1113,10 @@ mod tests {
 
     use super::*;
 
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(pub(super) PathBuf);
 
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let suffix = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()

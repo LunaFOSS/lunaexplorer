@@ -17,15 +17,15 @@ import com.lunaexplorer.app.model.ExplorerAction.*
 import com.lunaexplorer.app.model.ExplorerSurface
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.View
-import com.lunaexplorer.app.storage.metadataFormat
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
-import com.lunaexplorer.core.PhotoMetadataFormat
 import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.ensureActive
 
 internal class SelectionActionDialogs {
     var movingToVault by mutableStateOf(false)
+    var lockboxTags by mutableStateOf(false)
+    var lockboxBatch by mutableStateOf<LockboxBatch?>(null)
     var vaultDrag by mutableStateOf<List<Entry>?>(null)
     var mergingPdfs by mutableStateOf<List<Entry>?>(null)
 }
@@ -41,7 +41,7 @@ internal enum class SelectionActionGroup(val label: String) {
 
 internal val ExplorerAction.selectionGroup: SelectionActionGroup get() = when (this) {
     OPEN, GO_TO_LOCATION, TERMINAL_HERE -> SelectionActionGroup.LOCATION
-    COPY, COPY_ARCHIVE_MEMBERS, MOVE, MOVE_TO_VAULT, SHARE, DRAG_OUTSIDE_VAULT, COPY_TO_CLIPBOARD, SHARE_WITHOUT_METADATA ->
+    COPY, COPY_ARCHIVE_MEMBERS, MOVE, MOVE_WITHIN_LOCKBOX, MOVE_TO_VAULT, SHARE, DRAG_OUTSIDE_VAULT, COPY_TO_CLIPBOARD, SHARE_WITHOUT_METADATA ->
         SelectionActionGroup.TRANSFER
     LOOK_INSIDE, EXTRACT_MEMBERS, EXTRACT_ARCHIVE, ADD_TO_ARCHIVE -> SelectionActionGroup.ARCHIVES
     MERGE_PDFS -> SelectionActionGroup.DOCUMENTS
@@ -133,8 +133,8 @@ internal fun selectionActionItems(
         value = false
         value = clipboardCandidate && viewModel.files.canCopyToClipboard(entries)
     }
-    val sourceVault = if (MOVE_TO_VAULT in configured) selection.sourceVault else null
-    val canMoveToVault = if (sourceVault != null && selection.canMove) {
+    val sourceVault = if (MOVE_TO_VAULT in configured || LOCKBOX_TAGS in configured) selection.sourceVault else null
+    val canMoveToVault = if (MOVE_TO_VAULT in configured && sourceVault != null && selection.canMove) {
         val unlocked by viewModel.unlockedFileVaults.collectAsState()
         sourceVault in unlocked && state.roots.any {
             !it.hidden && !it.readOnly && it.ref.isVaultEntry && it.ref.provider in unlocked && it.ref.provider != sourceVault
@@ -164,20 +164,15 @@ internal fun selectionActionItems(
             TERMINAL_HERE -> if (terminal != null && canOpenTerminal) {
                 action(id) { viewModel.showOverlay(terminal) }
             } else null
-            COPY -> if (!selection.insideArchive) {
-                action(id, selection.canCopy) { viewModel.operations.copySelection(false) }
-            } else null
             COPY_ARCHIVE_MEMBERS -> if (selection.insideArchive && selection.canCopy) {
                 action(id, label = "Copy") { viewModel.operations.copySelection(false) }
             } else null
             EXTRACT_MEMBERS -> if (selection.insideArchive) {
                 action(id, selection.canCopy, "Extract", onExtract)
             } else null
-            MOVE -> action(id, selection.canMove) { viewModel.operations.copySelection(true) }
             MOVE_TO_VAULT -> if (canMoveToVault) {
                 action(id) { dialogs.movingToVault = true }
             } else null
-            SHARE -> action(id, selection.canShare) { viewModel.shareEntries(entries) }
             DRAG_OUTSIDE_VAULT -> if (selection.canShare && entries.any { it.ref.isVaultEntry }) {
                 action(id) { dialogs.vaultDrag = entries }
             } else null
@@ -186,9 +181,6 @@ internal fun selectionActionItems(
                     viewModel.files.copyToClipboard(entries)
                     viewModel.clearSelection()
                 }
-            } else null
-            SHARE_WITHOUT_METADATA -> if (selection.canShare && entries.all { metadataFormat(it) != null }) {
-                action(id) { viewModel.requireArchivePassword(entries) { viewModel.showOverlay(Overlay.ShareWithoutMetadata(entries)) } }
             } else null
             LOOK_INSIDE -> if (single != null && selection.canOpenAs && archives?.canBrowse(single) == true) {
                 action(id) { viewModel.browseArchive(single) }
@@ -200,26 +192,18 @@ internal fun selectionActionItems(
                     state.searchActive && state.location != null)) {
                 action(id, activate = onArchive)
             } else null
-            MERGE_PDFS -> if (selection.resolved && canMergePdfs(entries)) {
-                action(id) { viewModel.requireArchivePassword(entries) { dialogs.mergingPdfs = entries } }
-            } else null
-            CONVERT_FILE, REDUCE_FILE_SIZE -> if (single != null && selection.canShare &&
-                (if (id == REDUCE_FILE_SIZE) canConvertImage(single) else canConvertFile(single))) {
-                action(id) {
-                    viewModel.requireArchivePassword(single) {
-                        viewModel.showOverlay(Overlay.FileConversion(single, reduce = id == REDUCE_FILE_SIZE))
+            LOCKBOX_TAGS -> when {
+                single != null && !single.directory && sourceVault != null && viewModel.isLockbox(sourceVault) ->
+                    action(id) { dialogs.lockboxTags = true }
+                sourceVault != null && sourceVault == state.listingRef?.provider && selection.resolved &&
+                    entries.size > 1 && entries.none { it.directory } && viewModel.canSetLockboxTags(sourceVault) ->
+                    action(id) {
+                        val version = viewModel.lockboxVersion(sourceVault)?.value ?: return@action
+                        dialogs.lockboxBatch = LockboxBatch(LockboxAction.TAGS, version) {
+                            entries.map { it.name to it }
+                        }
                     }
-                }
-            } else null
-            RENAME -> action(id, selection.canRename, activate = onRename)
-            EDIT_METADATA -> {
-                val metadata = single?.let(::metadataFormat)
-                val batch = single == null && selection.canShare && entries.all { PhotoMetadataFormat.forEntry(it) != null }
-                if (metadata != null || batch) {
-                    action(id, label = if (metadata != null && metadata.photo == null) "Clear metadata" else "Edit metadata") {
-                        viewModel.requireArchivePassword(entries) { viewModel.showOverlay(Overlay.EditMediaMetadata(entries)) }
-                    }
-                } else null
+                else -> null
             }
             EDIT_FILE_TAGS -> if (selection.resolved && entries.all { viewModel.fileAnnotations.canAnnotate(it.ref) }) {
                 action(id) { viewModel.showOverlay(Overlay.FileTags(entries)) }
@@ -227,12 +211,23 @@ internal fun selectionActionItems(
             VERSION_HISTORY -> if (single != null && !single.directory && viewModel.supportsVersionHistory(single)) {
                 action(id) { viewModel.showOverlay(Overlay.VersionHistory(single.ref, single.name)) }
             } else null
-            PROPERTIES -> action(id, selection.resolved, activate = onProperties)
-            DELETE -> action(id, selection.canDelete, activate = onDelete)
             OVERWRITE_DELETE -> if (selection.canDelete && viewModel.operations.canOverwriteEntries(entries)) {
                 action(id) { viewModel.requestDelete(entries, overwrite = true) }
             } else null
-            else -> null
+            else -> selection.fileAction(id, surface, viewModel, keepDisabled = defaultBar,
+                transfer = viewModel.operations::copySelection, share = { viewModel.shareEntries(entries) },
+                delete = onDelete) { tool ->
+                when (tool) {
+                    RENAME -> onRename()
+                    PROPERTIES -> onProperties()
+                    MERGE_PDFS -> dialogs.mergingPdfs = entries
+                    SHARE_WITHOUT_METADATA -> viewModel.showOverlay(Overlay.ShareWithoutMetadata(entries))
+                    EDIT_METADATA -> viewModel.showOverlay(Overlay.EditMediaMetadata(entries))
+                    CONVERT_FILE, REDUCE_FILE_SIZE -> viewModel.showOverlay(
+                        Overlay.FileConversion(requireNotNull(single), reduce = tool == REDUCE_FILE_SIZE))
+                    else -> Unit
+                }
+            }
         }
     }
 }

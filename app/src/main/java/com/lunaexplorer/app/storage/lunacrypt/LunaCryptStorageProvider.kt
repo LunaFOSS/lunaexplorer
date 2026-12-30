@@ -17,6 +17,7 @@ import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageFailureDetail
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.VAULT_PROVIDER_PREFIX
+import com.lunaexplorer.core.mimeTypeForFileName
 import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import java.io.ByteArrayInputStream
@@ -28,7 +29,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.io.OutputStream
-import java.net.URLConnection
 import java.nio.ByteBuffer
 import java.nio.channels.Channels
 import java.nio.channels.ClosedChannelException
@@ -463,7 +463,7 @@ internal class LunaCryptStorageProvider private constructor(
     private fun toEntry(item: LunaCryptNativeEntry): Entry {
         val name = item.path.substringAfterLast('/')
         val mime = if (item.directory) "vnd.android.document/directory"
-            else URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream"
+            else mimeTypeForFileName(name)
         return Entry(refFor(item.path), name, item.directory, size = item.size.takeUnless { item.directory },
             mimeType = mime, capabilities = capabilities(item.directory, false),
             version = item.revision.takeIf { it > 0 }?.toString())

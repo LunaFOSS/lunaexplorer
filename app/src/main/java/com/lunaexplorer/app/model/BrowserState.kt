@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.model
 
+import com.lunaexplorer.app.storage.NetworkAccounts
 import com.lunaexplorer.app.storage.transfer.TransferAccount
 import com.lunaexplorer.app.storage.webdav.WebDavAccount
 import com.lunaexplorer.app.storage.b2.B2Account
@@ -38,12 +39,13 @@ data class QueueItem(
     val waitingFor: String? = null,
     /** Live conflict dialogs may show a private name even if the source is local or absent. */
     val conflictVaults: Set<String> = emptySet(),
+    val taggedImportConflict: Boolean = false,
 ) {
     val cleaning get() = status == "RUNNING" && progress?.cleanup == true
     val cancelling get() = status == "RUNNING" && cancelRequested && !cleaning
     internal val isHistoryEntry: Boolean get() = status.uppercase() !in RUNNING_OPERATIONS && !status.equals("CONFLICT", ignoreCase = true)
     val conflictFolders: Boolean get() = conflicts.any { it.directory && it.canMerge }
-    val conflictFiles: Boolean get() = conflicts.any { !it.directory }
+    val conflictFiles: Boolean get() = conflicts.any { !it.directory && it.canMerge }
     val conflictNames: List<String> get() = conflicts.map { it.name }
 }
 
@@ -99,10 +101,10 @@ data class BrowserState(
     val screen: Screen = Screen.HOME,
     /** Oldest first. */
     val backStack: List<Screen> = emptyList(),
-    val smbAccounts: List<SmbAccount> = emptyList(),
-    val b2Accounts: List<B2Account> = emptyList(),
-    val transferAccounts: List<TransferAccount> = emptyList(),
-    val webDavAccounts: List<WebDavAccount> = emptyList(),
+    override val smbAccounts: List<SmbAccount> = emptyList(),
+    override val b2Accounts: List<B2Account> = emptyList(),
+    override val transferAccounts: List<TransferAccount> = emptyList(),
+    override val webDavAccounts: List<WebDavAccount> = emptyList(),
     val webDavCertificates: Map<String, String> = emptyMap(),
     /** Outside [Preferences] because it identifies the vault's encryption key and must survive a preference reset. */
     val vaultLocked: Boolean = false,
@@ -115,7 +117,7 @@ data class BrowserState(
     val operations: List<QueueItem> = emptyList(),
     val moreOperationHistory: Boolean = false,
     val queueFocus: String? = null,
-) {
+) : NetworkAccounts {
     val tab: BrowserTab? get() = tabs.find { it.id == activeTabId }
     val inBrowserHistory: Boolean get() = screen == Screen.BROWSER && tab?.let { it.index > it.floor } == true
     val location: Location? get() = tab?.location
@@ -134,10 +136,8 @@ data class BrowserState(
     // Visible rows can still belong to the previous folder while the next listing loads.
     val dropHere: Entry? get() = (view as? View.Folder)
         ?.takeIf { screen == Screen.BROWSER && it.listingRef == it.ref && error == null }?.directory
-        ?.takeIf { Capability.CREATE in it.capabilities }
-    /** The screen is checked because a folder stays loaded behind the other screens. */
-    val canPasteHere: Boolean get() = screen == Screen.BROWSER && !searchActive &&
-        Capability.CREATE in directory?.capabilities.orEmpty()
+        ?.takeIf { it.canReceiveFiles && it.ref == listingRef }
+    val canPasteHere: Boolean get() = dropHere != null
     val selectedEntries: List<Entry> get() = entries.filter { it.ref in selected }
     val rowSections: List<SectionRun> get() =
         sections.takeIf { it.isEmpty() || it.last().end == entries.size } ?: emptyList()

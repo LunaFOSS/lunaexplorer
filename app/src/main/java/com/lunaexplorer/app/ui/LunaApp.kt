@@ -72,6 +72,7 @@ internal val LocalVaultThumbnailLimits = compositionLocalOf<Map<String, Long>> {
 internal val LocalUnlockedVaults = staticCompositionLocalOf<StateFlow<Set<String>>?> { null }
 internal val LocalAuthenticateFileVault = staticCompositionLocalOf<suspend () -> Boolean> { { false } }
 internal val LocalUnlockCredentialVault = staticCompositionLocalOf<(((Boolean) -> Unit) -> Unit)?> { null }
+internal val LocalThumbnailPercentages = compositionLocalOf<Map<ThumbnailContext, Int>> { emptyMap() }
 internal val LocalNetworkThumbnails = compositionLocalOf<Map<String, NetworkThumbnails>> { emptyMap() }
 
 @Composable
@@ -111,6 +112,7 @@ fun LunaApp(viewModel: BrowserViewModel, actions: LunaActions,
                 LocalUnlockedVaults provides viewModel.unlockedFileVaults,
                 LocalAuthenticateFileVault provides actions.authenticateFileVault,
                 LocalUnlockCredentialVault provides actions.unlockVault,
+                LocalThumbnailPercentages provides state.preferences.thumbnailPercentages,
                 LocalNetworkThumbnails provides state.preferences.networkThumbnails,
                 LocalArchives provides viewModel.archives,
                 LocalPinching provides pinching,
@@ -191,7 +193,7 @@ private fun LunaScaffold(
                 show(Overlay.Opening(entry))
                 return@launch
             }
-            val kind = internalTargets(entry, viewModel.archives).firstOrNull { it.second.key == remembered.target }?.first
+            val kind = internalTargets(entry, viewModel.archives).firstOrNull { it.key == remembered.target }?.kind
             when {
                 kind == ViewerKind.NONE -> viewModel.browseArchive(entry)
                 kind != null -> viewModel.requireArchivePassword(entry) { show(Overlay.Viewer(entry, kind)) }
@@ -425,12 +427,12 @@ private fun LunaScaffold(
         null, is Overlay.Terminal -> Unit
         Overlay.VaultHub -> VaultHubDialog(viewModel, authenticate = actions.authenticateVaultHub)
         is Overlay.ManageVaults -> VaultHubDialog(viewModel, overlay, actions.authenticateVaultHub)
-        is Overlay.OpenLocalVault -> FileVaultDialog(overlay.folder, viewModel, cryptomator = overlay.cryptomator, dismiss = dismiss)
+        is Overlay.OpenLocalVault -> FileVaultDialog(overlay.folder, viewModel, kind = overlay.kind, dismiss = dismiss)
         is Overlay.OpenLunaCryptVault -> LunaCryptVaultDialog(overlay.file, viewModel, creating = false,
             rememberedTitle = overlay.rememberedTitle, dismiss = dismiss)
         is Overlay.CreateLunaCryptVault -> LunaCryptVaultDialog(overlay.folder, viewModel, creating = true, dismiss = dismiss)
         is Overlay.OpenBookmarkedVault -> FileVaultDialog(overlay.folder, viewModel, existingOnly = true,
-            remembered = overlay.remembered, cryptomator = overlay.cryptomator, rememberedTitle = overlay.title, dismiss = dismiss)
+            remembered = overlay.remembered, kind = overlay.kind, rememberedTitle = overlay.title, dismiss = dismiss)
         is Overlay.RemoteVaultLogin -> RemoteVaultLoginDialog(overlay, viewModel, dismiss)
         is Overlay.EditBookmark -> EditBookmarkDialog(overlay.bookmark, onDismiss = dismiss) { title, path ->
             viewModel.bookmarks.edit(overlay.bookmark, title, path, overlay.list)
@@ -451,8 +453,9 @@ private fun LunaScaffold(
             }
             dismiss()
         }
-        is Overlay.Drop -> DropDialog(overlay.entries.size, overlay.title, onDismiss = dismiss,
-            verifyByDefault = state.preferences.verifyTransfers) { move, keep, verify ->
+        is Overlay.Drop -> DropDialog(overlay.entries.size, overlay.title, canMove = overlay.entries.canMoveFiles,
+            onDismiss = dismiss, verifyByDefault = state.session.verifyDrop ?: state.preferences.verifyTransfers) { move, keep, verify ->
+            if (viewModel.state.value.overlay !== overlay) return@DropDialog
             if (keep) viewModel.rememberForSession(dropAction = if (move) DropAction.MOVE else DropAction.COPY, verifyDrop = verify)
             viewModel.dropInto(overlay.entries, overlay.destination, move, verify)
             dismiss()
@@ -637,8 +640,7 @@ private fun LunaScaffold(
                 Column(Modifier.fastVerticalScroll(rememberScrollState())) {
                     Text(entries.singleOrNull()?.name ?: "${entries.size} files", maxLines = 2, overflow = TextOverflow.Ellipsis)
                     if (picker == null) {
-                        Text(if (entries.size == 1) "Opening Android’s share menu can reveal the filename and a decrypted preview before you choose an app. The receiving app can keep a copy."
-                            else "Opening Android’s share menu can reveal filenames and decrypted previews before you choose an app. The receiving app can keep copies.")
+                        Text(vaultShareWarning(entries.size))
                         SwitchRow("Skip share warnings this session", skip) { skip = it }
                     } else {
                         Text(if (entries.size == 1) "The requesting app can read and keep a copy of this file."

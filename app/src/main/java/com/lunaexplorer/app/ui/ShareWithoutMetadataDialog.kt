@@ -25,6 +25,10 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
+internal fun vaultShareWarning(count: Int) = if (count == 1)
+    "Opening Android’s share menu can reveal the filename and a decrypted preview before you choose an app. The receiving app can keep a copy."
+else "Opening Android’s share menu can reveal filenames and decrypted previews before you choose an app. The receiving app can keep copies."
+
 @Composable
 internal fun ShareWithoutMetadataDialog(entries: List<Entry>, viewModel: BrowserViewModel, onDismiss: () -> Unit) {
     val context = LocalContext.current
@@ -105,7 +109,7 @@ internal fun ShareWithoutMetadataDialog(entries: List<Entry>, viewModel: Browser
                             Checkbox(removeVideoTags, onCheckedChange = null)
                         }
                     }
-                    if (askVault) Text("Selected apps will receive decrypted copies.")
+                    if (askVault) Text(vaultShareWarning(entries.size))
                 }
             }
         }, confirmButton = {

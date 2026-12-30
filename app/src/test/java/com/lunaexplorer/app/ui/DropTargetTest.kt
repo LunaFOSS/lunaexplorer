@@ -79,6 +79,15 @@ class DropTargetTest {
             showing(View.Folder(here, folder.copy(capabilities = emptySet()), listingRef = here)))
     }
 
+    @Test fun `paste and drop agree on old rows and failed folder listings`() {
+        val here = NodeRef("test", "here")
+        val folder = Entry(here, "here", directory = true, capabilities = setOf(Capability.CREATE))
+        val state = BrowserState(view = View.Folder(here, folder, listingRef = here), screen = Screen.BROWSER)
+        assertTrue(state.canPasteHere)
+        assertTrue(!state.copy(error = "Unavailable").canPasteHere)
+        assertTrue(!state.copy(view = View.Folder(here, folder, listingRef = NodeRef("test", "old"))).canPasteHere)
+    }
+
     @Test fun `letting go where they already are is not a question worth asking`() {
         browsing()
         val file = state.entries.first { !it.directory }

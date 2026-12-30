@@ -19,6 +19,11 @@ import com.lunaexplorer.app.storage.ThumbnailLoader
 import com.lunaexplorer.app.storage.ViewerAdvertising
 import com.lunaexplorer.app.storage.MountedFileVault
 import com.lunaexplorer.app.storage.FileVaults
+import com.lunaexplorer.app.storage.lockbox.LOCKBOX_HEAD
+import com.lunaexplorer.app.storage.lockbox.LockboxCleanup
+import com.lunaexplorer.app.storage.lockbox.LockboxStorageProvider
+import com.lunaexplorer.app.storage.lockbox.lockboxPasswordConfig
+import com.lunaexplorer.app.storage.lockbox.lockboxSettingsId
 import com.lunaexplorer.app.storage.lunacrypt.LunaCryptCreation
 import com.lunaexplorer.app.storage.lunacrypt.LunaCryptCreationOutcome
 import com.lunaexplorer.app.storage.lunacrypt.LunaCryptSizeConfirmation
@@ -155,6 +160,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
 
     private var pendingReveal: NodeRef? = null
     private var dragOrigin: NodeRef? = null
+    private var checkingDrop: Job? = null
 
     /** A tab's search or category query. Its job is separate from [browseJob], so it runs on under a folder or another tab. */
     private class FlatSession(val tabId: String, var view: View.Results) {
@@ -171,7 +177,24 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     }
     private val flats = HashMap<String, FlatSession>()
     private val flat: FlatSession? get() = flats[_state.value.activeTabId]
-    internal fun tabShowsResults(tabId: String): Boolean = flats[tabId]?.showing == true
+
+    private fun needsCreateCheck(entry: Entry): Boolean = entry.directory && !entry.canReceiveFiles &&
+        graph.providers.hasFeature(entry.ref, Feature.DEFERRED_CREATE_CHECK)
+
+    internal fun canTargetDrop(entry: Entry): Boolean = entry.canReceiveFiles || needsCreateCheck(entry)
+
+    internal fun canDropOnTab(tab: BrowserTab): Boolean {
+        val state = _state.value
+        if (tab.screen != Screen.BROWSER || tab.virtualFolderId != null || flats[tab.id]?.showing == true ||
+            state.tabs.none { it.id == tab.id && it.screen == Screen.BROWSER && it.location.ref == tab.location.ref }) return false
+        if (tab.id == state.activeTabId) return state.dropHere?.ref == tab.location.ref
+        val ref = tab.location.ref
+        if (ref.isVaultEntry && !graph.fileVaults.allowsAccess(ref.provider)) return false
+        if (state.roots.any { it.ref == ref && it.readOnly }) return false
+        // Restored or evicted tabs have no listing. Check their actual folder when a drop lands.
+        return cachedListing(ref)?.takeIf { System.nanoTime() - it.readAt < LISTING_FRESH_NANOS }
+            ?.directory?.canReceiveFiles != false
+    }
 
     /** Rows the sessions behind the front tab may hold between them. A test lowers it. */
     internal var backgroundRows = 400_000
@@ -702,11 +725,104 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
             return@withContext VaultThumbnailTarget(lunaCryptSettingsId(backing), backing.name)
         }
         val backing = fileVaultBacking(ref)
-        val id = if (fileVaultAction(ref) == FileVaultAction.CRYPTOMATOR_UNLOCK) cryptomatorSettingsId(backing)
-            else gocryptfsSettingsId(gocryptfsConfigDigest(backing))
+        val id = when (fileVaultAction(ref)) {
+            FileVaultAction.CRYPTOMATOR_UNLOCK -> cryptomatorSettingsId(backing)
+            FileVaultAction.LOCKBOX_UNLOCK -> lockboxPasswordConfig(backing).let { config ->
+                try { lockboxSettingsId(config) } finally { config.fill(0) }
+            }
+            FileVaultAction.UNLOCK -> gocryptfsSettingsId(gocryptfsConfigDigest(backing))
+            else -> error("Vault configuration missing")
+        }
         VaultThumbnailTarget(id, backing.name.ifEmpty { backing.path })
     }
     internal fun fileVaultConfigName(id: String) = graph.fileVaults.configName(id)
+    internal fun isLockbox(id: String) = graph.fileVaults.lockbox(id) != null
+    internal fun lockboxWriteKey(id: String) = graph.fileVaults.lockbox(id)?.let { it.vaultKind.lockboxWriteKey(it.rememberedVaultId) }
+    internal fun canSetLockboxTags(id: String) = graph.fileVaults.lockbox(id)?.writable == true
+    internal suspend fun readLockboxTags(ref: NodeRef) = withLockbox(ref.provider) { tags(ref) }
+    internal suspend fun writeLockboxTags(ref: NodeRef, tags: List<String>, expected: List<String>): Entry {
+        val updated = withLockbox(ref.provider) { setTags(ref, tags, expected) }
+        if (state.value.directory?.ref?.provider == ref.provider) refresh()
+        return updated
+    }
+    internal suspend fun lockboxFolders(id: String) = withLockbox(id) { folders() }
+
+    internal suspend fun editLockboxFiles(id: String, files: List<Entry>, destination: String?, flatten: Boolean,
+        tagMode: CatalogTagMode?, tags: List<String>, delete: Boolean) {
+        require(canSetLockboxTags(id) && files.isNotEmpty() && files.all { it.ref.provider == id })
+        val request = withContext(Dispatchers.Default) {
+            val edit = VaultCatalogEdit(destination, flatten, tagMode, tags.toList(), delete)
+            OperationRequest(type = OperationType.CATALOG_EDIT, sources = files.map { it.ref },
+                expectedSources = files.map(::ExpectedOperationSource), catalogEdit = edit, verify = false, vaultConfirmed = true)
+        }
+        try {
+            graph.queue.enqueue(request, "Vault operation")
+            val row = graph.database.queue.map { rows -> rows.firstOrNull { it.id == request.id } }
+                .first { it == null || it.status !in setOf("QUEUED", "RUNNING") }
+            if (row?.status == "FAILED" && isLockbox(id)) request.catalogEdit?.failure?.let { throw it }
+            check(row?.status == "SUCCEEDED" && isLockbox(id))
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) { graph.queue.cancel(request.id) }
+            throw cancelled
+        }
+        if (state.value.directory?.ref?.provider == id) refresh()
+    }
+
+    internal suspend fun verifyLockbox(id: String) = withLockbox(id) { verifyCatalog() }
+    internal suspend fun saveLockboxCheckpoint(id: String, folder: Entry, name: String) = withLockbox(id) {
+        checkpoint(operations.checkedLocalOutput(folder, name))
+    }
+
+    internal suspend fun extractLockboxFolder(id: String, path: String, folder: Entry, name: String,
+        generation: Long, verify: Boolean) = withLockbox(id) {
+        val destination = File(operations.checkedLocalOutput(folder, name))
+        require(!Files.exists(destination.toPath(), NOFOLLOW_LINKS))
+        val source = folderEntry(path)
+        graph.queue.enqueue(OperationRequest(type = OperationType.EXPORT_TREE, sources = listOf(source.ref), name = name,
+            vaultExport = VaultTreeExport(ExpectedOperationSource(folder), generation), verify = verify,
+            expectedSources = listOf(ExpectedOperationSource(source)), destination = folder.ref, vaultConfirmed = true),
+            "Vault operation")
+    }
+
+    internal suspend fun pruneLockbox(id: String, password: ByteArray?, pin: Entry?, confirmed: LockboxCleanup?) =
+        try {
+            withLockbox(id) { cleanup(password, pin?.let { operations.checkedLocalPath(it) }, confirmed) }
+        } finally { password?.fill(0) }
+
+    internal suspend fun changeLockboxPassword(id: String, current: ByteArray, replacement: ByteArray) {
+        try {
+            withContext(Dispatchers.IO) {
+                val mount = checkNotNull(graph.fileVaults.lockbox(id))
+                mount.changePassword(current, replacement) {
+                    graph.fileVaults.lock(id)
+                    try {
+                        mount.backingDirectory?.let { fileVaultPasswords.forgetAt(it.path, VaultKind.LOCKBOX_LOCAL) }
+                        mount.remoteBookmark?.let { remoteVaultCredentials.forget(it.vaultId) }
+                    } catch (_: Exception) {
+                        showMessage("Password changed. Could not remove the saved sign-in.")
+                    }
+                }
+            }
+        } finally {
+            current.fill(0)
+            replacement.fill(0)
+        }
+    }
+
+    internal fun lockboxVersion(id: String) = graph.fileVaults.lockbox(id)?.catalogVersion
+    internal suspend fun lockboxCatalog(id: String) = withLockbox(id) { catalog() }
+    internal suspend fun browseLockbox(id: String, query: String, minTags: Int, maxTags: Int?) =
+        withLockbox(id) { browse(query, minTags, maxTags) }
+
+    private suspend fun <T> withLockbox(id: String, block: suspend LockboxStorageProvider.() -> T) =
+        withContext(Dispatchers.IO) {
+            val mount = checkNotNull(graph.fileVaults.lockbox(id))
+            val result = mount.block()
+            ensureActive()
+            check(graph.fileVaults.lockbox(id) === mount)
+            result
+        }
+
     internal fun hasLunaCryptDetails(id: String) = graph.fileVaults.hasLunaCryptDetails(id)
     internal suspend fun lunaCryptDetails(id: String) = graph.fileVaults.lunaCryptDetails(id)
     internal suspend fun fileVaultPasswordConfig(id: String) = graph.fileVaults.passwordConfig(id)
@@ -732,10 +848,12 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
             val config = directory.resolve(VAULT_FILE)
             val key = directory.resolve(KEY_FILE)
             when {
+                directory.toFile().canonicalFile.toPath() != directory -> LocalVaultFolder.INDIRECT
                 Files.isRegularFile(directory.resolve("gocryptfs.conf"), NOFOLLOW_LINKS) -> LocalVaultFolder.GOCRYPTFS
                 Files.isRegularFile(config, NOFOLLOW_LINKS) -> if (Files.isRegularFile(key, NOFOLLOW_LINKS))
                     LocalVaultFolder.CRYPTOMATOR else LocalVaultFolder.MISSING_KEY
                 Files.isRegularFile(key, NOFOLLOW_LINKS) -> LocalVaultFolder.MISSING_CONFIG
+                Files.isRegularFile(directory.resolve(LOCKBOX_HEAD), NOFOLLOW_LINKS) -> LocalVaultFolder.LOCKBOX
                 else -> Files.newDirectoryStream(directory).use {
                     when {
                         it.iterator().hasNext() -> LocalVaultFolder.NOT_EMPTY
@@ -749,13 +867,21 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         catch (_: SecurityException) { LocalVaultFolder.UNREADABLE }
     }
 
-    suspend fun openFileVault(folder: NodeRef, password: ByteArray, create: Boolean, cryptomator: Boolean = false,
+    suspend fun openFileVault(folder: NodeRef, password: ByteArray, create: Boolean, kind: VaultKind = VaultKind.GOCRYPTFS,
         acceptConfig: ((ByteArray) -> Boolean)? = null, verifyExisting: Boolean = false,
-        rememberedTitle: String? = null, verified: suspend (File, String) -> Unit = { _, _ -> }) {
+        rememberedTitle: String? = null, writable: Boolean = false, cipher: Int = 1, checkpoint: Entry? = null,
+        verified: suspend (File, String) -> Unit = { _, _ -> }) {
         var opening: StorageRoot? = null
         try {
             val backing = fileVaultBacking(folder)
-            val opened = graph.fileVaults.open(backing, password, create, cryptomator, verifyExisting, acceptConfig)
+            val opened = when (kind) {
+                VaultKind.LOCKBOX_LOCAL -> graph.fileVaults.openLocalLockbox(backing, lunaCryptCache, password,
+                    create, writable, cipher, verifyExisting, acceptConfig,
+                    checkpoint?.let { withContext(Dispatchers.IO) { operations.checkedLocalPath(it) } })
+                VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR -> graph.fileVaults.open(backing, password, create,
+                    kind == VaultKind.CRYPTOMATOR, verifyExisting, acceptConfig)
+                else -> error("Expected a local vault folder")
+            }
             val root = opened.root
             if (opened.newlyOpened) opening = root
             if (opened.newlyOpened || verifyExisting) verified(backing, root.ref.provider)
@@ -767,8 +893,16 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         }
     }
 
-    internal suspend fun testLocalVault(directory: File, password: ByteArray, cryptomator: Boolean): ByteArray =
-        graph.fileVaults.testLocal(directory, password, cryptomator)
+    internal suspend fun testLocalVault(directory: File, password: ByteArray, kind: VaultKind): ByteArray =
+        when (kind) {
+            VaultKind.LOCKBOX_LOCAL -> graph.fileVaults.testLocalLockbox(directory, lunaCryptCache, password)
+            VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR ->
+                graph.fileVaults.testLocal(directory, password, kind == VaultKind.CRYPTOMATOR)
+            else -> {
+                password.fill(0)
+                error("Expected a local vault folder")
+            }
+        }
 
     internal suspend fun canUseLunaCryptBacking(ref: NodeRef): Boolean = withContext(Dispatchers.IO) {
         findLunaCryptBacking(ref) != null
@@ -855,9 +989,14 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     private val remoteVaultCache get() = File(getApplication<Application>().cacheDir, "cryptomator")
 
     private suspend fun approvedVaultConnection(connection: RemoteVaultConnection) =
-        if (connection is RemoteVaultConnection.WebDav) withContext(Dispatchers.Default) {
-            connection.withRememberedApproval(_state.value.webDavCertificates)
-        } else connection
+        withContext(Dispatchers.Default) {
+            val approvals = _state.value.webDavCertificates
+            when (connection) {
+                is RemoteVaultConnection.WebDav -> connection.withRememberedApproval(approvals)
+                is RemoteVaultConnection.Lockbox -> connection.withRememberedApproval(approvals)
+                is RemoteVaultConnection.S3 -> connection
+            }
+        }
 
     internal suspend fun testRemoteVault(connection: RemoteVaultConnection, password: ByteArray): ByteArray = try {
         graph.fileVaults.testRemote(approvedVaultConnection(connection), remoteVaultCache, password)
@@ -865,10 +1004,11 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
 
     internal suspend fun openRemoteFileVault(connection: RemoteVaultConnection, password: ByteArray, create: Boolean,
         acceptConfig: ((ByteArray) -> Boolean)? = null, verifyExisting: Boolean = false, rememberedTitle: String? = null,
-        verified: suspend (String) -> Unit = {}) {
+        checkpoint: Entry? = null, verified: suspend (String) -> Unit = {}) {
         val opened = try {
             graph.fileVaults.openRemote(approvedVaultConnection(connection), remoteVaultCache, password, create,
-                verifyExisting = verifyExisting, acceptConfig = acceptConfig)
+                verifyExisting = verifyExisting, acceptConfig = acceptConfig,
+                checkpoint = checkpoint?.let { withContext(Dispatchers.IO) { operations.checkedLocalPath(it) } })
         } finally { password.fill(0) }
         try {
             if (opened.newlyOpened || verifyExisting) verified(opened.root.ref.provider)
@@ -935,26 +1075,11 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
             cancelArchiveOpening()
         }
         if (leaving || state.deleteCheck?.entries?.any { closed(it.ref) } == true) cancelDeleteCheck()
-        val closeOverlay = when (val overlay = state.overlay) {
-            is Overlay.CompareFolders -> closed(overlay.left) || overlay.right?.let(::closed) == true
-            is Overlay.Viewer -> closed(overlay.entry.ref)
-            is Overlay.Properties -> overlay.entries.any { closed(it.ref) }
-            is Overlay.EditMediaMetadata -> overlay.entries.any { closed(it.ref) }
-            is Overlay.ShareWithoutMetadata -> overlay.entries.any { closed(it.ref) }
-            is Overlay.FileConversion -> closed(overlay.entry.ref)
-            is Overlay.Opening -> closed(overlay.entry.ref)
-            is Overlay.Manifest -> closed(overlay.entry.ref)
-            is Overlay.Package -> closed(overlay.entry.ref)
-            is Overlay.Install -> closed(overlay.entry.ref)
-            is Overlay.ArchivePassword -> closed(overlay.entry.ref)
-            is Overlay.AddBookmark -> leaving || !retained(overlay.proposal)
-            is Overlay.EditBookmark -> leaving || !retained(overlay.bookmark)
-            is Overlay.Drop -> closed(overlay.destination) || overlay.entries.any { closed(it.ref) }
-            else -> leaving || state.clipboard?.entries?.any { closed(it.ref) } == true
-        }
+        val closeOverlay = state.overlay.referencesFile(leaving, state.clipboard, ::closed)
         if (closeOverlay) releaseEditor()
         if (pendingReveal?.let(::closed) == true) pendingReveal = null
         if (dragOrigin?.let(::closed) == true) dragOrigin = null
+        checkingDrop?.cancel()
         if (playbackResume?.ref?.let(::closed) == true) playbackResume = null
         synchronized(listings) { listings.keys.removeAll(::closed) }
         val roots = state.roots.filterNot { closed(it.ref) }
@@ -1272,7 +1397,8 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
             if (opened != null) { navigateRoot(opened); return }
             val entry = if (destination.containerFile) localLunaCryptFile(destination.backingPath) else withContext(Dispatchers.IO) {
                 val ref = requireNotNull(graph.local.refFor(destination.backingPath))
-                require(fileVaultAction(ref) in setOf(FileVaultAction.UNLOCK, FileVaultAction.CRYPTOMATOR_UNLOCK))
+                require(fileVaultAction(ref) in setOf(FileVaultAction.UNLOCK, FileVaultAction.CRYPTOMATOR_UNLOCK,
+                    FileVaultAction.LOCKBOX_UNLOCK))
                 graph.providers.provider(ref).stat(ref)
             }
             if (stillHere()) showOverlay(if (destination.containerFile) Overlay.OpenLunaCryptVault(entry) else Overlay.OpenBookmarkedVault(entry))
@@ -1531,19 +1657,22 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
                 val accumulated = ArrayList<Entry>(1024)
                 var lastPublished = 0L
                 var lastPublishedSize = 0
-                provider.list(ref).collect { batch ->
+                val prefix = if (cached == null && provider is BrowserListing) EntryOrdering.Prefix() else null
+                val batches = (provider as? BrowserListing)?.listForBrowser(ref) ?: provider.list(ref)
+                batches.collect { batch ->
                     ensureActive()
                     accumulated.addAll(batch)
-                    // Every publish re-sorts the whole list, so wait for both 150 ms and 50% growth. Cached
-                    // rows are replaced only by the complete listing.
+                    // Bound the cost of rebuilding visible rows. Keep cached rows until the full replacement is ready.
                     if (cached == null && System.nanoTime() - lastPublished > 150_000_000L &&
                         accumulated.size >= lastPublishedSize + (lastPublishedSize / 2).coerceAtLeast(256)) {
-                        publishEntries(accumulated, location, token)
+                        publishEntries(accumulated, location, token, prefix)
                         lastPublished = System.nanoTime()
                         lastPublishedSize = accumulated.size
                     }
                 }
-                publishEntries(accumulated, location, token)
+                if (prefix == null || !prefix.covers(accumulated.size, _state.value.entryOrdering)) {
+                    publishEntries(accumulated, location, token, prefix)
+                }
                 if (token == generation) cacheListing(ref, folder, path, key, accumulated.toList(), closed)
                 if (!ref.isVaultEntry) DebugLog.i(BROWSE) { "Listed $where: ${accumulated.size} items in ${DebugLog.millisSince(started)} ms" }
                 if (token == generation) _state.update { it.copy(loading = false, refreshing = false) }
@@ -1573,10 +1702,10 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         }
     }
 
-    private suspend fun publishEntries(entries: List<Entry>, location: Location, token: Long) {
+    private suspend fun publishEntries(entries: List<Entry>, location: Location, token: Long, prefix: EntryOrdering.Prefix?) {
         if (token != generation) return
         allEntries = entries.toList()
-        val (visible, runs) = orderedRows(allEntries) { token == generation } ?: return
+        val (visible, runs) = orderedRows(allEntries, prefix = prefix) { token == generation } ?: return
         if (token != generation) return
         val reveal = pendingReveal?.takeIf { want -> visible.any { it.ref == want } }
         if (reveal != null) pendingReveal = null
@@ -1627,13 +1756,14 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     private suspend fun orderedRows(
         entries: List<Entry>,
         presorted: Boolean = false,
+        prefix: EntryOrdering.Prefix? = null,
         current: () -> Boolean,
     ): Pair<List<Entry>, List<SectionRun>>? {
         while (current()) {
             val state = _state.value
             val order = state.entryOrdering
             val ordered = withContext(Dispatchers.Default) {
-                order.rows(entries, presorted, category = state.view is View.Category)
+                order.rows(entries, presorted, category = state.view is View.Category, prefix = prefix)
             }
             if (!current()) return null
             if (order == _state.value.entryOrdering) return ordered
@@ -1838,6 +1968,10 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     // A file URI can resolve to the same local file as a row in the previous listing.
     private fun fromExternalOpen(entry: Entry) = entry.ref.provider == graph.incoming.id || entry === externalEntry
 
+    internal fun canTransferFromViewer(entry: Entry) =
+        !fromExternalOpen(entry) && entry.ref.provider != graph.insideArchives.id &&
+            (!entry.ref.isVaultEntry || graph.fileVaults.allowsAccess(entry.ref.provider))
+
     internal fun canSaveIncoming(entry: Entry): Boolean = entry == externalEntry && fromExternalOpen(entry)
 
     internal fun requestIncomingSave(entry: Entry) {
@@ -1867,12 +2001,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         val sources = entries.zip(names) { entry, name ->
             entry.copy(ref = if (drop == null && canSaveIncoming(entry)) requireNotNull(externalSource) else entry.ref, name = name)
         }
-        require(!folder.isVaultEntry || vaultConfirmed) { "Confirm the transfer into the vault" }
-        requireNotNull(files.folderForSaving(folder)) { "This folder is read-only" }
-        val staging = withContext(Dispatchers.IO) {
-            (graph.providers.provider(folder) as? PathAddressable)?.pathOf(folder)?.let(graph.incoming::ownsDirectory) == true
-        }
-        require(!staging) { "Choose a folder outside Luna’s temporary files" }
+        withContext(Dispatchers.IO) { files.checkSaveDestination(folder, null, vaultConfirmed) }
         val vault = folder.provider.takeIf { folder.isVaultEntry }
         // The vault input already holds the chosen name for this unlock session.
         val name = names.singleOrNull().takeIf { vault == null }
@@ -2128,6 +2257,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     }
 
     fun beginDrag(entry: Entry): List<Entry> {
+        checkingDrop?.cancel()
         val state = _state.value
         val selected = if (entry.ref in state.selected) state.selected else state.selected + entry.ref
         val entries = state.entries.filter { it.ref in selected }
@@ -2140,26 +2270,91 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         return entries
     }
 
-    fun dropOnto(entries: List<Entry>, destination: NodeRef, title: String) {
+    internal fun dropOnto(entries: List<Entry>, destination: NodeRef, title: String): Job? {
         val sources = entries.filter { it.ref != destination }
-        if (sources.isEmpty()) { showMessage("A folder cannot be dropped into itself"); return }
-        // A drop back into the source folder would only collide with itself.
-        if (destination == dragOrigin) { showMessage("Already in $title"); return }
-        when (_state.value.dropAction) {
-            DropAction.ASK -> showOverlay(Overlay.Drop(sources, destination, title))
-            DropAction.COPY -> dropInto(sources, destination, move = false, verify = _state.value.session.verifyDrop)
-            DropAction.MOVE -> dropInto(sources, destination, move = true, verify = _state.value.session.verifyDrop)
+        if (sources.isEmpty()) { showMessage("A folder cannot be dropped into itself"); return null }
+        if (destination == dragOrigin) { showMessage("Already in this folder"); return null }
+        val state = _state.value
+        if (state.overlay != null || pickerLocationAllowed != null) return null
+        if (destination.isVaultEntry && !graph.fileVaults.allowsAccess(destination.provider) ||
+            sources.any { it.ref.isVaultEntry && !graph.fileVaults.allowsAccess(it.ref.provider) }) return null
+        val action = state.dropAction
+        val verify = state.session.verifyDrop
+        return withDropTarget(sources, destination) {
+            if (action == DropAction.ASK || action == DropAction.MOVE && !sources.canMoveFiles) {
+                showOverlay(Overlay.Drop(sources, destination, title))
+            } else {
+                submitDrop(sources, destination, action == DropAction.MOVE, verify)
+            }
         }
     }
 
     fun dropInto(entries: List<Entry>, destination: NodeRef, move: Boolean, verify: Boolean? = null) {
         if (entries.isEmpty()) return
+        if (move && !entries.canMoveFiles) { showMessage("These items cannot be moved"); return }
+        withDropTarget(entries, destination) { submitDrop(entries, destination, move, verify) }
+    }
+
+    private fun withDropTarget(entries: List<Entry>, destination: NodeRef, ready: () -> Unit): Job? {
+        checkingDrop?.cancel()
+        if (!entries.canCopyFiles) { showMessage("These items cannot be copied"); return null }
+        if (operations.rejectsVaultArchiveEdit(destination, entries.any { it.ref.isVaultEntry })) return null
+        val ids = entries.mapTo(mutableSetOf(destination.provider)) { it.ref.provider }
+        val providers = graph.providers.all.filter { it.id in ids }
+        fun available(): Boolean {
+            val current = graph.providers.all
+            return providers.size == ids.size && providers.all { provider ->
+                current.any { it === provider } &&
+                    (provider !is MountedFileVault || graph.fileVaults.allowsAccess(provider.id))
+            }
+        }
+        if (!available()) { showMessage("Storage is no longer available"); return null }
+        val state = _state.value
+        val known = state.directory?.takeIf { it.ref == destination }
+            ?: state.entries.firstOrNull { it.ref == destination }?.takeUnless(::needsCreateCheck)
+        if (known != null) {
+            if (known.canReceiveFiles) ready() else showMessage("This folder is read-only")
+            return null
+        }
+        val answer = state.overlay as? Overlay.Drop
+        if (answer?.destination == destination && entries === answer.entries) {
+            // The destination was checked before offering this exact selection.
+            ready()
+            return null
+        }
+        val token = generation
+        val tabId = state.activeTabId
+        val screen = state.screen
+        val targetTab = state.tabs.firstOrNull { it.location.ref == destination }?.id
+        return viewModelScope.launch {
+            val writable = try {
+                files.folderForSaving(destination) != null
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
+            ensureActive()
+            val current = _state.value
+            if (generation != token || current.activeTabId != tabId || current.screen != screen ||
+                current.overlay != null || current.vaultShare != null || current.deleteCheck != null ||
+                current.saveIncoming.isNotEmpty() || operations.vaultPrompt.value != null || !available()) return@launch
+            if (targetTab != null && current.tabs.none { it.id == targetTab && it.location.ref == destination }) return@launch
+            when (writable) {
+                null -> showMessage("Could not open the destination folder")
+                false -> showMessage("This folder is read-only")
+                true -> ready()
+            }
+        }.also { checkingDrop = it }
+    }
+
+    private fun submitDrop(entries: List<Entry>, destination: NodeRef, move: Boolean, verify: Boolean?) {
         operations.submit(OperationRequest(
             type = if (move) OperationType.MOVE else OperationType.COPY,
             sources = entries.map { it.ref }, destination = destination, verify = verify,
             conflictPolicy = ConflictPolicy.ASK,
             expectedSources = operations.guardedSources(entries),
-        ), "${if (move) "Move" else "Copy"} ${entries.size} item(s)")
+        ), "${if (move) "Move" else "Copy"} ${entries.size} item(s)", allowImportOptions = entries.canMoveFiles)
     }
 
     fun inspectOperation(id: String) {
@@ -2540,10 +2735,14 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         if (match != null) { openMatchedLocation(match, containing = true); return }
         val tabId = _state.value.activeTabId
         viewModelScope.launch {
-            val located = withContext(Dispatchers.IO) { resolver.crumbsTo(entry.ref) }
+            val located = withContext(Dispatchers.IO) {
+                try { resolver.crumbsTo(entry.ref) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { ensureActive(); null }
+            }
             // Parking and navigating act on the front tab, which has to be the one that asked.
-            if (_state.value.activeTabId != tabId) return@launch
-            if (located == null) showUnreachable(entry.name)
+            if (_state.value.activeTabId != tabId || entry.ref.isVaultEntry && entry.ref.provider !in unlockedFileVaults.value) return@launch
+            if (located == null) showUnreachable(if (entry.ref.isVaultEntry) "this vault file" else entry.name)
             else {
                 // Select through pendingReveal once the listing arrives; loading clears the selection.
                 parkFlatView()

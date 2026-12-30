@@ -130,6 +130,9 @@ data class Preferences(
     val vaultLockTimeoutMinutes: Int = 5,
     val blockVaultScreenshots: Boolean = true,
     val moveOnVaultImport: Boolean = false,
+    val lockboxGalleryByDefault: Boolean = false,
+    val lockboxWritesByDefault: Boolean = false,
+    val lockboxWriteOverrides: Map<String, Boolean> = emptyMap(),
     val appScreenLock: Boolean = false,
     val appScreenLockTimeoutSeconds: Int = 0,
     val playbackWhileAppLocked: Boolean = true,
@@ -155,6 +158,7 @@ data class Preferences(
     val largeDeleteGb: Int = 10,
     /** 0.7 to 1.6; applied as a density multiplier. */
     val uiScale: Float = 1f,
+    val thumbnailPercentages: Map<ThumbnailContext, Int> = emptyMap(),
     val colorfulIcons: Boolean = true,
     /** How far hidden items fade when shown, in percent; 0 leaves them as they are. */
     val hiddenIconFade: Int = 65,

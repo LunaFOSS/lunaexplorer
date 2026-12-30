@@ -77,6 +77,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -89,7 +90,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.ui.PlayerView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.lunaexplorer.app.model.QueueItem
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.NodeRef
+import com.lunaexplorer.core.vaultTransfer
 import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.core.validateName
@@ -118,8 +122,20 @@ internal fun parseClipTime(text: String): Long? {
 }
 
 private data class ClipSaveRequest(val name: String, val start: Long, val end: Long, val burn: Boolean, val verify: Boolean)
-private data class QueuedVideoClip(val id: String, val name: String, val destination: String)
-private data class ClipOverwrite(val folder: Entry, val destination: String, val clip: ClipSaveRequest)
+private data class QueuedVideoClip(val id: String, val name: String)
+private data class ClipOverwrite(val target: ClipDestination, val clip: ClipSaveRequest)
+private data class ClipApproval(val title: String, val clip: ClipSaveRequest)
+
+// The parent viewer displays ordinary media and can be captured. Never retain
+// the vault breadcrumb here or pass private queue details into its status UI.
+internal class ClipDestination(val ref: NodeRef, path: String) {
+    val vault = ref.provider.takeIf { ref.isVaultEntry }
+    val label = if (vault == null) path else "Vault"
+    val transfer = vaultTransfer(emptyList(), ref, generated = true)
+
+    fun status(item: QueueItem?): QueueItem? = if (item == null || vault == null) item else
+        QueueItem(item.id, "Vault operation", item.status, bytes = item.bytes, cancelRequested = item.cancelRequested)
+}
 
 @Composable
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -135,8 +151,8 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
     var verify by rememberSaveable(entry.ref) { mutableStateOf(browserState.preferences.verifyTransfers) }
     var pending by remember { mutableStateOf<ClipSaveRequest?>(null) }
     var overwrite by remember { mutableStateOf<ClipOverwrite?>(null) }
-    var vaultSave by remember { mutableStateOf<(() -> Unit)?>(null) }
-    var savingTo by remember { mutableStateOf<String?>(null) }
+    var vaultSave by remember { mutableStateOf<ClipApproval?>(null) }
+    var destination by remember { mutableStateOf<ClipDestination?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     var exportProgress by remember { mutableStateOf<VideoClipProgress?>(null) }
     var job by remember { mutableStateOf<Job?>(null) }
@@ -163,12 +179,26 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
     val close = { job?.cancel(); frameJob?.cancel(); player.pause(); onDismiss() }
     BackHandler(onBack = close)
 
-    fun save(folder: Entry, destination: String, clip: ClipSaveRequest, vaultConfirmed: Boolean, overwriteOriginal: Boolean = false) {
+    val target = destination
+    val screenshots = LocalVaultScreenshots.current
+    ProtectDialogOverview(target?.vault != null && screenshots.block)
+    val available = saveVaultsAvailable(viewModel.unlockedFileVaults, emptySet(), target?.vault, job) {
+        vaultSave = null
+        destination = null
+        queued = null
+        close()
+        viewModel.showMessage("Vault closed. Clip save dismissed.")
+    }
+    if (!available) return
+
+    fun save(folder: ClipDestination, clip: ClipSaveRequest, overwriteOriginal: Boolean = false) {
+        destination = folder
+        fun unlocked() = viewModel.unlockedFileVaults.value.allowsSave(emptySet(), folder.vault)
+        if (!unlocked()) return
         player.pause()
         frameJob?.cancel()
         failure = null
         exportProgress = null
-        savingTo = destination
         val request = scope.launch(start = CoroutineStart.LAZY) {
             var owned: File? = null
             try {
@@ -181,17 +211,24 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
                 exportVideoClip(context, player.source,
                     VideoClipRequest(clip.start, clip.end, clip.burn, selection), output) { exportProgress = it }
                 exportProgress = null
-                val operationId = viewModel.files.saveClip(output, folder.ref, clip.name, vaultConfirmed, replacement, clip.verify)
+                ensureActive()
+                if (!unlocked()) return@launch
+                val operationId = viewModel.files.saveClip(output, folder.ref, clip.name, folder.transfer != null, replacement, clip.verify)
                 owned = null
-                queued = QueuedVideoClip(operationId, clip.name, destination)
+                ensureActive()
+                if (unlocked()) queued = QueuedVideoClip(operationId, clip.name)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 ensureActive()
-                failure = error.message ?: "This clip could not be saved"
+                failure = if (folder.vault != null) "This clip could not be saved to the vault"
+                    else error.message ?: "This clip could not be saved"
             } finally {
                 try { withContext(NonCancellable + Dispatchers.IO) { owned?.delete() } }
-                finally { job = null }
+                finally {
+                    job = null
+                    if (queued == null && unlocked()) destination = null
+                }
             }
         }
         job = request
@@ -201,9 +238,9 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
     Column(Modifier.fillMaxSize()) {
         ViewerBar("Cut video", close)
         val saved = queued
-        if (saved != null) {
-            VideoClipSaveStatus(saved.id, saved.name, saved.destination,
-                browserState.operations.firstOrNull { it.id == saved.id }, onDismiss = onDismiss,
+        if (saved != null && target != null) {
+            VideoClipSaveStatus(saved.id, saved.name, target.label,
+                target.status(browserState.operations.firstOrNull { it.id == saved.id }), onDismiss = onDismiss,
                 onOperations = { viewModel.showOverlay(Overlay.Queue) })
         } else {
             VideoClipEditor(
@@ -239,7 +276,7 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
                 stepping = frameJob != null,
                 buffering = player.buffering,
                 readPosition = { player.refreshPosition(); player.framePosition },
-                savingTo = savingTo,
+                savingTo = target?.label,
                 verify = verify, onVerify = { verify = it },
                 onSave = { name, start, end, burn ->
                     player.pause()
@@ -268,14 +305,18 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
             sameFolder = sameFolder, onOverwrite = originalFolder?.let { folder ->
                 {
                     val path = sameFolder?.takeIf { it.ref == folder.ref }?.crumbs?.joinToString(" / ") { it.name } ?: folder.name
-                    overwrite = ClipOverwrite(folder, path, choosing.copy(name = entry.name))
+                    overwrite = ClipOverwrite(ClipDestination(folder.ref, path), choosing.copy(name = entry.name))
                 }
             },
             onChoose = { folder, path ->
                 pending = null
-                val vault = folder.ref.isVaultEntry
-                val render = { save(folder, path, choosing, vaultConfirmed = vault) }
-                if (vault && !viewModel.state.value.session.skipVaultTransferWarning) vaultSave = render else render()
+                val chosen = ClipDestination(folder.ref, path)
+                val warning = chosen.transfer.warning(viewModel.state.value.session.skipVaultTransferWarning)
+                if (warning == null) save(chosen, choosing)
+                else {
+                    destination = chosen
+                    vaultSave = ClipApproval(warning, choosing)
+                }
             })
     }
     overwrite?.let { replacing ->
@@ -284,20 +325,25 @@ internal fun VideoClipScreen(entry: Entry, player: MediaPlayback, viewModel: Bro
             confirmButton = { TextButton(onClick = {
                 pending = null
                 overwrite = null
-                save(replacing.folder, replacing.destination, replacing.clip, vaultConfirmed = false, overwriteOriginal = true)
+                save(replacing.target, replacing.clip, overwriteOriginal = true)
             }) { Text("Overwrite") } },
             dismissButton = { TextButton(onClick = { overwrite = null }) { Text("Cancel") } })
     }
-    vaultSave?.let { render ->
+    val approval = vaultSave
+    if (approval != null && target != null) {
         var skip by remember { mutableStateOf(false) }
-        AlertDialog(onDismissRequest = { vaultSave = null }, title = { Text("Transfer into vault?") },
+        val cancel = { vaultSave = null; destination = null }
+        AlertDialog(onDismissRequest = cancel, title = { Text(approval.title) },
+            properties = DialogProperties(securePolicy = screenshots.dialog(target.vault)),
             text = { SwitchRow("Skip transfer warnings this session", skip) { skip = it } },
             confirmButton = { TextButton(onClick = {
-                if (skip) viewModel.rememberForSession(skipVaultTransferWarning = true)
-                vaultSave = null
-                render()
+                if (viewModel.unlockedFileVaults.value.allowsSave(emptySet(), target.vault)) {
+                    if (skip) viewModel.rememberForSession(skipVaultTransferWarning = true)
+                    vaultSave = null
+                    save(target, approval.clip)
+                }
             }) { Text("Save") } },
-            dismissButton = { TextButton(onClick = { vaultSave = null }) { Text("Cancel") } })
+            dismissButton = { TextButton(onClick = cancel) { Text("Cancel") } })
     }
 }
 

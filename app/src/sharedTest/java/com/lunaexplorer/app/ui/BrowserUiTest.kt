@@ -60,6 +60,13 @@ abstract class BrowserUiTest {
         compose.onNode(hasText("alpha") and hasClickAction() and hasAnyDescendant(hasContentDescription("Select alpha"))).performClick()
     }
 
+    protected fun openVaultChoices() {
+        openFolderActions()
+        val section = hasText("Vault") and hasAnyAncestor(isPopup())
+        awaitCondition("Vault choices available", 10_000) { compose.onAllNodes(section).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNode(section).performScrollTo().performClick()
+    }
+
     protected fun openFolderActions() {
         val folderActions = compose.onNodeWithContentDescription("Folder actions")
         if (generateSequence(folderActions.fetchSemanticsNode().parent) { it.parent }

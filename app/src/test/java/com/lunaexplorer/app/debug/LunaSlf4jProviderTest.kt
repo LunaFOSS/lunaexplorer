@@ -18,7 +18,7 @@ class LunaSlf4jProviderTest {
     private var previous: DebugLog? = null
     private lateinit var log: DebugLog
     private val logger by lazy {
-        LunaSlf4jProvider().apply { initialize() }.loggerFactory.getLogger("com.hierynomus.smbj.session.Session")
+        LunaSlf4jProvider().apply { initialize() }.loggerFactory.getLogger("example.session.Session")
     }
 
     @Before fun install() {
@@ -57,21 +57,23 @@ class LunaSlf4jProviderTest {
         assertFalse(text.contains("every byte"))
     }
 
-    @Test fun `the loggers that write a line per packet are kept to info and above`() {
+    @Test fun `SMB sessions and async protocol errors do not record vault details`() {
         log.setRecording(true)
         val loggers = LunaSlf4jProvider().loggerFactory
-        val reader = loggers.getLogger("com.hierynomus.smbj.transport.tcp.direct.DirectTcpPacketReader")
-        val promise = loggers.getLogger("com.hierynomus.protocol.commons.concurrent.Promise")
-
-        assertFalse(reader.isDebugEnabled)
-        reader.debug("Received packet {}", "SMB2_READ with message id << 7 >>")
-        promise.debug("Setting << {} >> to `{}`", "7", "SMB2_READ")
-        reader.info("PacketReader error, got exception.", SocketTimeoutException("Read timed out"))
-
+        for (name in listOf(
+            "com.hierynomus.smbj.session.Session",
+            "com.hierynomus.smbj.transport.tcp.direct.DirectTcpPacketReader",
+            "com.hierynomus.protocol.commons.concurrent.Promise",
+        )) {
+            val source = loggers.getLogger(name)
+            assertFalse(source.isDebugEnabled)
+            assertFalse(source.isErrorEnabled)
+            source.debug("Received packet {}", "secret")
+            source.info("Connected to {} as {}", "vault.host", "account")
+            source.error("Read error", IOException("secret path"))
+        }
         val text = log.snapshot().text
-        assertFalse(text, text.contains("Received packet"))
-        assertFalse(text, text.contains("Setting <<"))
-        assertTrue(text, text.contains("I DirectTcpPacketReader [") && text.contains("PacketReader error, got exception."))
+        assertFalse(text, text.contains("secret") || text.contains("vault.host") || text.contains("account"))
     }
 
     @Test fun `SLF4J finds the provider by the name the app gives it`() {

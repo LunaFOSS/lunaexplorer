@@ -18,8 +18,9 @@ import java.util.concurrent.ConcurrentHashMap
 class LunaSlf4jProvider : SLF4JServiceProvider {
     private val loggers = ConcurrentHashMap<String, Logger>()
     private val factory = ILoggerFactory { name ->
-        // SSHJ logs raw malformed packets and untrusted server messages, which may contain credentials.
-        if (name.startsWith("net.schmizz.") || name.startsWith("com.hierynomus.sshj.")) NOPLogger.NOP_LOGGER
+        // SSHJ can log credentials. SMBJ logs hosts, paths and accounts, including from
+        // packet reader threads that outlive a vault session and its cancellation scope.
+        if (name.startsWith("net.schmizz.") || name.startsWith("com.hierynomus.")) NOPLogger.NOP_LOGGER
         else loggers.getOrPut(name) { BridgedLogger(name) }
     }
     private val markers = BasicMarkerFactory()
@@ -34,13 +35,12 @@ class LunaSlf4jProvider : SLF4JServiceProvider {
 
 private class BridgedLogger(private val loggerName: String) : LegacyAbstractLogger() {
     private val tag = loggerName.substringAfterLast('.')
-    private val chatty = CHATTY.any { loggerName.startsWith(it) }
 
     private val recording: Boolean get() = DebugLog.installed?.enabled == true
 
     override fun getName(): String = loggerName
     override fun isTraceEnabled(): Boolean = false
-    override fun isDebugEnabled(): Boolean = recording && !chatty
+    override fun isDebugEnabled(): Boolean = recording
     override fun isInfoEnabled(): Boolean = recording
     override fun isWarnEnabled(): Boolean = recording
     override fun isErrorEnabled(): Boolean = recording
@@ -54,7 +54,7 @@ private class BridgedLogger(private val loggerName: String) : LegacyAbstractLogg
         throwable: Throwable?,
     ) {
         val log = DebugLog.installed ?: return
-        if (!log.enabled || level == Level.TRACE || (level == Level.DEBUG && chatty)) return
+        if (!log.enabled || level == Level.TRACE) return
         @Suppress("UNCHECKED_CAST")
         val message = MessageFormatter.basicArrayFormat(messagePattern, arguments as Array<Any?>?) ?: ""
         val mapped = when (level) {
@@ -66,17 +66,3 @@ private class BridgedLogger(private val loggerName: String) : LegacyAbstractLogg
         log.log(mapped, tag, message, throwable)
     }
 }
-
-/** Logger name prefixes whose DEBUG output is per-packet or includes authentication details. */
-private val CHATTY = listOf(
-    "com.hierynomus.smbj.transport.",
-    "com.hierynomus.protocol.commons.concurrent.",
-    "com.hierynomus.protocol.commons.buffer.",
-    "com.hierynomus.smbj.connection.Connection",
-    "com.hierynomus.smbj.connection.packet.",
-    "com.hierynomus.smbj.connection.PacketEncryptor",
-    "com.hierynomus.smbj.connection.PacketSignatory",
-    "com.hierynomus.smbj.share.SMB2Writer",
-    "com.hierynomus.smbj.auth.NtlmAuthenticator",
-    "com.hierynomus.asn1.",
-)

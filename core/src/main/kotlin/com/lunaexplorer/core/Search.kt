@@ -31,15 +31,21 @@ data class SearchFilter(
     val comment: String = "",
 ) {
     /** Compiled once. An invalid pattern throws from the constructor. */
-    private val pattern: Regex? = compiled(query)
-    private val textPattern: Regex? = compiled(text)
-    private val commentPattern: Regex? = compiled(comment)
+    private val nameFilter = compiled(query)
+    private val textPattern = if (regex) compiled(text)?.pattern else null
+    private val commentFilter = compiled(comment)
+    private val minimum = minSize?.let { NumberFilter(FilterOperator.AT_LEAST, it) }
+    private val maximum = maxSize?.let { NumberFilter(FilterOperator.AT_MOST, it) }
+    private val after = modifiedAfter?.let { NumberFilter(FilterOperator.AT_LEAST, it) }
+    private val before = modifiedBefore?.let { NumberFilter(FilterOperator.AT_MOST, it) }
 
     val usesAnnotations: Boolean get() = tag.isNotEmpty() || comment.isNotEmpty()
 
-    private fun compiled(source: String): Regex? = if (!regex || source.isEmpty()) null else runCatching {
-        Regex(source, if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE))
-    }.getOrElse { throw StorageException(StorageError.INVALID_NAME, "That is not a valid pattern: ${it.message}") }
+    private fun compiled(source: String): TextFilter? = if (source.isEmpty()) null else try {
+        TextFilter(if (regex) FilterOperator.REGEX else FilterOperator.CONTAINS, source, caseSensitive)
+    } catch (failure: IllegalArgumentException) {
+        throw StorageException(StorageError.INVALID_NAME, "That is not a valid pattern: ${failure.message}")
+    }
 
     init {
         require(maxResults > 0) { "Result limit must be positive" }
@@ -49,25 +55,16 @@ data class SearchFilter(
         require(modifiedAfter == null || modifiedBefore == null || modifiedAfter <= modifiedBefore) { "Start date must not follow end date" }
     }
 
-    private fun nameMatches(name: String): Boolean = when {
-        query.isEmpty() -> true
-        pattern != null -> pattern.containsMatchIn(name)
-        else -> name.contains(query, ignoreCase = !caseSensitive)
-    }
-
     /** Everything but [text], which takes reading the file. */
     fun matches(entry: Entry, annotation: FileAnnotation? = null): Boolean =
-        (includeHidden || !entry.hidden) && nameMatches(entry.name) &&
+        (includeHidden || !entry.hidden) && nameFilter?.matches(entry.name) != false &&
         (type == SearchType.ANY || (type == SearchType.FOLDERS) == entry.directory) &&
-        (minSize == null || entry.size?.let { it >= minSize } == true) &&
-        (maxSize == null || entry.size?.let { it <= maxSize } == true) &&
-        (modifiedAfter == null || entry.modified?.let { it >= modifiedAfter } == true) &&
-        (modifiedBefore == null || entry.modified?.let { it <= modifiedBefore } == true) &&
-        (tag.isEmpty() || annotation?.tags?.contains(tag) == true) &&
-        (comment.isEmpty() || annotation?.comment?.let(::commentMatches) == true)
-
-    private fun commentMatches(value: String): Boolean =
-        commentPattern?.containsMatchIn(value) ?: value.contains(comment, ignoreCase = !caseSensitive)
+        (minimum == null || entry.size?.let(minimum::matches) == true) &&
+        (maximum == null || entry.size?.let(maximum::matches) == true) &&
+        (after == null || entry.modified?.let(after::matches) == true) &&
+        (before == null || entry.modified?.let(before::matches) == true) &&
+        (tag.isEmpty() || annotation.hasTag(tag)) &&
+        (commentFilter == null || annotation?.comment?.let(commentFilter::matches) == true)
 
     /** Whether the bytes of [input] hold [text]. [stillWanted] is called between blocks and throws to give up. */
     fun textIn(input: InputStream, stillWanted: () -> Unit): Boolean =

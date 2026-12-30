@@ -44,16 +44,23 @@ internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel
     choosing?.let { kind ->
         LocalVaultFolderChooser(viewModel, kind, preferences.showHidden, { choosing = null }) { folder ->
             choosing = null
-            viewModel.showOverlay(Overlay.OpenLocalVault(folder, kind == VaultKind.CRYPTOMATOR))
+            viewModel.showOverlay(Overlay.OpenLocalVault(folder, kind))
         }
     }
     if (location.vaultFormat != null) {
         SectionHeading("Storage")
         for (kind in VaultKind.entries.filter { it.format == location.vaultFormat }) {
             SettingsLink(kind.storageName, "") {
-                if (kind == VaultKind.WEBDAV || kind == VaultKind.S3) navigate(location.copy(vaultKind = kind))
+                if (kind.remote) navigate(location.copy(vaultKind = kind))
                 else choosing = kind
             }
+        }
+        if (location.vaultFormat == VaultFormat.LOCKBOX) {
+            SettingsSectionHeading("Defaults")
+            SwitchRow("Open Lockbox searches in gallery view", preferences.lockboxGalleryByDefault) {
+                onChange(preferences.copy(lockboxGalleryByDefault = it))
+            }
+            LockboxWriteSettings(preferences, viewModel, onChange)
         }
         return
     }
@@ -62,6 +69,7 @@ internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel
     SettingsLink(VaultFormat.GOCRYPTFS.title, "") { choosing = VaultKind.GOCRYPTFS }
     SettingsLink(VaultFormat.CRYPTOMATOR.title, "") { navigate(location.copy(vaultFormat = VaultFormat.CRYPTOMATOR)) }
     SettingsLink(VaultFormat.LUNACRYPT.title, "") { navigate(location.copy(vaultFormat = VaultFormat.LUNACRYPT)) }
+    SettingsLink(VaultFormat.LOCKBOX.title, "") { navigate(location.copy(vaultFormat = VaultFormat.LOCKBOX)) }
     SettingsSectionHeading("Security")
     SwitchRow("Block screenshots in vaults", preferences.blockVaultScreenshots) {
         onChange(preferences.copy(blockVaultScreenshots = it))
@@ -75,7 +83,7 @@ internal fun VaultSettings(preferences: Preferences, viewModel: BrowserViewModel
         label = { Text("Background vault lock timeout (minutes)") }, singleLine = true,
         isError = minutes.toIntOrNull()?.let { it < 0 } ?: true,
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-    SettingsLink("Credential vault", "Local vault passwords, WebDAV logins and S3 credentials") {
+    SettingsLink("Credential vault", "Local vault passwords, WebDAV and SMB logins, and S3 credentials") {
         navigate(SettingsLocation(SettingsPage.CREDENTIALS))
     }
     SettingsSectionHeading("Imports")
@@ -132,18 +140,22 @@ private fun VaultThumbnailCacheBudget(sizeMiB: Int, onChange: (Int) -> Unit) {
     }
 }
 
-internal enum class VaultFormat(val title: String) { GOCRYPTFS("gocryptfs"), CRYPTOMATOR("Cryptomator"), LUNACRYPT("LunaCrypt") }
+internal enum class VaultFormat(val title: String) {
+    GOCRYPTFS("gocryptfs"), CRYPTOMATOR("Cryptomator"), LUNACRYPT("LunaCrypt"), LOCKBOX("LunaLockbox")
+}
 
 internal val VaultKind.format: VaultFormat get() = when (this) {
     VaultKind.GOCRYPTFS -> VaultFormat.GOCRYPTFS
     VaultKind.CRYPTOMATOR, VaultKind.WEBDAV, VaultKind.S3 -> VaultFormat.CRYPTOMATOR
     VaultKind.LUNACRYPT -> VaultFormat.LUNACRYPT
+    VaultKind.LOCKBOX_LOCAL, VaultKind.LOCKBOX_WEBDAV, VaultKind.LOCKBOX_SMB -> VaultFormat.LOCKBOX
 }
 
 internal val VaultKind.formatName get() = format.title
 internal val VaultKind.storageName: String get() = when (this) {
-    VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT -> "Local"
-    VaultKind.WEBDAV -> "WebDAV"
+    VaultKind.GOCRYPTFS, VaultKind.CRYPTOMATOR, VaultKind.LUNACRYPT, VaultKind.LOCKBOX_LOCAL -> "Local"
+    VaultKind.WEBDAV, VaultKind.LOCKBOX_WEBDAV -> "WebDAV"
+    VaultKind.LOCKBOX_SMB -> "SMB"
     VaultKind.S3 -> "S3"
 }
 internal val VaultKind.displayName get() = "$formatName · $storageName"

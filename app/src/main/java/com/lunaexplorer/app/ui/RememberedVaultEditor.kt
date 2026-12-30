@@ -14,11 +14,12 @@ import com.lunaexplorer.app.storage.SavedFileVaultPassword
 import com.lunaexplorer.app.storage.SavedRemoteVaultCredentials
 import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.app.storage.VaultLocked
-import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
+import com.lunaexplorer.app.storage.remoteConnection
+import com.lunaexplorer.app.storage.remoteLocationId
+import com.lunaexplorer.app.storage.vaultPasswordBacking
 import com.lunaexplorer.app.storage.cryptomator.WebDavCertificate
 import com.lunaexplorer.app.storage.cryptomator.WebDavCertificateException
-import com.lunaexplorer.app.storage.cryptomator.cryptomatorPasswordDigest
-import com.lunaexplorer.app.storage.gocryptfs.gocryptfsConfigDigest
+import com.lunaexplorer.app.storage.folderPasswordDigest
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -33,11 +34,7 @@ private data class VaultLoginChanges(val password: String = "", val server: Stri
 
 private fun RememberedVault.withEditedId(original: RememberedVault): RememberedVault {
     if (local || original.sameCredentialTarget(this)) return this
-    val id = when (kind) {
-        VaultKind.WEBDAV -> RemoteVaultConnection.WebDav(endpoint, account, "").locationId
-        VaultKind.S3 -> RemoteVaultConnection.S3.locationId(endpoint, region, bucket, prefix, account)
-        else -> error("Expected a remote vault")
-    }
+    val id = kind.remoteLocationId(endpoint, region, bucket, prefix, account)
     return copy(remoteId = id)
 }
 
@@ -73,12 +70,11 @@ private suspend fun BrowserViewModel.verifyVaultEdit(
         val server = changes.server ?: saved?.serverPassword.orEmpty()
         val token = changes.token ?: saved?.sessionToken.orEmpty()
         val config = if (target.containerFile) testLunaCryptVault(File(target.path), pass.copyOf(), localPassword?.configDigest)
-            else if (target.local) testLocalVault(File(target.path), pass.copyOf(), target.kind == VaultKind.CRYPTOMATOR)
-            else if (target.kind == VaultKind.S3) testRemoteVault(RemoteVaultConnection.S3(target.endpoint, target.region,
-                target.bucket, target.prefix, username, server, token), pass.copyOf())
+            else if (target.local) testLocalVault(File(target.path), pass.copyOf(), target.kind)
             else {
                 suspend fun test(certificate: WebDavCertificate?) =
-                    testRemoteVault(RemoteVaultConnection.WebDav(target.endpoint, username, server, certificate), pass.copyOf())
+                    testRemoteVault(target.kind.remoteConnection(target.endpoint, target.region, target.bucket, target.prefix,
+                        username, server, token, approvedCertificate = certificate), pass.copyOf())
                 try { test(null) } catch (error: WebDavCertificateException) {
                     currentCoroutineContext().ensureActive()
                     test(review(error.certificate) ?: return null)
@@ -93,7 +89,7 @@ private suspend fun BrowserViewModel.verifyVaultEdit(
                 rememberedVaults.update(original, checked) { record ->
                     when {
                         record.containerFile -> fileVaultPasswords.saveLunaCrypt(File(record.path), checked.configDigest.hexToByteArray(), pass)
-                        record.local -> fileVaultPasswords.save(File(record.path), config, pass)
+                        record.local -> fileVaultPasswords.save(File(record.path), config, pass, record.kind)
                         else -> remoteVaultCredentials.save(SavedRemoteVaultCredentials(record, username, server, pass.decodeToString(), token))
                     }
                 }
@@ -154,7 +150,7 @@ internal fun RememberedVaultEditor(record: RememberedVault, viewModel: BrowserVi
         }
     }
     val validLogin = (keep || changes.password.isNotEmpty()) &&
-        (record.kind != VaultKind.S3 || draft.account.isNotEmpty() && (keep || !changes.server.isNullOrEmpty()))
+        (record.kind.webDav || record.local || draft.account.isNotEmpty() && (keep || !changes.server.isNullOrEmpty()))
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionHeading(draft.kind.displayName)
@@ -166,20 +162,20 @@ internal fun RememberedVaultEditor(record: RememberedVault, viewModel: BrowserVi
                 Text(if (record.containerFile) "Choose file" else "Choose folder")
             }
         } else {
-            val dav = record.kind == VaultKind.WEBDAV
-            VaultEditField(if (dav) "Vault folder URL" else "Endpoint (optional)", draft.endpoint, enabled,
+            val s3 = record.kind == VaultKind.S3
+            VaultEditField(if (s3) "Endpoint (optional)" else "Vault folder URL", draft.endpoint, enabled,
                 keyboard = KeyboardType.Uri) { draft = draft.copy(endpoint = it) }
-            if (!dav) {
+            if (s3) {
                 VaultEditField("Region", draft.region, enabled) { draft = draft.copy(region = it) }
                 VaultEditField("Bucket", draft.bucket, enabled) { draft = draft.copy(bucket = it) }
                 VaultEditField("Folder prefix", draft.prefix, enabled) { draft = draft.copy(prefix = it) }
             }
-            VaultEditField(if (dav) "Username" else "Access key ID", draft.account, enabled) { draft = draft.copy(account = it) }
-            VaultEditField(if (dav) "Server password" else "Secret access key", changes.server.orEmpty(), enabled,
-                secret = true, saved = keep && changes.server == null, clear = if (dav && keep) {
+            VaultEditField(if (s3) "Access key ID" else "Username", draft.account, enabled) { draft = draft.copy(account = it) }
+            VaultEditField(if (s3) "Secret access key" else "Server password", changes.server.orEmpty(), enabled,
+                secret = true, saved = keep && changes.server == null, clear = if (record.kind.webDav && keep) {
                     { changes = changes.copy(server = if (changes.server == "") null else "") }
                 } else null) { changes = changes.copy(server = it.ifEmpty { null }) }
-            if (!dav) VaultEditField("Session token (optional)", changes.token.orEmpty(), enabled, secret = true,
+            if (s3) VaultEditField("Session token (optional)", changes.token.orEmpty(), enabled, secret = true,
                 saved = keep && changes.token == null, clear = if (keep) {
                     { changes = changes.copy(token = if (changes.token == "") null else "") }
                 } else null) { changes = changes.copy(token = it.ifEmpty { null }) }
@@ -223,8 +219,8 @@ internal fun RememberedVaultEditor(record: RememberedVault, viewModel: BrowserVi
             edit {
                 val selected = viewModel.fileVaultBacking(folder.ref)
                 draft = withContext(Dispatchers.IO) {
-                    val directory = selected.canonicalFile
-                    val digest = if (record.kind == VaultKind.CRYPTOMATOR) cryptomatorPasswordDigest(directory) else gocryptfsConfigDigest(directory)
+                    val directory = selected.vaultPasswordBacking(record.kind)
+                    val digest = folderPasswordDigest(directory, record.kind)
                     draft.copy(path = directory.path, configDigest = digest.toHexString())
                 }
             }

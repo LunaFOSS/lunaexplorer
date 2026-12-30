@@ -45,11 +45,11 @@ internal fun PdfOcrPanel(entry: Entry, file: PdfEditReader, page: Int?, position
     var saving by remember(file) { mutableStateOf(false) }
     var progress by remember(file) { mutableStateOf<Pair<Int, Int>?>(null) }
     var pending by remember(file) { mutableStateOf<PdfOcrSave?>(null) }
-    val status = pending?.let { save -> browser.operations.firstOrNull { it.id == save.id }?.status }
-    LaunchedEffect(status) {
-        if (status == null || status == "QUEUED" || status == "RUNNING") return@LaunchedEffect
-        val replaced = status == "SUCCEEDED" && pending?.replacesOriginal == true
-        message = if (status == "SUCCEEDED") "Searchable PDF saved" else "Could not save the searchable PDF"
+    val status = saveStatus(pending?.let { save -> browser.operations.firstOrNull { it.id == save.id }?.status })
+    LaunchedEffect(status, pending?.id) {
+        if (status.waiting) return@LaunchedEffect
+        val replaced = status.saved && pending?.replacesOriginal == true
+        message = status.pdfMessage(searchable = true)
         pending = null
         if (replaced) onReplaced()
     }

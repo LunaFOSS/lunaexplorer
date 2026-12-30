@@ -2,7 +2,7 @@
 name = "luna-crypt-native"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.87"
+rust-version = "1.89"
 license = "GPL-3.0-only"
 publish = false
 
@@ -11,11 +11,16 @@ crate-type = ["staticlib"]
 
 [dependencies]
 focaccia = "=2.0.0"
+getrandom = "0.4.3"
+libc = "0.2.192"
 lunacrypt = { git = "https://github.com/LunaFOSS/lunacrypt", rev = "1fa2498498b312a60faa4865b3aeccf0e93ea1c4", default-features = false }
-rustix = { version = "1.1.6", features = ["fs"] }
+lunalockbox = { git = "https://github.com/LunaFOSS/lunalockbox", rev = "7ddc5b1051da0f2e0cf73890d09b345cb515c3a6", default-features = false, features = ["local"] }
+rustix = { version = "1.1.7", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.11.0"
 unicode-normalization = "=0.1.24"
-zeroize = "1.9.2"
+zeroize = { version = "1.9.2", features = ["derive"] }
 
 [target.'cfg(all(target_os = "android", target_pointer_width = "64"))'.dependencies]
 nix = { version = "0.31.4", default-features = false, features = ["fs"] }

@@ -101,6 +101,7 @@ internal fun SettingsScreen(
     val resultScroll = remember(searchResult) { ScrollState(0) }
     val homeScroll = rememberScrollState()
     val pageScroll = remember(page) { ScrollState(0) }
+    val thumbnailScroll = rememberScrollState()
     val colorScroll = remember(colorField) { ScrollState(0) }
     val explorerScroll = remember(explorerSurface) { ScrollState(0) }
     val categoriesScroll = rememberScrollState()
@@ -164,6 +165,7 @@ internal fun SettingsScreen(
                     searchResult?.location == location -> resultScroll
                     page == null -> homeScroll
                     page == SettingsPage.EXPLORER -> explorerScroll
+                    location.detail == SettingsDetail.THUMBNAILS -> thumbnailScroll
                     mediaCategories -> categoriesScroll
                     network != null || vaultKind != null -> networkScroll
                     location.vaultFormat != null -> vaultFormatScroll
@@ -181,8 +183,12 @@ internal fun SettingsScreen(
 
                             SettingsPage.ACCESS -> StorageAccessSettings(state, viewModel, actions)
                             SettingsPage.START -> StartSettings(preferences, state.directoryPath, onChange)
-                            SettingsPage.APPEARANCE -> if (colorField == null) {
-                                AppearanceSettings(preferences, onChange) { editingColor = it }
+                            SettingsPage.APPEARANCE -> if (location.detail == SettingsDetail.THUMBNAILS) {
+                                ThumbnailQualitySettings(preferences, onChange)
+                            } else if (colorField == null) {
+                                AppearanceSettings(preferences, onChange, onThumbnails = {
+                                    location = location.copy(detail = SettingsDetail.THUMBNAILS)
+                                }) { editingColor = it }
                             } else {
                                 ThemeColorEditor(preferences, colorField, onDismiss = leave) { updated ->
                                     onChange(preferences.copy(customTheme = updated))

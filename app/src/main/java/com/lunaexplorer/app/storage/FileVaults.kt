@@ -6,11 +6,13 @@ import com.lunaexplorer.app.storage.cryptomator.CryptomatorStorageProvider
 import com.lunaexplorer.app.storage.cryptomator.LocalCryptomatorStore
 import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
 import com.lunaexplorer.app.storage.gocryptfs.GocryptfsStorageProvider
+import com.lunaexplorer.app.storage.lockbox.LockboxStorageProvider
 import com.lunaexplorer.app.storage.lunacrypt.LunaCryptCreation
 import com.lunaexplorer.app.storage.lunacrypt.LunaCryptStorageProvider
 import com.lunaexplorer.app.work.VaultTimeoutAlarm
 import com.lunaexplorer.app.work.VaultTimeoutAlarm.Registration
 import com.lunaexplorer.core.LocalVaultBacking
+import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
@@ -72,6 +74,7 @@ class FileVaults internal constructor(
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val mutex = Mutex()
     private val volumes = mutableMapOf<String, MountedFileVault>()
+    private val openingLockboxes = mutableSetOf<OperationControl>()
     private val _unlocked = MutableStateFlow(emptySet<String>())
     val unlocked = _unlocked.asStateFlow()
     private val _screenshotExceptions = MutableStateFlow(emptySet<String>())
@@ -146,20 +149,29 @@ class FileVaults internal constructor(
 
     internal suspend fun open(directory: File, password: ByteArray, create: Boolean,
         cryptomator: Boolean = false, verifyExisting: Boolean = false, acceptConfig: ((ByteArray) -> Boolean)? = null): Opened =
-        mount(password, directory, null, acceptConfig, create, verifyExisting) { backing ->
+        mount(password, directory, null, acceptConfig, create, verifyExisting) { backing, _ ->
             openLocalProvider(requireNotNull(backing), password, create, cryptomator)
+        }
+
+    internal suspend fun openLocalLockbox(directory: File, cache: File, password: ByteArray, create: Boolean,
+        writable: Boolean, cipher: Int = 1, verifyExisting: Boolean = false,
+        acceptConfig: ((ByteArray) -> Boolean)? = null, checkpoint: String? = null): Opened =
+        mount(password, directory, null, acceptConfig, create, verifyExisting, allowAlreadyOpen = checkpoint == null, lockboxWritable = writable) { backing, requested ->
+            openingLockbox(requested) {
+                LockboxStorageProvider.openLocal(requireNotNull(backing), cache, password, create, writable, cipher, checkpoint)
+            }
         }
 
     internal suspend fun openLunaCrypt(file: File, cache: File, password: ByteArray, readOnly: Boolean,
         expectedConfigDigest: ByteArray? = null): Opened =
-        mount(password, file, null, null, create = false, verifyExisting = false, allowAlreadyOpen = false) { backing ->
+        mount(password, file, null, null, create = false, verifyExisting = false, allowAlreadyOpen = false) { backing, _ ->
             LunaCryptStorageProvider.open(requireNotNull(backing), password, creation = null, readOnly = readOnly,
                 cache = cache, expectedConfigDigest = expectedConfigDigest)
         }
 
     internal suspend fun createLunaCrypt(file: File, cache: File, password: ByteArray, creation: LunaCryptCreation,
         confirmedLarge: Boolean, availableBytes: suspend () -> Long?): Opened =
-        mount(password, file, null, null, create = true, verifyExisting = false) { backing ->
+        mount(password, file, null, null, create = true, verifyExisting = false) { backing, _ ->
             creation.checkSpace(availableBytes(), confirmedLarge)
             LunaCryptStorageProvider.open(requireNotNull(backing), password, creation, readOnly = false, cache = cache)
         }
@@ -173,13 +185,40 @@ class FileVaults internal constructor(
         return provider
     }
 
-    private fun openRemoteProvider(connection: RemoteVaultConnection, cache: File, password: ByteArray, create: Boolean) =
-        CryptomatorStorageProvider.open(connection.openStore(cache), password, create, connection.title, null, connection.bookmark)
+    private suspend fun openRemoteProvider(connection: RemoteVaultConnection, cache: File, password: ByteArray,
+        create: Boolean, requested: Long, checkpoint: String? = null): MountedFileVault = when (connection) {
+        is RemoteVaultConnection.Cryptomator ->
+            CryptomatorStorageProvider.open(connection.openStore(cache), password, create, connection.title, null, connection.bookmark)
+        is RemoteVaultConnection.Lockbox -> openingLockbox(requested) {
+            LockboxStorageProvider.open(connection.openStore(), password, create, connection.title, connection.bookmark,
+                cache, connection.cipher, checkpoint)
+        }
+    }
+
+    private suspend fun openingLockbox(requested: Long, open: () -> LockboxStorageProvider): LockboxStorageProvider {
+        val control = OperationControl()
+        var opened: LockboxStorageProvider? = null
+        synchronized(volumes) {
+            check(requested == generation && beforeDeadline()) { "Vault locked" }
+            openingLockboxes += control
+        }
+        try {
+            return control.runCancellable {
+                check(!control.cancelled) { "Vault locked" }
+                open().also { opened = it }
+            }.also { check(!control.cancelled && beforeDeadline()) { "Vault locked" } }
+        } catch (failure: Throwable) {
+            withContext(NonCancellable) { opened?.lockAll() }
+            throw failure
+        } finally {
+            synchronized(volumes) { openingLockboxes -= control }
+        }
+    }
 
     internal suspend fun openRemote(connection: RemoteVaultConnection, cache: File, password: ByteArray, create: Boolean,
-        verifyExisting: Boolean = false, acceptConfig: ((ByteArray) -> Boolean)? = null): Opened =
-        mount(password, null, connection, acceptConfig, create, verifyExisting) {
-            openRemoteProvider(connection, cache, password, create)
+        verifyExisting: Boolean = false, acceptConfig: ((ByteArray) -> Boolean)? = null, checkpoint: String? = null): Opened =
+        mount(password, null, connection, acceptConfig, create, verifyExisting, allowAlreadyOpen = checkpoint == null) { _, requested ->
+            openRemoteProvider(connection, cache, password, create, requested, checkpoint)
         }
 
     internal suspend fun testLocal(directory: File, password: ByteArray, cryptomator: Boolean): ByteArray = try {
@@ -195,8 +234,22 @@ class FileVaults internal constructor(
         }
     } finally { password.fill(0) }
 
+    internal suspend fun testLocalLockbox(directory: File, cache: File, password: ByteArray): ByteArray = try {
+        val requested = synchronized(volumes) { generation }
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                readTestConfig(openingLockbox(requested) {
+                    LockboxStorageProvider.openLocal(directory, cache, password, create = false, writable = false)
+                })
+            }
+        }
+    } finally { password.fill(0) }
+
     internal suspend fun testRemote(connection: RemoteVaultConnection, cache: File, password: ByteArray): ByteArray = try {
-        withContext(Dispatchers.IO) { readTestConfig(openRemoteProvider(connection, cache, password, create = false)) }
+        val requested = synchronized(volumes) { generation }
+        withContext(Dispatchers.IO) {
+            readTestConfig(openRemoteProvider(connection, cache, password, create = false, requested = requested))
+        }
     } finally { password.fill(0) }
 
     internal suspend fun testLunaCrypt(file: File, cache: File, password: ByteArray, expectedConfigDigest: ByteArray?): ByteArray = try {
@@ -221,7 +274,8 @@ class FileVaults internal constructor(
     private suspend fun mount(password: ByteArray, directory: File?, connection: RemoteVaultConnection?,
         acceptConfig: ((ByteArray) -> Boolean)?, create: Boolean, verifyExisting: Boolean,
         allowAlreadyOpen: Boolean = true,
-        unlock: suspend (File?) -> MountedFileVault): Opened {
+        lockboxWritable: Boolean? = (connection as? RemoteVaultConnection.Lockbox)?.writable,
+        unlock: suspend (File?, Long) -> MountedFileVault): Opened {
         val requested = synchronized(volumes) { generation }
         var opening: MountedFileVault? = null
         var registered = false
@@ -229,19 +283,27 @@ class FileVaults internal constructor(
         try {
             return withContext(Dispatchers.IO) {
                 mutex.withLock {
-                    val backing = directory?.canonicalFile
+                    val backing = if (lockboxWritable != null) directory?.vaultPasswordBacking(VaultKind.LOCKBOX_LOCAL)
+                        else directory?.canonicalFile
                     val key = backing?.path ?: requireNotNull(connection).locationId
-                    val previous = synchronized(volumes) { volumes[key] }
+                    val previous = synchronized(volumes) {
+                        check(requested == generation) { "Vault locked" }
+                        volumes[key]
+                    }
                     val existing = if (backing != null) openedRoot(backing) else previous?.roots()?.singleOrNull()
                     if (existing != null) {
                         check(!create) { "Vault already open" }
                         check(allowAlreadyOpen) { "Lock the vault before reopening it" }
+                        val lockbox = providers.provider(existing.ref) as? LockboxStorageProvider
+                        check(lockbox?.writable == lockboxWritable) {
+                            "Lock the vault before changing write access"
+                        }
                         if (!verifyExisting) return@withLock Opened(existing, newlyOpened = false)
                         val active = mounted(existing.ref.provider)
                         if (active is GocryptfsStorageProvider) {
                             active.verifyPassword(password)
                             if (acceptConfig != null) active.checkPasswordConfig(acceptConfig)
-                        } else verifyReopenedVault(active, unlock(backing), acceptConfig)
+                        } else verifyReopenedVault(active, unlock(backing, requested), acceptConfig)
                         check(mounted(existing.ref.provider) === active && active.accessAllowed()) { "Vault locked" }
                         return@withLock Opened(existing, newlyOpened = false)
                     }
@@ -250,14 +312,24 @@ class FileVaults internal constructor(
                         providers.reserveVaultBacking(backing)
                         reserved = backing
                     }
-                    val provider = unlock(backing)
+                    val provider = unlock(backing, requested)
                     opening = provider
                     provider.accessAllowed = ::beforeDeadline
+                    if (provider is LockboxStorageProvider) {
+                        provider.onInvalidated = { lock(provider.id) }
+                    }
                     if (acceptConfig != null) provider.checkPasswordConfig(acceptConfig)
                     val root = provider.roots().single()
                     currentCoroutineContext().ensureActive()
                     synchronized(volumes) {
                         check(requested == generation && provider.accessAllowed()) { "Vault locked" }
+                        // Different locations can refer to the same catalog while using different publication locks.
+                        if (provider is LockboxStorageProvider && provider.writable) {
+                            check(volumes.values.none { other ->
+                                other is LockboxStorageProvider && other.writable &&
+                                    other.vaultSettingsId == provider.vaultSettingsId
+                            }) { "Lock the other writable session before opening this LunaLockbox vault" }
+                        }
                         providers.register(provider)
                         volumes[key] = provider
                         _unlocked.value += provider.id
@@ -314,6 +386,10 @@ class FileVaults internal constructor(
     }
     suspend fun configContents(id: String): ByteArray = mounted(id).configContents()
     suspend fun passwordConfig(id: String): ByteArray = mounted(id).passwordConfig()
+    internal fun lockbox(id: String): LockboxStorageProvider? = synchronized(volumes) {
+        if (!allowsAccess(id)) null
+        else (volumes.values.firstOrNull { it.id == id } as? LockboxStorageProvider)?.takeIf { it.acceptsOperations }
+    }
     internal fun hasLunaCryptDetails(id: String): Boolean = synchronized(volumes) {
         volumes.values.any { it.id == id && id in _unlocked.value && it is LunaCryptStorageProvider }
     }
@@ -327,7 +403,10 @@ class FileVaults internal constructor(
 
     private fun close(id: String?, timedOut: Boolean): Job? {
         val closing = synchronized(volumes) {
-            if (id == null) generation++
+            if (id == null) {
+                generation++
+                openingLockboxes.forEach(OperationControl::cancel)
+            }
             volumes.filterValues { it.id in _unlocked.value && (id == null || it.id == id) }.also { selected ->
                 selected.values.forEach { provider ->
                     provider.accessAllowed = { false }

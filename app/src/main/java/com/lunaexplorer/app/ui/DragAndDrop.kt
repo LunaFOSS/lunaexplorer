@@ -320,6 +320,7 @@ internal fun SpringLoad(hovering: Boolean, onOpen: () -> Unit) {
 internal fun DropDialog(
     count: Int,
     destination: String,
+    canMove: Boolean,
     onDismiss: () -> Unit,
     verifyByDefault: Boolean,
     onChoose: (move: Boolean, keep: Boolean, verify: Boolean) -> Unit,
@@ -333,14 +334,16 @@ internal fun DropDialog(
         text = {
             Column(Modifier.fastVerticalScroll(rememberScrollState())) {
                 VerifyCheckbox(verify, Modifier.fillMaxWidth()) { verify = it }
-                CompactCheckbox("Remember for this session", keep, Modifier.fillMaxWidth()) { keep = it }
+                if (canMove) CompactCheckbox("Remember for this session", keep, Modifier.fillMaxWidth()) { keep = it }
             }
         },
         confirmButton = {
             Row {
-                TextButton(onClick = { onChoose(true, keep, verify) }) { Text("Move") }
-                Spacer(Modifier.width(4.dp))
-                TextButton(onClick = { onChoose(false, keep, verify) }) { Text("Copy") }
+                if (canMove) {
+                    TextButton(onClick = { onChoose(true, keep, verify) }) { Text("Move") }
+                    Spacer(Modifier.width(4.dp))
+                }
+                TextButton(onClick = { onChoose(false, canMove && keep, verify) }) { Text("Copy") }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },

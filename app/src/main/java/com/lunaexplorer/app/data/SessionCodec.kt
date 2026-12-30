@@ -8,6 +8,7 @@ import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.OPERATION_HISTORY_LIMIT_RANGE
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.RECENT_LOCATION_LIMIT
+import com.lunaexplorer.app.model.THUMBNAIL_PERCENT
 import com.lunaexplorer.app.model.VirtualFolderConfig
 import com.lunaexplorer.app.model.inFileVault
 import com.lunaexplorer.app.model.withoutLocations
@@ -78,6 +79,7 @@ object SessionCodec {
             homeBookmarks = document.homeBookmarks,
             recent = document.recent.take(RECENT_LOCATION_LIMIT),
             preferences = document.preferences.copy(
+                thumbnailPercentages = document.preferences.thumbnailPercentages.filterValues { it in THUMBNAIL_PERCENT },
                 operationHistoryLimit = document.preferences.operationHistoryLimit?.takeIf { it in OPERATION_HISTORY_LIMIT_RANGE },
                 simultaneousOperations = document.preferences.simultaneousOperations.coerceIn(1, 8),
                 networkTransfers = document.preferences.networkTransfers.coerceIn(1, 8),

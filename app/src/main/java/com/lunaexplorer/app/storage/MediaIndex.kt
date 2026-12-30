@@ -10,8 +10,10 @@ import android.os.Bundle
 import android.provider.MediaStore
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.FileTypes
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.RecycleBin
+import com.lunaexplorer.core.mimeTypeForFileName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -44,9 +46,9 @@ enum class MediaCategory(
         "application/vnd.rar" to "RAR", "application/x-rar-compressed" to "RAR",
         "application/java-archive" to "JAR", "application/x-bzip2" to "BZIP2", "application/x-xz" to "XZ",
     )),
-    // XAPK and APKS bundles are plain ZIPs by MIME, so they are matched by name too.
-    PACKAGES("App packages", mimeFormats = mapOf("application/vnd.android.package-archive" to "APK"),
-        extensions = listOf("apk", "xapk", "apks"));
+    // Split APK bundles are plain ZIPs by MIME, so they are matched by name too.
+    PACKAGES("App packages", mimeFormats = mapOf(FileTypes.apkMime to "APK"),
+        extensions = FileTypes.packages);
 
     val commonExtensions: List<String>
         get() = when (this) {
@@ -232,16 +234,19 @@ class MediaIndex(context: Context, private val local: LocalStorageProvider) {
     private fun Cursor.stringAt(column: Int): String? = if (column >= 0 && !isNull(column)) getString(column) else null
     private fun Cursor.longAt(column: Int): Long? = if (column >= 0 && !isNull(column)) getLong(column) else null
 
-    private fun entryOf(cursor: Cursor, columns: EntryColumns, path: String, ref: NodeRef) = Entry(
-        ref = ref,
-        name = cursor.stringAt(columns.name) ?: path.substringAfterLast('/'),
-        directory = false,
-        size = cursor.longAt(columns.size),
-        // DATE_MODIFIED is in seconds.
-        modified = cursor.longAt(columns.modified)?.let { it * 1000 },
-        mimeType = cursor.stringAt(columns.type) ?: "application/octet-stream",
-        capabilities = MEDIA_CAPABILITIES,
-    )
+    private fun entryOf(cursor: Cursor, columns: EntryColumns, path: String, ref: NodeRef): Entry {
+        val name = cursor.stringAt(columns.name) ?: path.substringAfterLast('/')
+        return Entry(
+            ref = ref,
+            name = name,
+            directory = false,
+            size = cursor.longAt(columns.size),
+            // DATE_MODIFIED is in seconds.
+            modified = cursor.longAt(columns.modified)?.let { it * 1000 },
+            mimeType = mimeTypeForFileName(name, cursor.stringAt(columns.type)),
+            capabilities = MEDIA_CAPABILITIES,
+        )
+    }
 
     private fun selectionFor(category: MediaCategory): Pair<String, Array<String>> {
         category.mediaType?.let { type ->

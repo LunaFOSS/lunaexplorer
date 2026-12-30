@@ -30,6 +30,7 @@ import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
+import com.lunaexplorer.core.FileTypes
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.PathAddressable
 import com.lunaexplorer.core.ProviderRegistry
@@ -90,8 +91,8 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         if (networkLimit == 0L && remote(entry.ref)) return false
         return previewableImage(entry) || entry.mimeType.startsWith("video/") ||
             entry.mimeType.startsWith("audio/") || entry.mimeType == "application/pdf" ||
-            entry.mimeType == "application/vnd.android.package-archive" ||
-            entry.name.substringAfterLast('.', "").lowercase() in BUNDLE_EXTENSIONS
+            entry.mimeType == FileTypes.apkMime ||
+            entry.name.substringAfterLast('.', "").lowercase() in FileTypes.bundles
     }
 
     private fun previewableImage(entry: Entry): Boolean = entry.mimeType.startsWith("image/") || isPsd(entry) || isSvg(entry)
@@ -325,8 +326,8 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
             return made?.let { scale(it, sizePx) }
         }
         val bitmap = when {
-            entry.mimeType == "application/vnd.android.package-archive" -> path?.let(::apkIcon)
-            entry.name.substringAfterLast('.', "").lowercase() in BUNDLE_EXTENSIONS ->
+            entry.mimeType == FileTypes.apkMime -> path?.let(::apkIcon)
+            entry.name.substringAfterLast('.', "").lowercase() in FileTypes.bundles ->
                 path?.let(::bundleIcon)
             entry.mimeType == "application/pdf" -> firstPdfPage(entry.ref, path, sizePx, signal)
             entry.mimeType.startsWith("video/") -> videoFrame(path, uri, sizePx)
@@ -339,8 +340,8 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
     private fun overNetwork(entry: Entry, provider: StorageProvider, sizePx: Int, signal: CancellationSignal, budget: ReadBudget?): Bitmap? {
         val extension = entry.name.substringAfterLast('.', "").lowercase()
         return when {
-            entry.mimeType == "application/vnd.android.package-archive" -> staged(entry, provider, signal, budget) { apkIcon(it.absolutePath) }
-            extension in BUNDLE_EXTENSIONS -> staged(entry, provider, signal, budget) { bundleIcon(it.absolutePath, keep = false) }
+            entry.mimeType == FileTypes.apkMime -> staged(entry, provider, signal, budget) { apkIcon(it.absolutePath) }
+            extension in FileTypes.bundles -> staged(entry, provider, signal, budget) { bundleIcon(it.absolutePath, keep = false) }
             entry.mimeType == "application/pdf" -> staged(entry, provider, signal, budget) {
                 firstPdfPage(entry.ref, it.absolutePath, sizePx, signal)
             }
@@ -658,7 +659,6 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         /** The most copied into the cache for one preview when no read budget applies. */
         const val UNBUDGETED_STAGE_LIMIT = 64L * 1024 * 1024
         const val EXIF_REWIND_LIMIT = 64 * 1024
-        val BUNDLE_EXTENSIONS = setOf("xapk", "apks", "apkm")
 
         /** Roughly 8 MB as ARGB_8888, times the four decode slots. */
         const val MAX_UNSCALED_PIXELS = 2_000_000L

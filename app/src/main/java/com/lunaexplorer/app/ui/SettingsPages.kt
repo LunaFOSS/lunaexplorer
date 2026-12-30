@@ -219,13 +219,16 @@ private fun ServedFolderEditor(viewModel: BrowserViewModel, showHidden: Boolean,
             contentDescription = if (initial == null) "Served folder name" else "Name for ${initial.path}"
         },
     )
-    if (draft.remote?.provider == NetworkKind.WEBDAV.id) {
-        Text("WebDAV · Read only", style = MaterialTheme.typography.bodyMedium)
+    val remote = draft.remote
+    val forcedReadOnly = remote != null && !NetworkDocumentRoot.supportsWrites(remote.provider)
+    if (forcedReadOnly) {
+        val type = NetworkKind.entries.find { it.id == remote?.provider }
+        Text("${type?.title ?: "Network"} · Read only", style = MaterialTheme.typography.bodyMedium)
     } else {
         SwitchRow("Read only", draft.readOnly) { draft = draft.copy(readOnly = it) }
     }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-        TextButton(onClick = { onDone(draft) }, enabled = draft.path.isNotBlank()) { Text(if (initial == null) "Add" else "Save") }
+        TextButton(onClick = { onDone(if (forcedReadOnly) draft.copy(readOnly = true) else draft) }, enabled = draft.path.isNotBlank()) { Text(if (initial == null) "Add" else "Save") }
         TextButton(onClick = onCancel) { Text("Cancel") }
     }
 }

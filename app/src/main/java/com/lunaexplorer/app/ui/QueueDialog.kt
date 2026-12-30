@@ -193,7 +193,8 @@ private fun OperationRow(
                 }
                 TextButton(onClick = { onConflict(operation.id, ConflictPolicy.KEEP_BOTH, null) }) { Text("Keep both") }
                 // A typed name resolves only the first waiting item; the rest of the batch keeps waiting.
-                if (operation.conflictNames.firstOrNull()?.isNotBlank() == true) {
+                val first = operation.conflicts.firstOrNull()?.name.orEmpty()
+                if (first.isNotBlank() || operation.taggedImportConflict && first.isNotEmpty()) {
                     TextButton(onClick = { renaming = true }) { Text("Rename…") }
                 }
                 TextButton(onClick = { onConflict(operation.id, ConflictPolicy.SKIP, null) }) { Text("Skip") }
@@ -201,15 +202,19 @@ private fun OperationRow(
             // The conflict list can empty while the dialog is open, if another decision lands first.
             val waiting = operation.conflicts.firstOrNull()
             if (renaming && waiting != null) {
-                RenameDialog(
-                    original = waiting.name,
-                    directory = waiting.directory,
-                    stateKey = "${operation.id}:${waiting.name}",
-                    includeExtension = includeExtension,
-                    onRemember = onRemember,
-                    onDismiss = { renaming = false },
-                    onConfirm = { renamed -> renaming = false; onConflict(operation.id, ConflictPolicy.ASK, renamed) },
-                )
+                // A lazy item has its own saved-state registry even inside a protected vault window.
+                CompositionLocalProvider(vaultSaveableState(operation.conflictVaults.isNotEmpty())) {
+                    RenameDialog(
+                        original = waiting.name,
+                        directory = waiting.directory,
+                        taggedImport = operation.taggedImportConflict,
+                        stateKey = "${operation.id}:${waiting.name}",
+                        includeExtension = includeExtension,
+                        onRemember = onRemember,
+                        onDismiss = { renaming = false },
+                        onConfirm = { renamed -> renaming = false; onConflict(operation.id, ConflictPolicy.ASK, renamed) },
+                    )
+                }
             }
         } else if (operation.detail.isNotBlank() && operation.detail != progress?.heading && (failed || expanded)) {
             Text(operation.detail, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.bodySmall)

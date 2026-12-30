@@ -360,6 +360,7 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
                             else -> conflictRows(operationId, cursor.getString(6))
                         },
                         conflictVaults = if (waiting && vault) vaultRequests[operationId]?.vaultProviders.orEmpty() else emptySet(),
+                        taggedImportConflict = waiting && vault && vaultRequests[operationId]?.taggedImport == true,
                         interruptionDismissed = cursor.getInt(7) != 0,
                         cancelRequested = status == "RUNNING" && cursor.getInt(8) != 0,
                         waitingFor = if (status == "QUEUED") previous[operationId]?.waitingFor else null,

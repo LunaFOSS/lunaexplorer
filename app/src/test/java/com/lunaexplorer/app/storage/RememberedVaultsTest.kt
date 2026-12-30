@@ -1,7 +1,12 @@
 package com.lunaexplorer.app.storage
 
 import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
+import com.lunaexplorer.app.storage.lockbox.LOCKBOX_HEAD
+import com.lunaexplorer.app.storage.lockbox.LocalLockboxStore
+import com.lunaexplorer.app.storage.lockbox.NativeLockbox
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
 import javax.crypto.Cipher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
@@ -9,6 +14,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -28,6 +34,124 @@ class RememberedVaultsTest {
         remoteId = RemoteVaultConnection.S3.locationId("", "us-east-1", "private-bucket", "vault", "s3-reader"))
     private val davLogin = SavedRemoteVaultCredentials(dav, "owner", "dav-secret", "vault-secret")
     private val s3Login = SavedRemoteVaultCredentials(s3, "s3-reader", "secret-key", "unlock", "session-token")
+
+    @Test fun `lockbox credentials are encrypted and scoped to vault format protocol username and folder`() {
+        val file = File(temp.root, "catalog")
+        val hub = catalog(file)
+        val locations = listOf(VaultKind.LOCKBOX_WEBDAV to davUrl, VaultKind.LOCKBOX_SMB to "smb://nas/share/private/Box").map { (kind, url) ->
+            val remote = RemoteVaultConnection.Lockbox(kind, url, "owner", "server-secret", writable = true)
+            RememberedVault(kind, "Private lockbox", RememberedVault.digest(config), endpoint = url, remoteId = remote.locationId,
+                account = "owner")
+        }
+        val logins = locations.map { SavedRemoteVaultCredentials(it, "owner", "server-secret", "vault-secret") }
+        hub.save(dav)
+        for (login in logins) {
+            val record = login.location
+            assertNotEquals(dav.id, record.id)
+            assertFalse(record.copy(endpoint = record.endpoint + "/other").valid())
+            assertFalse(record.copy(account = "other").valid())
+            assertFalse(record.copy(kind = VaultKind.WEBDAV).valid())
+            assertFalse(login.copy(sessionToken = "extra").valid())
+            hub.enroll(record) { credentials.save(login) }
+            assertTrue(record.remoteBookmark.sameAs(login.remoteConnection().bookmark))
+            assertFalse((login.remoteConnection() as RemoteVaultConnection.Lockbox).writable)
+            assertFalse(record.endpoint in record.remoteBookmark.toString())
+        }
+        assertFalse(logins.last().copy(serverPassword = "").valid())
+        val stored = file.readText() + File(temp.root, "credentials").readText()
+        for (privateValue in listOf("Private lockbox", "server-secret", "vault-secret", "owner", "nas/share")) {
+            assertFalse(privateValue in stored)
+        }
+        keys.personPresent = false
+        assertThrows(VaultLocked::class.java) { hub.readRemoteCredential(locations.first().id) }
+        assertThrows(VaultLocked::class.java) { hub.exportRemoteCredentials() }
+        keys.personPresent = true
+        val backup = hub.exportRemoteCredentials()
+        assertEquals(logins, backup)
+        hub.forgetAll()
+        assertThrows(IllegalArgumentException::class.java) { hub.importRemoteCredentials(backup) }
+        hub.importLocations(locations)
+        hub.importRemoteCredentials(backup)
+        for (record in locations) assertEquals(record, hub.readRemoteCredential(record.id).location)
+    }
+
+    @Test fun `local lockbox passwords survive catalog edits and require the same folder and password header`() {
+        assumeTrue(System.getProperty("os.name") == "Linux")
+        val file = File(temp.root, "catalog")
+        val hub = catalog(file)
+        val directory = temp.newFolder("Private Lockbox").canonicalFile
+        val kind = VaultKind.LOCKBOX_LOCAL
+        val password = "  private lockbox password  "
+        val previous = VaultPasswordTransfer(GOCRYPTFS_PASSWORD_FORMAT, requireNotNull(vaultPasswordFolderId(directory.path)),
+            RememberedVault.digest(config), "previous password")
+        local.importCredentials(listOf(previous))
+        val location = NativeLockbox(LocalLockboxStore(directory, writable = true)).use { vault ->
+            vault.open(password.encodeToByteArray(), create = true, cipher = 3)
+            val initial = vault.passwordConfig()
+            val record = RememberedVault(kind, "Personal", RememberedVault.digest(initial), path = directory.path)
+            hub.enroll(record) { local.save(directory, initial, password.encodeToByteArray(), kind) }
+            vault.add("private file", 1, byteArrayOf(1).inputStream(), listOf("private-tag"))
+            record
+        }
+        assertTrue(hub.hasCredential(location))
+        assertTrue(local.hasSaved(directory, kind))
+        val alias = Files.createSymbolicLink(temp.root.resolve("alias").toPath(), directory.toPath()).toFile()
+        assertThrows(IOException::class.java) { local.read(alias, kind) }
+        assertThrows(IOException::class.java) { local.forget(alias, kind) }
+        assertNotEquals(previous.folderId, location.localPasswordId)
+        assertTrue(hub.exportRemoteCredentials().isEmpty())
+        val stored = file.readText() + File(temp.root, "passwords").resolve(requireNotNull(location.localPasswordId)).readText()
+        for (value in listOf(directory.name, location.title, password, "private file", "private-tag")) assertFalse(value in stored)
+        keys.personPresent = false
+        assertThrows(VaultLocked::class.java) { hub.readLocalPassword(location.id) }
+        assertThrows(VaultLocked::class.java) { hub.exportLocalPasswords() }
+        keys.personPresent = true
+        val exported = hub.exportLocalPasswords().single()
+        assertEquals(LOCKBOX_PASSWORD_FORMAT, exported.format)
+        assertEquals(password, exported.password)
+        assertFalse(exported.copy(password = "é".repeat(2049)).valid())
+        val targetKeys = MemoryVaultKeys()
+        val imported = RememberedVaults(File(temp.root, "imported"), targetKeys,
+            FileVaultPasswords(File(temp.root, "imported-passwords"), targetKeys), credentials)
+        imported.importLocations(hub.exportLocations())
+        assertThrows(IllegalArgumentException::class.java) {
+            imported.importLocalPasswords(listOf(exported.copy(format = GOCRYPTFS_PASSWORD_FORMAT)))
+        }
+        imported.importLocalPasswords(listOf(exported))
+        val saved = imported.readLocalPassword(location.id)
+        try {
+            NativeLockbox(LocalLockboxStore(directory, writable = false)).use { vault ->
+                vault.open(saved.password, create = false)
+                assertTrue(saved.matchesConfig(vault.passwordConfig()))
+                assertEquals(listOf("private-tag"), vault.tags("private file"))
+            }
+        } finally { saved.password.fill(0) }
+
+        val replacement = temp.newFolder("Other")
+        NativeLockbox(LocalLockboxStore(replacement, writable = true)).use {
+            it.open(password.encodeToByteArray(), create = true)
+        }
+        replacement.resolve(LOCKBOX_HEAD).copyTo(directory.resolve(LOCKBOX_HEAD), overwrite = true)
+        assertThrows(IOException::class.java) { hub.readLocalPassword(location.id) }
+        hub.forget(location.id)
+        assertFalse(local.hasSaved(directory, kind))
+        assertEquals(listOf(previous), local.exportCredentials())
+    }
+
+    @Test fun `local lockbox locations and credentials cannot be used as remote vaults`() {
+        val kind = VaultKind.LOCKBOX_LOCAL
+        val location = RememberedVault(kind, "Local", RememberedVault.digest(config), path = "/private")
+        assertTrue(location.valid())
+        assertTrue(location.local && kind.lockbox && !location.containerFile)
+        assertFalse(location.copy(configDigest = "").valid())
+        assertFalse(location.copy(endpoint = davUrl).valid())
+        assertFalse(location.copy(kind = VaultKind.LOCKBOX_SMB).valid())
+        assertFalse(dav.copy(kind = kind).valid())
+        assertFalse(davLogin.copy(location = location).valid())
+        assertThrows(IllegalArgumentException::class.java) {
+            RemoteVaultConnection.Lockbox(kind, "smb://nas/share/box", "owner", "password")
+        }
+    }
 
     @Test fun `hub entries reveal only locations and reopening the hub requires authentication`() {
         val file = File(temp.root, "catalog")

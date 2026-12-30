@@ -38,7 +38,7 @@ internal fun CredentialVaultSettings(state: BrowserState, viewModel: BrowserView
         }) { Text("Unlock") }
     }
     SettingsSectionHeading("File vaults")
-    SettingsLink("Manage vault credentials", "Remembered locations, vault passwords, WebDAV logins, S3 keys and session tokens") {
+    SettingsLink("Manage vault credentials", "Remembered locations, vault passwords, WebDAV and SMB logins, S3 keys and session tokens") {
         viewModel.showOverlay(Overlay.ManageVaults(fromCredentialSettings = true))
     }
     SettingsDivider()

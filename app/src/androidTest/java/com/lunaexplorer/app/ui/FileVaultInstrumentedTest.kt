@@ -12,6 +12,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.ViewerKind
+import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.Dispatchers
@@ -38,7 +39,7 @@ class FileVaultInstrumentedTest : BrowserUiTest() {
                 mount !in vm.unlockedFileVaults.value && vm.state.value.location?.ref?.isVaultEntry != true
             }
             val folder = runBlocking { fixture.graph.providers.provider(ref).stat(ref) }
-            compose.runOnUiThread { vm.showOverlay(Overlay.OpenBookmarkedVault(folder, remembered = true, cryptomator = false)) }
+            compose.runOnUiThread { vm.showOverlay(Overlay.OpenBookmarkedVault(folder, remembered = true, kind = VaultKind.GOCRYPTFS)) }
             awaitText("Password")
             compose.onNode(hasSetTextAction() and hasText("Password")).performTextInput(password)
             compose.onNode(hasText("Unlock") and hasAnyAncestor(isDialog())).performClick()
@@ -47,41 +48,59 @@ class FileVaultInstrumentedTest : BrowserUiTest() {
     }
 
     @Test fun cryptomatorFolderActionsCreateLockAndReopenTheSameVault() {
+        exerciseLocalFolderVault("Cryptomator", "vault.cryptomator")
+    }
+
+    @Test fun lockboxFolderActionsCreateLockAndReopenReadOnlyOnExternalStorage() {
+        exerciseLocalFolderVault("LunaLockbox", "head.llb")
+    }
+
+    private fun exerciseLocalFolderVault(format: String, header: String) {
         awaitListing()
         val vm = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
-        val backing = fixture.directory.resolve("Cryptomator folder").apply { check(mkdir()) }
-        fun prompt() {
+        val backing = fixture.directory.resolve("$format folder").apply { check(mkdir()) }
+        fun prompt(create: Boolean) {
             compose.runOnUiThread { vm.goTo(backing.path) }
             awaitCondition("Encrypted folder loaded", 10_000) {
                 vm.state.value.directoryPath == backing.path && !vm.state.value.loading
             }
-            openFolderActions()
-            awaitText("Cryptomator vault")
-            compose.onNodeWithText("Cryptomator vault").performScrollTo().performClick()
+            if (create) openVaultChoices() else openFolderActions()
+            awaitText("$format vault")
+            compose.onNodeWithText("$format vault").performScrollTo().performClick()
             awaitText("Password")
             compose.onNode(hasSetTextAction() and hasText("Password")).performTextInput("test passphrase")
         }
         fun mount(button: String): String {
             compose.onNode(hasText(button) and hasAnyAncestor(isDialog())).performClick()
-            awaitCondition("Cryptomator mount", 30_000) { vm.state.value.directory?.ref?.isVaultEntry == true }
+            awaitCondition("$format mount", 30_000) { vm.state.value.directory?.ref?.isVaultEntry == true }
             return requireNotNull(vm.state.value.directory).ref.provider
         }
         fun lock(mount: String) {
             compose.runOnUiThread { vm.lockFileVaults(mount) }
-            awaitCondition("Cryptomator locked", 10_000) {
+            awaitCondition("$format locked", 10_000) {
                 mount !in vm.unlockedFileVaults.value && vm.state.value.directory?.ref?.isVaultEntry != true
             }
         }
-        prompt()
+        prompt(create = true)
         compose.onNode(hasSetTextAction() and hasText("Confirm password")).performTextInput("test passphrase")
         val created = mount("Create")
         try {
-            assertTrue(backing.resolve("vault.cryptomator").isFile)
+            assertTrue(backing.resolve(header).isFile)
             assertFalse(backing.resolve("gocryptfs.conf").exists())
+            if (format == "LunaLockbox") assertTrue(vm.canSetLockboxTags(created))
+            assertTrue(compose.runOnUiThread {
+                compose.activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0
+            })
         } finally { lock(created) }
-        prompt()
+        prompt(create = false)
         compose.onNodeWithText("Confirm password").assertDoesNotExist()
-        lock(mount("Unlock"))
+        val reopened = mount("Unlock")
+        try {
+            if (format == "LunaLockbox") {
+                assertTrue(vm.isLockbox(reopened))
+                assertFalse(vm.canSetLockboxTags(reopened))
+            }
+        } finally { lock(reopened) }
     }
 
     @Test fun moveFromVaultSelectionToAnotherVaultSubfolder() {
@@ -191,7 +210,7 @@ class FileVaultInstrumentedTest : BrowserUiTest() {
             compose.onNode(hasText(label) and hasAnyAncestor(isDialog())).performClick()
             awaitCondition("Vault tab", 30_000) { vm.state.value.directory?.ref?.isVaultEntry == true }
         }
-        openFolderActions()
+        openVaultChoices()
         compose.onNodeWithText("gocryptfs vault").performScrollTo().performClick()
         enterPassword(true)
         fun blocksScreenshots() = compose.runOnUiThread {
@@ -200,7 +219,7 @@ class FileVaultInstrumentedTest : BrowserUiTest() {
         assertTrue(blocksScreenshots())
         val captureStatus = compose.onNodeWithText("Screenshots allowed", substring = true)
         captureStatus.assertDoesNotExist()
-        openFolderActions()
+        openVaultChoices()
         compose.onNodeWithText("Allow screenshots temporarily").performScrollTo().performClick()
         compose.waitForIdle()
         assertFalse(blocksScreenshots())
@@ -239,7 +258,7 @@ class FileVaultInstrumentedTest : BrowserUiTest() {
             awaitCondition("Session choice opened the chooser", 10_000) { chooser.hits == 2 }
         } finally { instrumentation.removeMonitor(chooser) }
         compose.onNode(hasContentDescription("Close") and hasAnyAncestor(isDialog())).performClick()
-        openFolderActions()
+        openVaultChoices()
         compose.onNodeWithText("Bookmark vault").performScrollTo().performClick()
         compose.onNode(hasSetTextAction() and hasText("Name")).performTextReplacement("My test vault")
         compose.onNode(hasText("Home") and hasAnyAncestor(isDialog())).performClick()
@@ -268,7 +287,7 @@ class FileVaultInstrumentedTest : BrowserUiTest() {
             val entry = vm.state.value.entries.single { it.name == "beta.txt" }
             val provider = fixture.graph.providers.provider(entry.ref)
             assertArrayEquals(content, runBlocking { provider.openRead(entry.ref).use { it.readBytes() } })
-            openFolderActions()
+            openVaultChoices()
             compose.onNodeWithText("Vault configuration").performScrollTo().performClick()
             awaitText("gocryptfs.conf")
             awaitCondition("Vault configuration loaded", 10_000) {

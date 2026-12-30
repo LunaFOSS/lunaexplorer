@@ -69,7 +69,7 @@ internal val LocalOpenPdf = staticCompositionLocalOf<suspend (Context, ParcelFil
 internal fun documentExtension(entry: Entry): String? {
     val extension = entry.name.substringAfterLast('.', "").lowercase()
     if (extension in setOf("pdf", "epub", "docx", "pptx")) return extension
-    return when (entry.mimeType.lowercase()) {
+    return when (entry.mimeType.substringBefore(';').trim().lowercase()) {
         "application/pdf" -> "pdf"
         "application/epub+zip" -> "epub"
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> "docx"

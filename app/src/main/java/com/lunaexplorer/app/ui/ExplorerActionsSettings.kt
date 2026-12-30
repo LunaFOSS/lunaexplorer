@@ -32,6 +32,10 @@ internal fun ExplorerActionsSettings(
     }
 
     val menus = preferences.explorerMenus
+    if (surface.supportsSections) {
+        ExplorerSectionSettings(menus, surface) { onChange(preferences.copy(explorerMenus = it)) }
+        return
+    }
     val grouped = surface == ExplorerSurface.SELECTION_MORE
     fun update(actions: List<ExplorerAction>) {
         onChange(preferences.copy(explorerMenus = menus.withActions(surface, actions)))
@@ -47,7 +51,7 @@ internal fun ExplorerActionsSettings(
     OutlinedButton(onClick = { onChange(preferences.copy(explorerMenus = menus.reset(surface))) },
         enabled = menus.isCustomized(surface)) { Text("Reset defaults") }
 
-    SettingsOrderList(choices = menus.available(surface), shown = menus.actions(surface), title = ExplorerAction::label,
+    SettingsOrderList(choices = menus.available(surface), shown = menus.actions(surface), title = { it.labelFor(surface) },
         icon = ExplorerAction::actionIcon, onChange = ::update, shownHeader = shownHeader, availableHeader = availableHeader)
     Spacer(Modifier.height(32.dp))
 }
@@ -100,5 +104,7 @@ internal val ExplorerSurface.settingsIcon: ImageVector get() = when (this) {
     ExplorerSurface.LOCATION_MENU -> Icons.Outlined.MoreVert
     ExplorerSurface.SELECTION_MENU -> Icons.Outlined.CheckBox
     ExplorerSurface.SELECTION_BAR -> Icons.Outlined.HorizontalSplit
-    ExplorerSurface.SELECTION_MORE -> Icons.Outlined.MoreHoriz
+    ExplorerSurface.VIEWER_MENU -> Icons.Outlined.Visibility
+    ExplorerSurface.LOCKBOX_BAR -> Icons.Outlined.PhotoLibrary
+    ExplorerSurface.SELECTION_MORE, ExplorerSurface.LOCKBOX_MORE -> Icons.Outlined.MoreHoriz
 }

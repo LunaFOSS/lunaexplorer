@@ -46,8 +46,10 @@ for readability; release shrinking may remove unused code.
 | Checker Framework qualifiers | 3.43.0 | MIT | [Checker Framework](https://github.com/typetools/checker-framework) |
 | gocryptfs native backend and desktop test fixtures | libgocryptfs 6c9b64d5; fixtures from gocryptfs v2.6.1 | MIT | [libgocryptfs](https://github.com/hardcore-sushi/libgocryptfs/tree/6c9b64d5e36919ffcad05c9287a19e4911257e4c), [gocryptfs](https://github.com/rfjakob/gocryptfs/tree/v2.6.1/tests/example_filesystems) |
 | LunaCrypt library | 0.6.0 (`1fa24984`) without CLI | GPL-3.0-only | [LunaCrypt](https://github.com/LunaFOSS/lunacrypt/tree/1fa2498498b312a60faa4865b3aeccf0e93ea1c4) |
-| LunaCrypt Android file locking and build support | nix 0.31.4 (64-bit Android), cfg_aliases 0.2.2 (build-time) | MIT | [nix](https://crates.io/crates/nix/0.31.4), [cfg_aliases](https://crates.io/crates/cfg_aliases/0.2.2) |
-| Rust runtime and LunaCrypt Android dependencies, including RustCrypto, Bytecode Alliance and Unicode crates | Rust toolchain and versions in the [native Cargo.lock](app/src/main/cpp/lunacrypt/Cargo.lock) | MIT, Apache-2.0, Apache-2.0 with LLVM exception, Unicode-3.0 and Zlib | [Rust](https://www.rust-lang.org/), [RustCrypto](https://github.com/RustCrypto), [Bytecode Alliance](https://github.com/bytecodealliance) |
+| LunaLockbox library | 1.0.0 (`7ddc5b10`) with local storage and adapted CLI manifest parser, without separate transport crates | GPL-3.0-only | [LunaLockbox](https://github.com/LunaFOSS/lunalockbox/tree/7ddc5b1051da0f2e0cf73890d09b345cb515c3a6) |
+| LunaLockbox tag manifest reader | Serde 1.0.230 and serde_json 1.0.157 | MIT OR Apache-2.0 | [Serde](https://github.com/serde-rs/serde), [serde_json](https://github.com/serde-rs/json) |
+| LunaCrypt and LunaLockbox Android file locking and build support | nix 0.31.4 and 0.32.0 (64-bit Android), cfg_aliases 0.2.2 (build-time) | MIT | [nix 0.31.4](https://crates.io/crates/nix/0.31.4), [nix 0.32.0](https://crates.io/crates/nix/0.32.0), [cfg_aliases](https://crates.io/crates/cfg_aliases/0.2.2) |
+| Rust runtime and Android dependencies for LunaCrypt and LunaLockbox, including RustCrypto, Bytecode Alliance and Unicode crates | Rust toolchain and versions in the [native Cargo.lock](app/src/main/cpp/lunacrypt/Cargo.lock) | MIT, Apache-2.0, Apache-2.0 with LLVM exception, Unicode-3.0, Unlicense and Zlib | [Rust](https://www.rust-lang.org/), [RustCrypto](https://github.com/RustCrypto), [Bytecode Alliance](https://github.com/bytecodealliance) |
 | Cryptomator cryptolib and siv-mode | 2.2.0 and 1.5.2 | AGPL-3.0 and MIT, with bundled Bouncy Castle code | [cryptolib](https://github.com/cryptomator/cryptolib/tree/2.2.0), [siv-mode](https://github.com/cryptomator/siv-mode/tree/1.5.2) |
 | Gson | 2.10.1 | Apache-2.0 | [Gson](https://github.com/google/gson/tree/gson-parent-2.10.1) |
 | Go runtime, golang.org/x/crypto and golang.org/x/sys | toolchain, v0.59.0, v0.50.0 | BSD-3-Clause | [Go](https://go.dev/), [Go cryptography](https://pkg.go.dev/golang.org/x/crypto), [Go syscalls](https://pkg.go.dev/golang.org/x/sys) |
@@ -58,8 +60,12 @@ packages. Luna supplies the volume lifetime, JNI bindings, exclusive
 publication, and storage-provider adapter. The Go toolchain builds the native
 libraries from source for each Android ABI.
 
-LunaCrypt is built from the pinned source revision with Cargo for each Android
-ABI. Its CLI is disabled. The packaged notices record Android runtime crate
+LunaCrypt and LunaLockbox are built from pinned source revisions with Cargo
+for each Android ABI. Both CLIs are disabled. Luna uses the built-in LunaLockbox local
+backend and supplies WebDAV and SMB adapters. On 32-bit Android shared storage
+Luna uses a compatibility adapter with libc for file locks and getrandom for
+temporary names.
+The packaged notices record Android runtime crate
 versions and preserve the license and copyright texts for runtime and build support.
 For saved-password unlock, Luna's native bridge also uses the listed rustix
 and nix crates for file locking and SHA-2 for the encrypted header fingerprint.

@@ -2,24 +2,14 @@
 
 package com.lunaexplorer.app.ui
 
-import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Android
-import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.Code
-import androidx.compose.material.icons.outlined.FolderZip
-import androidx.compose.material.icons.outlined.Image as ImageIcon
-import androidx.compose.material.icons.outlined.Memory
-import androidx.compose.material.icons.outlined.PlayArrow
-import androidx.compose.material.icons.outlined.Storage
-import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -31,10 +21,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lunaexplorer.app.storage.OpenCandidate
-import com.lunaexplorer.app.storage.isPsd
-import com.lunaexplorer.app.storage.isSvg
-import com.lunaexplorer.core.ArchiveEngine
-import com.lunaexplorer.core.BROWSABLE_ARCHIVE_EXTENSIONS
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.isVaultEntry
 import com.lunaexplorer.app.model.*
@@ -98,12 +84,13 @@ fun OpenSheet(
                 HorizontalDivider(Modifier.padding(vertical = 8.dp))
 
                 val all = internalTargets(entry, LocalArchives.current)
-                val suited = all.filter { (kind, _) -> suits(entry, kind, declared) }
-                val recommended = viewerFor(entry.copy(mimeType = declared))
+                val declaredEntry = entry.copy(mimeType = declared)
+                val suited = all.filter { it.matches(declaredEntry) }
+                val recommended = recommendedViewer(entry, declaredEntry)
                 // The hex viewer suits every file, so it alone does not make a file one Luna has a viewer for.
-                val specific = suited.any { (kind, _) -> kind != ViewerKind.HEX }
+                val specific = suited.any { it.kind != ViewerKind.HEX }
                 val shown = if (allViewers || !specific) all else suited
-                val ordered = if (recommended == ViewerKind.JSON) shown.sortedBy { it.first != recommended } else shown
+                val ordered = if (recommended == ViewerKind.JSON) shown.sortedBy { it.kind != recommended } else shown
                 Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Text("IN LUNA", Modifier.weight(1f),
@@ -114,15 +101,15 @@ fun OpenSheet(
                         }
                     }
                 }
-                ordered.forEach { (kind, target) ->
+                ordered.forEach { target ->
                     OpenRow(
                         icon = target.icon,
                         title = target.title,
                         detail = target.detail,
-                        highlight = recommended == kind,
+                        highlight = recommended == target.kind,
                     ) {
                         saveDefault(target.key, target.title)
-                        onInternal(kind)
+                        onInternal(target.kind)
                     }
                 }
 
@@ -195,42 +182,6 @@ private fun defaultScope(entry: Entry): String {
     return if (extension.isNotEmpty()) ".$extension files" else entry.mimeType
 }
 
-internal data class InternalTarget(val key: String, val title: String, val detail: String, val icon: ImageVector)
-
-/** Without an [archives] engine the archive browser is offered by file extension alone. */
-internal fun internalTargets(entry: Entry, archives: ArchiveEngine? = null): List<Pair<ViewerKind, InternalTarget>> = buildList {
-    if (isChecksumManifest(entry.name)) {
-        add(ViewerKind.CHECKSUM_MANIFEST to InternalTarget("luna:sha256", "Verify checksums", "", Icons.Outlined.Description))
-    }
-    add(ViewerKind.MARKDOWN to InternalTarget("luna:markdown", "Markdown viewer", "", Icons.AutoMirrored.Outlined.MenuBook))
-    add(ViewerKind.RTF to InternalTarget("luna:rtf", "RTF viewer", "", Icons.AutoMirrored.Outlined.MenuBook))
-    add(ViewerKind.JSON to InternalTarget("luna:json", "JSON editor", "", Icons.Outlined.Code))
-    if (!isJson(entry.name, entry.mimeType) || fitsTextViewer(entry)) {
-        add(ViewerKind.TEXT to InternalTarget("luna:text", "Text editor", "Edit as text", Icons.Outlined.Description))
-        add(ViewerKind.CODE to InternalTarget("luna:code", "Code editor", "Edit with syntax highlighting", Icons.Outlined.Code))
-    }
-    if (isPsd(entry)) {
-        add(ViewerKind.PSD to InternalTarget("luna:psd", "PSD viewer", "", Icons.Outlined.ImageIcon))
-    } else {
-        add(ViewerKind.IMAGE to InternalTarget("luna:image", "Image viewer", "Show as a picture", Icons.Outlined.ImageIcon))
-    }
-    add(ViewerKind.MEDIA to InternalTarget("luna:media", "Player", "Play as audio or video", Icons.Outlined.PlayArrow))
-    if (!entry.ref.isVaultEntry || Build.VERSION.SDK_INT >= 30) {
-        add(ViewerKind.PDF to InternalTarget("luna:pdf", "PDF viewer", "Read PDF pages", Icons.Outlined.PictureAsPdf))
-    }
-    if (!entry.ref.isVaultEntry) add(ViewerKind.DOCUMENT to InternalTarget("luna:document", "Book and document viewer", "Read EPUB, Word (.docx) and PowerPoint (.pptx)", Icons.AutoMirrored.Outlined.MenuBook))
-    if (!entry.ref.isVaultEntry && (archives?.canBrowse(entry) ?: hasBrowsableExtension(entry))) {
-        add(ViewerKind.NONE to InternalTarget("luna:archive", "Archive browser", "Look inside", Icons.Outlined.FolderZip))
-    }
-    if (!entry.ref.isVaultEntry && looksLikeDatabase(entry)) {
-        add(ViewerKind.DATABASE to InternalTarget("luna:sqlite", "Database", "Tables and rows", Icons.Outlined.Storage))
-    }
-    add(ViewerKind.HEX to InternalTarget("luna:hex", "Hex viewer", "Show as bytes", Icons.Outlined.Memory))
-}
-
-private fun hasBrowsableExtension(entry: Entry): Boolean =
-    entry.name.substringAfterLast('.', "").lowercase() in BROWSABLE_ARCHIVE_EXTENSIONS
-
 @Composable
 private fun OpenRow(
     icon: ImageVector,
@@ -266,32 +217,6 @@ private fun OpenRow(
         }
     }
 }
-
-private fun suits(entry: Entry, kind: ViewerKind, declared: String): Boolean {
-    val extension = entry.name.substringAfterLast('.', "").lowercase()
-    return when (kind) {
-        ViewerKind.IMAGE -> declared.startsWith("image/") || isSvg(entry) || isEditablePhoto(entry)
-        ViewerKind.PSD -> isPsd(entry, declared)
-        ViewerKind.MEDIA -> declared.startsWith("audio/") || declared.startsWith("video/")
-        ViewerKind.PDF -> declared == "application/pdf" || extension == "pdf"
-        ViewerKind.DOCUMENT -> extension in setOf("epub", "docx", "pptx") || declared in setOf(
-            "application/epub+zip", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation")
-        ViewerKind.MARKDOWN -> isMarkdown(entry.name, declared)
-        ViewerKind.RTF -> isRtf(entry.name, declared)
-        ViewerKind.JSON -> isJson(entry.name, declared)
-        ViewerKind.TEXT, ViewerKind.CODE -> isTextual(entry.name, declared)
-        ViewerKind.CHECKSUM_MANIFEST -> isChecksumManifest(entry.name)
-        // NONE is the archive browser row, which internalTargets adds only for archives.
-        ViewerKind.NONE -> true
-        ViewerKind.DATABASE -> true
-        ViewerKind.HEX -> true
-    }
-}
-
-/** By extension only; the SQLite header decides when the file is opened. */
-internal fun looksLikeDatabase(entry: Entry): Boolean =
-    entry.name.substringAfterLast('.', "").lowercase() in setOf("db", "sqlite", "sqlite3", "db3")
 
 private val OPEN_AS_TYPES = listOf(
     "text/plain" to "Text",

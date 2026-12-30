@@ -22,6 +22,7 @@ import com.lunaexplorer.core.StorageKind
 import com.lunaexplorer.core.AbortableOutput
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageRoot
+import com.lunaexplorer.core.mimeTypeForFileName
 import com.lunaexplorer.core.requireSameForDeletion
 import com.lunaexplorer.core.validateName
 import kotlinx.coroutines.CancellationException
@@ -39,7 +40,6 @@ import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.net.URLConnection
 import java.nio.ByteBuffer
 import java.nio.channels.ClosedChannelException
 import java.nio.channels.NonWritableChannelException
@@ -458,7 +458,7 @@ class TransferStorageProvider(
             size = if (item.directory || item.link) null else item.size,
             modified = item.modified,
             mimeType = if (item.directory || item.link) "application/octet-stream"
-                else URLConnection.guessContentTypeFromName(item.name) ?: "application/octet-stream",
+                else mimeTypeForFileName(item.name),
             capabilities = buildSet {
                 if (!item.link) {
                     if (item.directory) { add(Capability.LIST); add(Capability.CREATE); add(Capability.REPLACE) }

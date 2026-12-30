@@ -4,7 +4,9 @@ import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.Crumb
 import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.Screen
+import com.lunaexplorer.app.model.SortOrder
 import com.lunaexplorer.app.model.View
+import com.lunaexplorer.core.BrowserListing
 import com.lunaexplorer.core.MemoryStorageProvider
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageProvider
@@ -250,6 +252,34 @@ class FolderNavigationTest {
 
         assertEquals(Location(home.crumbs + Crumb(second, "folder2")), state.location)
         arrived(second)
+    }
+
+    @Test fun `browser batches respect new filters selection and ordering while the raw folder remains available`() {
+        assertTrue(harness.awaitUntil { state.ready && !state.loading })
+        val selected = memory.file(first, "photo2.jpg", "")
+        val initial = listOf(selected, memory.file(first, "photo10.jpg", "")) +
+            List(254) { memory.file(first, "other$it", "") }
+        val added = memory.file(first, "photo7.jpg", "")
+        val release = CompletableDeferred<Unit>()
+        harness.graph.providers.register(object : StorageProvider by memory, BrowserListing {
+            override fun listForBrowser(parent: NodeRef) = flow {
+                emit(initial.map { memory.stat(it) })
+                release.await()
+                emit(listOf(memory.stat(added)))
+            }
+        })
+        viewModel.navigate(Location(home.crumbs + Crumb(first, "folder1")))
+        assertTrue(harness.awaitUntil { state.listingRef == first && state.entries.size == 256 && state.loading })
+        viewModel.toggleSelection(selected)
+        viewModel.setFilter("photo")
+        viewModel.setViewOptions(state.preferences.copy(sort = SortOrder.NATURAL, descending = true), false)
+        assertTrue(harness.awaitUntil { state.entries.map { it.name } == listOf("photo10.jpg", "photo2.jpg") })
+        release.complete(Unit)
+        arrived(first)
+        assertEquals(listOf("photo10.jpg", "photo7.jpg", "photo2.jpg"), state.entries.map { it.name })
+        assertEquals(setOf(selected), state.selected)
+        viewModel.setFilter("")
+        assertTrue(harness.awaitUntil { state.entries.size == 257 })
     }
 
     @Test fun `a folder in a partial listing uses the newly displayed parent`() {

@@ -38,6 +38,31 @@ class VaultCredentialPreviewTest {
         assertEquals(listOf(first), result.source.vaultPasswords)
     }
 
+    @Test fun `local lockboxes round trip as sensitive locations and passwords and never as remote bookmarks`() {
+        val location = RememberedVault(VaultKind.LOCKBOX_LOCAL, "Personal", first.configDigest, path)
+        val password = first.copy(format = "lunalockbox", folderId = requireNotNull(location.localPasswordId))
+        val here = TransferSource(bookmarks = listOf(Bookmark("Photos", Destination.Vault(path))))
+        val source = TransferSource(rememberedVaults = listOf(location), vaultPasswords = listOf(password))
+        val ids = setOf(REMEMBERED_VAULTS, VAULT_PASSWORDS)
+        assertTrue(SettingsRegistry.units.filter { it.id in ids }.all { it.sensitive && !it.selectedByDefaultForExport })
+        val document = TransferCodec.export(source, ids, "test", 0)
+        val preview = SettingsPreviewer.of(document, here)
+        val items = preview.rows.flatMap { it.items }
+        assertEquals(setOf("Personal", "Photos"), items.map { it.label }.toSet())
+        assertFalse(password.password in items.toString())
+        val result = SettingsPreviewer.apply(preview, here, ids)
+        assertTrue(result.refused.isEmpty())
+        assertEquals(listOf(location), result.source.rememberedVaults)
+        assertEquals(listOf(password), result.source.vaultPasswords)
+        assertTrue(result.source.remoteVaultCredentials.isEmpty())
+
+        val malformed = Bookmark("Other", Destination.RemoteVault(location.id, location.kind, "smb://nas/share"))
+        val bookmarks = setOf("vaults.sidebarBookmarks")
+        val bad = TransferCodec.export(TransferSource(bookmarks = listOf(malformed)), bookmarks, "test", 0)
+        val filtered = SettingsPreviewer.apply(SettingsPreviewer.of(bad, here), here, bookmarks)
+        assertEquals(here.bookmarks, filtered.source.bookmarks)
+    }
+
     @Test fun `malformed or ambiguous credentials are refused without including input in the preview`() {
         val source = TransferSource(vaultPasswords = listOf(first))
         val document = TransferCodec.export(source, chosen, "test", 0)

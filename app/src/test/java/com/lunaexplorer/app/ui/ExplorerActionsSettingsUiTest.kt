@@ -93,7 +93,9 @@ class ExplorerActionsSettingsUiTest : RobolectricBrowserUiTest() {
                 moveBy(Offset(0f, reach))
             }
             try {
-                compose.mainClock.advanceTimeBy(500L)
+                // The number of folder actions determines how long the drag must be held.
+                val range = scroller.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+                compose.mainClock.advanceTimeUntil(timeoutMillis = 5_000L) { range.value() >= range.maxValue() }
                 scrolled() to savedOrder()
             } finally {
                 scroller.performTouchInput { up() }
@@ -148,6 +150,41 @@ class ExplorerActionsSettingsUiTest : RobolectricBrowserUiTest() {
             assertEquals(listOf(PROPERTIES, COPY, SHARE, MOVE, DELETE),
                 viewModel.state.value.preferences.explorerMenus.actions(surface))
         }
+    }
+
+    @Test
+    fun createsMovesAndRenamesASectionWithACustomDefault() {
+        awaitListing()
+        val model = compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java] }
+        val surface = ExplorerSurface.LOCATION_MENU
+        openSettingsPage("Explorer actions")
+        openLayout(surface.label)
+        compose.onNode(hasText("New section") and dialog).performScrollTo().performClick()
+        val field = compose.onNode(hasSetTextAction() and dialog)
+        field.performTextInput("Actions")
+        action("Save section").assertIsNotEnabled()
+        field.performTextReplacement("Shortcuts")
+        action("Save section").performClick()
+        action("Move New folder to section").performScrollTo().performClick()
+        compose.onNode(hasText("Shortcuts") and hasAnyAncestor(isPopup())).performClick()
+        action("Collapse Shortcuts by default").performScrollTo().performClick()
+        action("Edit Shortcuts section").performScrollTo().performClick()
+        compose.onNodeWithText("Move section up").performClick()
+        action("Edit Shortcuts section").performScrollTo().performClick()
+        compose.onNodeWithText("Rename section").performClick()
+        field.performScrollTo().performTextReplacement("Create")
+        action("Save section").performScrollTo().performClick()
+        compose.runOnIdle {
+            val sections = model.state.value.preferences.explorerMenus.layout(surface).sections
+            val created = sections[sections.lastIndex - 1]
+            assertEquals("Create", created.title)
+            assertTrue(created.collapsed)
+            assertEquals(listOf(NEW_FOLDER), created.actions)
+        }
+        action("Edit Create section").performScrollTo().performClick()
+        compose.onNodeWithText("Remove section").performClick()
+        action("Remove New folder").assertExists()
+        action("Edit Create section").assertDoesNotExist()
     }
 
     private fun openLayout(title: String) {

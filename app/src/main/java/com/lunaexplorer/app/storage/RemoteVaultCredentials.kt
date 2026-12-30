@@ -1,11 +1,23 @@
 package com.lunaexplorer.app.storage
 
 import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
+import com.lunaexplorer.app.storage.cryptomator.WebDavCertificate
 import java.io.File
 import java.util.Base64
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+
+internal fun VaultKind.remoteConnection(
+    endpoint: String, region: String, bucket: String, prefix: String, username: String, serverPassword: String,
+    sessionToken: String, writable: Boolean = false, approvedCertificate: WebDavCertificate? = null, cipher: Int = 1,
+): RemoteVaultConnection = when (this) {
+    VaultKind.WEBDAV -> RemoteVaultConnection.WebDav(endpoint, username, serverPassword, approvedCertificate)
+    VaultKind.S3 -> RemoteVaultConnection.S3(endpoint, region, bucket, prefix, username, serverPassword, sessionToken)
+    VaultKind.LOCKBOX_WEBDAV, VaultKind.LOCKBOX_SMB ->
+        RemoteVaultConnection.Lockbox(this, endpoint, username, serverPassword, writable, approvedCertificate, cipher)
+    else -> throw IllegalArgumentException("Expected a remote vault")
+}
 
 @Serializable
 data class SavedRemoteVaultCredentials(
@@ -19,17 +31,17 @@ data class SavedRemoteVaultCredentials(
     val title get() = location.title
     fun matchesConfig(contents: ByteArray) = location.matchesConfig(contents)
 
-    internal fun remoteConnection(): RemoteVaultConnection = when (location.kind) {
-        VaultKind.WEBDAV -> RemoteVaultConnection.WebDav(location.endpoint, username, serverPassword)
-        VaultKind.S3 -> RemoteVaultConnection.S3(location.endpoint, location.region, location.bucket, location.prefix,
-            username, serverPassword, sessionToken)
-        else -> error("Expected a remote vault")
-    }
+    internal fun remoteConnection(writable: Boolean = false, approvedCertificate: WebDavCertificate? = null) =
+        location.kind.remoteConnection(location.endpoint, location.region, location.bucket, location.prefix,
+            username, serverPassword, sessionToken, writable, approvedCertificate)
 
     fun valid(): Boolean {
         if (password.isEmpty() || !location.valid() || location.account.isNotEmpty() && location.account != username) return false
         when (location.kind) {
             VaultKind.WEBDAV -> if (':' in username || sessionToken.isNotEmpty()) return false
+            VaultKind.LOCKBOX_WEBDAV -> if (':' in username || sessionToken.isNotEmpty() ||
+                username.isEmpty() && serverPassword.isNotEmpty()) return false
+            VaultKind.LOCKBOX_SMB -> if (username.isEmpty() || serverPassword.isEmpty() || sessionToken.isNotEmpty()) return false
             VaultKind.S3 -> Unit
             else -> return false
         }

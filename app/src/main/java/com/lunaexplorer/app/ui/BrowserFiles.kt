@@ -11,6 +11,7 @@ import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Crumb
 import com.lunaexplorer.app.model.Location
 import com.lunaexplorer.app.model.View
+import com.lunaexplorer.app.model.canReceiveFiles
 import com.lunaexplorer.app.storage.ContentAddressable
 import com.lunaexplorer.app.storage.EDIT_PDF_MIME
 import com.lunaexplorer.app.storage.EncodedAudioFormat
@@ -135,7 +136,7 @@ class BrowserFiles internal constructor(
     fun destinationRoots(): List<StorageRoot> = _state.value.roots.filter { !it.hidden && !it.readOnly }
 
     suspend fun folderForSaving(ref: NodeRef): Entry? = withContext(Dispatchers.IO) {
-        graph.providers.provider(ref).stat(ref).takeIf { it.directory && Capability.CREATE in it.capabilities }
+        graph.providers.provider(ref).stat(ref).takeIf { it.canReceiveFiles }
     }
 
     internal suspend fun sameDestinationFolder(sources: List<NodeRef>, explicitFolder: NodeRef?): Location? =
@@ -251,9 +252,7 @@ class BrowserFiles internal constructor(
     suspend fun saveClip(file: File, destination: NodeRef, name: String, vaultConfirmed: Boolean = false,
         expectedReplacement: ExpectedReplacement? = null,
         verify: Boolean = _state.value.preferences.verifyTransfers): String = withContext(Dispatchers.IO) {
-        validateName(name)
-        require(!destination.isVaultEntry || vaultConfirmed) { "Confirm the transfer into the vault" }
-        requireNotNull(folderForSaving(destination)) { "This folder is read-only" }
+        checkSaveDestination(destination, name, null, vaultConfirmed)
         if (expectedReplacement != null) {
             val existing = graph.providers.provider(destination).child(destination, name)
             if (existing == null || !expectedReplacement.matches(existing)) {
@@ -604,7 +603,7 @@ class BrowserFiles internal constructor(
         val sourceVaults = entries.map { entry -> entry.ref.takeIf { it.isVaultEntry }?.provider }
         val destinationVault = destination.provider.takeIf { destination.isVaultEntry }
         val vaults = (sourceVaults + destinationVault).filterNotNull().toSet()
-        require(confirmed || sourceVaults.all { it == destinationVault }) { "Confirm the vault transfer" }
+        require(confirmed || vaultTransfer(entries.map { it.ref }, destination) == null) { "Confirm the vault transfer" }
         check(vaults.all(graph.fileVaults::allowsAccess)) { "Vault locked" }
         checkSaveFolder(destination)
         require(vaults.isEmpty() || destination.provider != graph.insideArchives.id) { "Choose a folder outside the archive" }
@@ -680,6 +679,7 @@ class BrowserFiles internal constructor(
 
     internal suspend fun saveMergedPdf(entries: List<Entry>, destination: NodeRef, name: String, confirmed: Boolean): String {
         require(canMergePdfs(entries)) { "Select two or more readable PDFs from at most one vault." }
+        require(confirmed || vaultTransfer(entries.map { it.ref }, destination) == null) { "Confirm the vault transfer" }
         val source = entries.firstOrNull { it.ref.isVaultEntry } ?: entries.first()
         return queueGeneratedPdf(source, destination, name, confirmed) { output, cancel ->
             val limit = if (source.ref.isVaultEntry || destination.isVaultEntry) PDF_EDIT_MEMORY_LIMIT else PDF_EDIT_FILE_LIMIT
@@ -925,8 +925,13 @@ class BrowserFiles internal constructor(
 
     private suspend fun checkSaveDestination(destination: NodeRef, name: String, sourceVault: String?, vaultConfirmed: Boolean) {
         validateName(name)
-        val destinationVault = destination.provider.takeIf { destination.isVaultEntry }
-        require(sourceVault == destinationVault || vaultConfirmed) { "Confirm the vault transfer" }
+        checkSaveDestination(destination, sourceVault, vaultConfirmed)
+    }
+
+    internal suspend fun checkSaveDestination(destination: NodeRef, sourceVault: String?, vaultConfirmed: Boolean) {
+        require(vaultConfirmed || vaultTransfer(emptyList(), destination, setOfNotNull(sourceVault), generated = true) == null) {
+            "Confirm the vault transfer"
+        }
         check(sourceVault == null || graph.fileVaults.allowsAccess(sourceVault)) { "Vault locked" }
         checkSaveFolder(destination)
     }

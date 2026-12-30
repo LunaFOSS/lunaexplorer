@@ -22,6 +22,12 @@ private fun StorageFailureDetail.reportText(): String = when (this) {
     is StorageFailureDetail.Http -> "${method.name} HTTP $status"
     StorageFailureDetail.MissingStrongETag -> "Strong ETag unavailable"
     StorageFailureDetail.UncertainVaultCommit -> "Save unconfirmed. Lock and reopen the vault before retrying."
+    is StorageFailureDetail.InvalidTagManifest -> when {
+        tooLarge -> "Too many files or tags to plan one import. Split it into smaller folders and manifests."
+        missing -> "Some files or manifest rows are missing a match."
+        line != null -> "Check the path and tags on manifest line $line."
+        else -> "Check the manifest format and keep it outside the source folder."
+    }
     is StorageFailureDetail.Delete -> when (this) {
         StorageFailureDetail.Delete.CHANGED -> "Item changed"
         StorageFailureDetail.Delete.NOT_EMPTY -> "Folder not empty"
@@ -248,6 +254,9 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                     else emptyList())
                 val detail = if (procedure) {
                     requireNotNull(procedureResult).summary() + if (counts.isEmpty()) "" else " · $counts"
+                } else if (request.taggedImport) {
+                    val issue = result.outcomes.singleOrNull()?.detail as? StorageFailureDetail.InvalidTagManifest
+                    listOfNotNull(counts, issue?.reportText()).joinToString(" · ")
                 } else if (vault) counts else conflicts.firstOrNull()?.message ?: counts
                 val report = if (annotationUpdateFailed) "$detail · Could not update some tags or comments" else detail
                 finish(request, status, report, tracker.updates.value)

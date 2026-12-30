@@ -3,6 +3,7 @@ package com.lunaexplorer.app.data
 import com.lunaexplorer.app.model.*
 import com.lunaexplorer.app.storage.MediaCategory
 import com.lunaexplorer.app.storage.NetworkDocumentRoot
+import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.app.storage.VaultPasswordTransfer
 import com.lunaexplorer.app.storage.RememberedVault
 import com.lunaexplorer.app.storage.SavedRemoteVaultCredentials
@@ -56,6 +57,30 @@ internal fun vaultThumbnailOverrides() = TransferUnit(
         if (limits == null) TransferWrite.Refused("Invalid vault thumbnail limits")
         else TransferWrite.Applied(source.copy(preferences = source.preferences.copy(
             vaultThumbnailOverrides = source.preferences.vaultThumbnailOverrides + limits.filterKeys(value::keeps))))
+    },
+)
+
+private fun readWriteOverrides(json: JsonElement): Map<String, Boolean>? {
+    val values = json as? JsonObject ?: return null
+    return values.mapValues { (key, value) ->
+        if (lockboxWriteKind(key) == null) return null
+        (value as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull ?: return null
+    }
+}
+
+internal fun lockboxWriteOverrides() = TransferUnit(
+    id = "vaults.lockboxWriteOverrides", page = "Vaults", label = "Per-vault write defaults",
+    claims = setOf("lockboxWriteOverrides"), suggestOnImport = false,
+    read = { source -> source.preferences.lockboxWriteOverrides.filterKeys { lockboxWriteKind(it) != null }
+        .takeIf { it.isNotEmpty() }?.let { overrides -> JsonObject(overrides.mapValues { JsonPrimitive(it.value) }) } },
+    items = { json, _ -> readWriteOverrides(json).orEmpty().map { (id, writable) ->
+        TransferItem(id, vaultSettingsLabel(id), if (writable) "Allow writes" else "Read-only", probe = "")
+    } },
+    write = { value, source ->
+        val overrides = readWriteOverrides(value.json)
+        if (overrides == null) TransferWrite.Refused("Invalid LunaLockbox write defaults")
+        else TransferWrite.Applied(source.copy(preferences = source.preferences.copy(
+            lockboxWriteOverrides = source.preferences.lockboxWriteOverrides + overrides.filterKeys(value::keeps))))
     },
 )
 
@@ -118,10 +143,15 @@ internal fun vaultPasswords() = TransferUnit(
         codec.encodeToJsonElement(ListSerializer(VaultPasswordTransfer.serializer()), it)
     } },
     items = { json, source ->
-        val labels = (source.bookmarks + source.homeBookmarks).mapNotNull { bookmark ->
-            val destination = bookmark.destination as? Destination.Vault ?: return@mapNotNull null
-            vaultPasswordId(destination.backingPath, destination.containerFile)?.let { it to bookmark.title }
-        }.toMap()
+        val labels = buildMap {
+            for (bookmark in source.bookmarks + source.homeBookmarks) {
+                val destination = bookmark.destination as? Destination.Vault ?: continue
+                vaultPasswordId(destination.backingPath, destination.containerFile)?.let { put(it, bookmark.title) }
+                if (!destination.containerFile) {
+                    vaultPasswordId(destination.backingPath, VaultKind.LOCKBOX_LOCAL)?.let { put(it, bookmark.title) }
+                }
+            }
+        }
         readVaultPasswords(json).orEmpty().map { record ->
             val identity = "${record.format} · ${record.folderId.take(12)}"
             val label = labels[record.folderId]
@@ -212,7 +242,9 @@ internal fun bookmarks(id: String, label: String, list: BookmarkList, vaultRoots
         JsonArray(rows.map { codec.encodeToJsonElement(Bookmark.serializer(), it) })
     }
     fun forImport(json: JsonElement) = decode(json, Bookmark.serializer()).filter { bookmark ->
-        !bookmark.inFileVault && (!vaultRoots || bookmark.isVaultRoot)
+        val destination = bookmark.destination
+        !bookmark.inFileVault && (!vaultRoots || bookmark.isVaultRoot) &&
+            (destination !is Destination.RemoteVault || destination.kind.remote)
     }
     return TransferUnit(
         id = id, page = if (vaultRoots) "Vaults" else "Bookmarks", label = label,
@@ -380,7 +412,7 @@ private fun readServed(json: JsonElement): List<ServedFolder> =
         val remote = folder.remote ?: return@mapNotNull folder.takeIf { it.networkIdentity == null }
         if (remote.provider !in NetworkDocumentRoot.providers || remote.key.isBlank() ||
             !servedEndpoint.matches(folder.networkIdentity.orEmpty())) return@mapNotNull null
-        if (remote.provider == "webdav") folder.copy(readOnly = true) else folder
+        if (!NetworkDocumentRoot.supportsWrites(remote.provider)) folder.copy(readOnly = true) else folder
     }.distinctBy { it.identity }
 
 internal fun smbAccounts() = TransferUnit(

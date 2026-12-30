@@ -4,12 +4,15 @@ import android.app.Application
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
+import com.lunaexplorer.app.model.Preferences
+import com.lunaexplorer.app.model.SortOrder
 import com.lunaexplorer.app.model.VirtualFolder
 import com.lunaexplorer.app.model.VirtualFolderRule
 import com.lunaexplorer.app.model.VirtualFolderSource
 import com.lunaexplorer.app.model.VirtualRuleField
 import com.lunaexplorer.app.model.VirtualRuleMode
 import com.lunaexplorer.app.model.VirtualRuleOperator
+import com.lunaexplorer.app.model.entryOrdering
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.FileAnnotation
@@ -46,6 +49,49 @@ class VirtualFolderIndexTest {
     @Before
     fun clearIndex() {
         context.deleteDatabase("virtual-folders.db")
+    }
+
+    @Test
+    fun `virtual folders match browser ordering in both directions with folders first`() = runBlocking {
+        val storage = CountingProvider("test")
+        storage.files.folder(storage.root, "Archive")
+        storage.files.file(storage.root, "file10.txt", "10")
+        storage.files.file(storage.root, "file2.txt", "2")
+        storage.files.file(storage.root, "apple.jpg", "abc")
+        val source = VirtualFolderSource(storage.root, "Internal")
+        val index = VirtualFolderIndex(context, ProviderRegistry(listOf(storage)))
+        index.scan(source)
+        val view = VirtualFolder(title = "All", roots = listOf(source.ref))
+        val rows = index.query(listOf(source), view).matches.map { it.entry }
+        assertEquals(4, rows.size)
+        for (sort in SortOrder.entries) for (descending in listOf(false, true)) {
+            val order = Preferences(sort = sort, descending = descending).entryOrdering()
+            val expected = order.rows(rows, presorted = false, category = false).first.map { it.ref }
+            val result = index.query(listOf(source), view.copy(sort = sort, descending = descending))
+            assertEquals("$sort descending=$descending", expected, result.matches.map { it.entry.ref })
+        }
+    }
+
+    @Test
+    fun `nested rules preserve unknown metadata unless another rule decides the match`() = runBlocking {
+        val storage = CountingProvider("test")
+        val small = storage.files.file(storage.root, "first.txt", "abc")
+        val large = storage.files.file(storage.root, "second.txt", "abcdef")
+        val source = VirtualFolderSource(storage.root, "Internal")
+        val index = VirtualFolderIndex(context, ProviderRegistry(listOf(storage)))
+        index.scan(source)
+        val width = VirtualFolderRule.Predicate(VirtualRuleField.WIDTH, VirtualRuleOperator.AT_LEAST, "1")
+        val size = VirtualFolderRule.Predicate(VirtualRuleField.SIZE, VirtualRuleOperator.AT_MOST, "3")
+        val name = VirtualFolderRule.Predicate(VirtualRuleField.NAME, VirtualRuleOperator.REGEX, "^FIRST")
+        suspend fun results(group: VirtualFolderRule.Group): List<NodeRef> {
+            val view = VirtualFolder(title = "Mixed", roots = listOf(source.ref), rule = group)
+            return index.query(listOf(source), view).matches.map { it.entry.ref }
+        }
+        val any = VirtualFolderRule.Group(VirtualRuleMode.ANY, listOf(width, size))
+        val all = VirtualFolderRule.Group(VirtualRuleMode.ALL, listOf(width, name))
+        assertEquals(listOf(small), results(any))
+        assertTrue(results(VirtualFolderRule.Group(VirtualRuleMode.NONE, listOf(any))).isEmpty())
+        assertEquals(listOf(large), results(VirtualFolderRule.Group(VirtualRuleMode.NONE, listOf(all))))
     }
 
     @Test

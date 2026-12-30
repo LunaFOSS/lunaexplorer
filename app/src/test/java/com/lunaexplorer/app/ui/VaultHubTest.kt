@@ -13,6 +13,8 @@ import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.Destination
 import com.lunaexplorer.app.model.Overlay
 import com.lunaexplorer.app.storage.RememberedVault
+import com.lunaexplorer.app.storage.SavedRemoteVaultCredentials
+import com.lunaexplorer.app.storage.cryptomator.RemoteVaultConnection
 import com.lunaexplorer.app.storage.VaultKind
 import com.lunaexplorer.app.storage.VaultPasswordTransfer
 import com.lunaexplorer.app.storage.vaultPasswordFolderId
@@ -53,7 +55,7 @@ class VaultHubTest {
                     when (val overlay = state.overlay) {
                         Overlay.VaultHub -> VaultHubDialog(vm) { hubPrompts++; true }
                         is Overlay.OpenBookmarkedVault -> FileVaultDialog(overlay.folder, vm, existingOnly = true,
-                            remembered = overlay.remembered, cryptomator = overlay.cryptomator, dismiss = vm::dismissOverlay)
+                            remembered = overlay.remembered, kind = overlay.kind, dismiss = vm::dismissOverlay)
                         else -> Unit
                     }
                 }
@@ -95,7 +97,7 @@ class VaultHubTest {
                     when (val overlay = state.overlay) {
                         Overlay.VaultHub -> VaultHubDialog(vm) { hubPrompts++; harness.vaultKeys.personPresent = true; true }
                         is Overlay.OpenBookmarkedVault -> FileVaultDialog(overlay.folder, vm, existingOnly = true,
-                            remembered = overlay.remembered, cryptomator = overlay.cryptomator, dismiss = vm::dismissOverlay)
+                            remembered = overlay.remembered, kind = overlay.kind, dismiss = vm::dismissOverlay)
                         is Overlay.RemoteVaultLogin -> RemoteVaultLoginDialog(overlay, vm, vm::dismissOverlay)
                         else -> Unit
                     }
@@ -118,6 +120,75 @@ class VaultHubTest {
         compose.onNodeWithText(remote.prefix).assertExists()
         assertEquals(2, hubPrompts)
         assertTrue(vm.unlockedFileVaults.value.isEmpty())
+    }
+
+    @Test fun rememberedLocalLockboxRejectsAReplacementFolderOfAnotherFormat() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val vm = harness.viewModel
+        val directory = harness.directory.resolve("Backing folder").apply { mkdir() }
+        val record = RememberedVault(VaultKind.LOCKBOX_LOCAL, "Private Lockbox", "00".repeat(32), path = directory.canonicalPath)
+        vm.rememberedVaults.save(record)
+        directory.resolve("gocryptfs.conf").writeText("{}")
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            MaterialTheme {
+                when (val overlay = state.overlay) {
+                    Overlay.VaultHub -> VaultHubDialog(vm) { true }
+                    is Overlay.OpenBookmarkedVault -> FileVaultDialog(overlay.folder, vm, existingOnly = true,
+                        remembered = overlay.remembered, kind = overlay.kind, dismiss = vm::dismissOverlay)
+                    else -> Unit
+                }
+            }
+        }
+        compose.runOnIdle { vm.showOverlay(Overlay.VaultHub) }
+        compose.waitUntil(10_000) { compose.onAllNodesWithText(record.title).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("LunaLockbox · Local").assertExists()
+        compose.onNodeWithText(record.title).performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Vault format changed").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Use saved password").assertDoesNotExist()
+        compose.onNodeWithText("Unlock").assertIsNotEnabled()
+        assertTrue(vm.unlockedFileVaults.value.isEmpty())
+    }
+
+    @Test fun openingASavedLockboxAsksForAuthenticationAndNeverRestoresWriteAccess() {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val vm = harness.viewModel
+        val kind = VaultKind.LOCKBOX_SMB
+        val url = "smb://nas/share/Vault"
+        val remote = RemoteVaultConnection.Lockbox(kind, url, "person", "server-password", writable = true)
+        val location = RememberedVault(kind, "Personal lockbox", "00".repeat(32), endpoint = url,
+            account = "person", remoteId = remote.locationId)
+        vm.rememberedVaults.enroll(location) {
+            vm.remoteVaultCredentials.save(SavedRemoteVaultCredentials(it, "person", "server-password", "vault-password"))
+        }
+        var prompts = 0
+        compose.setContent {
+            val state by vm.state.collectAsState()
+            MaterialTheme {
+                CompositionLocalProvider(LocalAuthenticateFileVault provides { prompts++; false }) {
+                    when (val overlay = state.overlay) {
+                        Overlay.VaultHub -> VaultHubDialog(vm) { true }
+                        is Overlay.RemoteVaultLogin -> RemoteVaultLoginDialog(overlay, vm, vm::dismissOverlay)
+                        else -> Unit
+                    }
+                }
+            }
+        }
+        compose.runOnIdle { vm.showOverlay(Overlay.VaultHub) }
+        compose.waitUntil(10_000) { compose.onAllNodesWithText(location.title).fetchSemanticsNodes().isNotEmpty() }
+        harness.vaultKeys.personPresent = false
+        compose.onNodeWithText(location.title).performClick()
+        val saved = hasText("Use saved credentials") and hasClickAction()
+        compose.waitUntil(10_000) { compose.onAllNodes(saved).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("person").assertExists()
+        compose.onNodeWithText("vault-password").assertDoesNotExist()
+        compose.onNodeWithText("server-password").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Allow writes for this session").assertIsOff()
+        assertEquals(0, prompts)
+        compose.onNode(saved).performScrollTo().performClick()
+        compose.waitUntil(10_000) { prompts == 1 }
+        assertTrue(vm.unlockedFileVaults.value.isEmpty())
+        compose.onNode(saved).assertIsEnabled()
     }
 
     @Test fun rememberedNamesRequireAuthenticationOnEachVisitAndDisappearOnBackground() {

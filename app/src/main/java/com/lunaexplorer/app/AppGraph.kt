@@ -1,5 +1,6 @@
 package com.lunaexplorer.app
 
+import com.lunaexplorer.app.storage.NetworkAccounts
 import android.app.Application
 import android.os.Build
 import com.lunaexplorer.app.data.FileAnnotations
@@ -99,7 +100,7 @@ class AppGraph(
     shizukuGateway: ShizukuGateway = SystemShizuku(application),
     ftpConnector: TransferConnector = FtpConnector(),
     sftpConnector: TransferConnector = SshjConnector(),
-) {
+) : NetworkAccounts {
     val debugLog: DebugLog = DebugLog.installed ?: DebugLog.install(application)
     val local = LocalStorageProvider(names = SystemNames(application), probe = probe)
     val saf = SafStorageProvider(application)
@@ -112,13 +113,13 @@ class AppGraph(
     internal val fileVaultPasswords = FileVaultPasswords(File(application.noBackupFilesDir, "vault-passwords"), vaultKeys)
     internal val remoteVaultCredentials = RemoteVaultCredentials(File(application.noBackupFilesDir, "remote-vault-credentials"), vaultKeys)
     internal val rememberedVaults = RememberedVaults(File(application.noBackupFilesDir, "remembered-vaults"), vaultKeys, fileVaultPasswords, remoteVaultCredentials)
-    @Volatile var smbAccounts: List<SmbAccount> = emptyList()
+    @Volatile override var smbAccounts: List<SmbAccount> = emptyList()
     val smb = SmbStorageProvider(
         accounts = { smbAccounts },
         withPassword = { account -> vault.secrets.value?.let { account.copy(password = it.smbPasswords[account.id].orEmpty()) } },
         connector = smbConnector,
     )
-    @Volatile var b2Accounts: List<B2Account> = emptyList()
+    @Volatile override var b2Accounts: List<B2Account> = emptyList()
     val b2 = B2StorageProvider(
         accounts = { b2Accounts },
         withKey = { account -> vault.secrets.value?.let { account.copy(applicationKey = it.b2Keys[account.id].orEmpty()) } },
@@ -127,7 +128,7 @@ class AppGraph(
         // Swept at startup: a process killed mid-upload leaves the part it was holding behind.
         staging = File(application.cacheDir, "b2-uploads").apply { deleteRecursively(); mkdirs() },
     )
-    @Volatile var transferAccounts: List<TransferAccount> = emptyList()
+    @Volatile override var transferAccounts: List<TransferAccount> = emptyList()
     private fun transferCredentials(account: TransferAccount): TransferCredentials {
         if (account.anonymous && account.protocol == TransferProtocol.FTP) {
             return TransferCredentials()
@@ -137,7 +138,7 @@ class AppGraph(
     }
     val ftp = TransferStorageProvider("ftp", { transferAccounts }, ::transferCredentials, ftpConnector)
     val sftp = TransferStorageProvider("sftp", { transferAccounts }, ::transferCredentials, sftpConnector)
-    @Volatile var webDavAccounts: List<WebDavAccount> = emptyList()
+    @Volatile override var webDavAccounts: List<WebDavAccount> = emptyList()
     private val webDavTrustLock = Any()
     private var webDavTrustRestored = false
     private var rememberedWebDavCertificates: Map<String, String> = emptyMap()

@@ -5,7 +5,6 @@ import android.media.MediaScannerConnection
 import android.provider.DocumentsContract
 import android.system.Os
 import android.system.OsConstants
-import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import com.lunaexplorer.core.ApkReport
 import com.lunaexplorer.core.Capability
@@ -19,6 +18,7 @@ import com.lunaexplorer.core.ProviderRegistry
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.TagEditor
 import com.lunaexplorer.core.isVaultEntry
+import com.lunaexplorer.core.mimeTypeForFileName
 import com.lunaexplorer.core.protectVaultBacking
 import java.io.File
 import java.nio.file.Files
@@ -106,7 +106,7 @@ class FileInspector(private val context: Context, private val registry: Provider
             inode = stat?.st_ino, device = stat?.st_dev, links = stat?.st_nlink,
             linkTarget = if (isLink) runCatching { Os.readlink(path) }.getOrNull() else null,
             brokenLink = isLink && !file.exists(),
-            mimeType = if (entry.directory) entry.mimeType else mimeOf(file.name) ?: entry.mimeType,
+            mimeType = if (entry.directory) entry.mimeType else mimeTypeForFileName(file.name, entry.mimeType),
             readable = access(path, OsConstants.R_OK),
             writable = access(path, OsConstants.W_OK),
             executable = access(path, OsConstants.X_OK),
@@ -175,11 +175,6 @@ class FileInspector(private val context: Context, private val registry: Provider
         val attributes = Files.readAttributes(Paths.get(path), "unix:$view", LinkOption.NOFOLLOW_LINKS)
         (attributes[view] as? UserPrincipal)?.name
     }.getOrNull()
-
-    private fun mimeOf(name: String): String? {
-        val extension = name.substringAfterLast('.', "").lowercase().ifEmpty { return null }
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
-    }
 
     private data class Mount(val point: String, val type: String, val options: String)
 

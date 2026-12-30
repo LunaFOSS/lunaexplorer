@@ -22,12 +22,12 @@ import com.lunaexplorer.core.StorageHttpMethod
 import com.lunaexplorer.core.StorageKind
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
+import com.lunaexplorer.core.mimeTypeForFileName
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.SocketTimeoutException
-import java.net.URLConnection
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
 import javax.net.ssl.SSLException
@@ -55,7 +55,7 @@ internal fun webDavDocumentRoot(accounts: List<WebDavAccount>, ref: NodeRef): Ne
     if (account.validationError() != null) return null
     val scope = account.scope()
     val prefix = "$id:$scope:"
-    return NetworkDocumentRoot.scoped(ref, listOf(scope), account.username.isNotEmpty(), canWrite = false) {
+    return NetworkDocumentRoot.scoped(ref, listOf(scope), account.username.isNotEmpty()) {
         if (it.key.startsWith(prefix)) it.key.substring(prefix.length) else null
     }
 }
@@ -300,8 +300,7 @@ internal class WebDavStorageProvider(
         fun entry(item: WebDavProperties): Entry {
             val mime = when {
                 item.directory -> "vnd.android.document/directory"
-                else -> item.mimeType?.substringBefore(';')?.takeIf { '/' in it }
-                    ?: URLConnection.guessContentTypeFromName(item.name) ?: "application/octet-stream"
+                else -> mimeTypeForFileName(item.name, item.mimeType?.substringBefore(';')?.trim())
             }
             return Entry(ref, if (parts.isEmpty()) account.name.ifEmpty { folder.host } else item.name,
                 item.directory, item.size?.takeIf { it >= 0 }, item.modified, mime,

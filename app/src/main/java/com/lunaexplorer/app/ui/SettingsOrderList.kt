@@ -56,6 +56,10 @@ internal fun <T : Any> SettingsOrderList(
     emptyLabel: String = "No actions shown",
     shownHeader: (@Composable (List<T>, Int) -> Unit)? = null,
     availableHeader: (@Composable (List<T>, Int) -> Unit)? = null,
+    shownFooter: (@Composable () -> Unit)? = null,
+    shownExtra: (@Composable (T) -> Unit)? = null,
+    availableAction: (@Composable (T) -> Unit)? = null,
+    onMove: ((Int, Int) -> Unit)? = null,
 ) {
     val viewport = LocalSettingsOrderViewport.current
     val scroll = viewport?.scroll
@@ -72,7 +76,9 @@ internal fun <T : Any> SettingsOrderList(
         return target
     }
     fun move(from: Int, to: Int) {
-        if (from != to) onChange(shown.toMutableList().apply { add(to, removeAt(from)) })
+        if (from == to) return
+        if (onMove != null) onMove(from, to)
+        else onChange(shown.toMutableList().apply { add(to, removeAt(from)) })
     }
 
     val density = LocalDensity.current
@@ -137,6 +143,7 @@ internal fun <T : Any> SettingsOrderList(
                                 }
                             })
                     }) {
+                        shownExtra?.invoke(item)
                         ToolIcon(Icons.Outlined.Close, "Remove $label") { onChange(shown - item) }
                     }
                 }
@@ -148,6 +155,8 @@ internal fun <T : Any> SettingsOrderList(
         }
     }
 
+    shownFooter?.invoke()
+
     val available = choices.filterNot { it in shown }
     if (available.isNotEmpty()) {
         SettingsSectionHeading("Available")
@@ -156,7 +165,8 @@ internal fun <T : Any> SettingsOrderList(
             key(item) {
                 val label = title(item)
                 SettingsOrderRow(label, icon(item)) {
-                    ToolIcon(Icons.Outlined.Add, "Add $label") { onChange(shown + item) }
+                    if (availableAction != null) availableAction(item)
+                    else ToolIcon(Icons.Outlined.Add, "Add $label") { onChange(shown + item) }
                 }
             }
         }
