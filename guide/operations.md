@@ -17,6 +17,12 @@ To put a copy of a document on a server and keep the original on your phone, ope
 3. Tap the summary on the paste bar to expand the list of names. Check **Verify (SHA-256)** if you want Luna to read the saved copy back. Tap **Paste here**.
 4. Follow the transfer in [Operations](#operations-and-history). You can keep browsing while it runs.
 
+<p align="center">
+  <a href="../.github/images/paste.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/paste.png">
+    <img src="../.github/images/paste.png" width="39%" alt="Expanded copy bar listing three PDFs, Verify (SHA-256), Paste, keep and Paste here"></picture></a>
+</p>
+
 You can collect files from several folders before pasting. Use **Copy** again to add to a copy selection, or **Move** again to add to a move selection. Switching between the two starts a new selection. To copy the same files to several places, use **Paste, keep** at each destination until the last, then **Paste here**. Moves clear the selection when queued.
 
 The **×** on the paste bar clears Luna’s clipboard. To paste into another app, see [Copy to clipboard](android.md#copy-to-clipboard). Once a transfer starts, cancel it in **Operations**. If **Paste here** is unavailable, open a writable folder and wait for its listing to appear. A search, category or virtual folder can show files from many places. Open the actual destination folder before pasting.
@@ -29,9 +35,21 @@ When a tool asks for a destination after an edit or export, look for **Go to sam
 
 To replace the source, use **Overwrite original** where offered. Check the name in the confirmation before tapping **Overwrite**. To keep the source, choose the folder and a different filename instead.
 
+<p align="center">
+  <a href="../.github/images/save-beside.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/save-beside.png">
+    <img src="../.github/images/save-beside.png" width="39%" alt="Folder picker with Go to same folder and Overwrite original above the storage locations"></picture></a>
+</p>
+
 ### Name conflicts
 
 If an item with the same name already exists, open **Operations** and review the waiting items. The choices depend on what collided and what the destination can do.
+
+<p align="center">
+  <a href="../.github/images/name-conflicts.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/name-conflicts.png">
+    <img src="../.github/images/name-conflicts.png" width="39%" alt="Two waiting operations with Merge available for the folder and Overwrite for the file"></picture></a>
+</p>
 
 | Choice | What happens |
 | --- | --- |
@@ -101,6 +119,12 @@ Use **Don't ask again this session** with care. For ordinary deletions this can 
 3. **Put back** restores each item to its own original folder and name. Reconnect removable or network storage first. If a name is now in use, review the [conflict](#name-conflicts).
 4. **Delete forever** permanently removes the selection. With no selection, check the displayed scope before using **Empty bin**.
 
+<p align="center">
+  <a href="../.github/images/recycle-bin.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/recycle-bin.png">
+    <img src="../.github/images/recycle-bin.png" width="39%" alt="Two selected items in the recycle bin with Put back and Delete forever actions"></picture></a>
+</p>
+
 **Delete permanently** bypasses the bin. With large-deletion warnings off, tap **Check size** in the confirmation to measure a folder before deciding. During permanent deletion Luna checks the available metadata for changes and confirms each folder is empty before removing it. Cancellation or a storage error can leave some of the tree in place.
 
 Vault items and members deleted inside archives bypass the bin. Unexpected files in a Cryptomator backing folder can stop a deletion to protect the remaining data. On [Backblaze B2](network.md#version-history-and-hidden-files), **Hide** keeps older versions and their storage costs. **Delete every version** removes them permanently.
@@ -144,6 +168,12 @@ To check a folder again later, save a list of SHA-256 values.
 2. Save the `.sha256` file somewhere you can find it again. The manifest includes file paths. Keep it separate from the files if you want an independent reference.
 3. Open the manifest in Luna. Use **Choose folder…** to select the folder containing the matching paths, then tap **Verify**. Review matches, changed files and any missing or unreadable entries.
 4. For a single copy, including one you renamed, use **Choose file…**. If the manifest contains several entries, select the original entry and tap **Verify**.
+
+<p align="center">
+  <a href="../.github/images/verify-checksums.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/verify-checksums.png">
+    <img src="../.github/images/verify-checksums.png" width="39%" alt="Iceland.sha256 verification results with seven matches, one changed file and one missing file"></picture></a>
+</p>
 
 A manifest lists files recursively, with paths relative to the folder. It can contain up to 50,000 entries and occupy up to 8 MiB. If you exceed either limit, create a separate manifest for each subfolder. Links can prevent creation. Verification checks the listed paths, so it won’t alert you to extra files. To find those too, [compare folders](#compare-folders).
 

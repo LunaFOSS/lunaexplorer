@@ -121,6 +121,18 @@ Some callers accept only system sounds and may reject a browsed file. Try one of
 
 Open **Applications** from the sidebar or the tools on Home. Choose **Installed**, **System** or **All**. Filter by the displayed name or by package ID, such as `com.lunaexplorer.app`. Tap an app to inspect its version name and code, minimum and target Android API levels, installer, install and update times, signing certificate fingerprints and APK paths.
 
+<p align="center">
+  <a href="../.github/images/applications.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/applications.png">
+    <img src="../.github/images/applications.png" width="32%" alt="Installed apps filtered by package ID, with versions and sizes shown beside each app"></picture></a>
+  <a href="../.github/images/app-detail.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/app-detail.png">
+    <img src="../.github/images/app-detail.png" width="32%" alt="Trail Atlas with Extract APK and Manifest actions, its signing fingerprint and its base APK path"></picture></a>
+  <a href="../.github/images/app-permissions.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/app-permissions.png">
+    <img src="../.github/images/app-permissions.png" width="32%" alt="Permissions for Trail Atlas with check marks beside the nine granted permissions"></picture></a>
+</p>
+
 - **Installed** lists non-system apps. Check marks in the permissions list identify granted permissions. Tap the package ID, signing fingerprint or base APK path to copy it.
 - **Open** launches an app with a launchable activity. **App info** opens Android’s controls for the app. **Store** asks for its store listing. Where available, **Uninstall** opens Android’s removal prompt.
 - **Manifest** opens the package declarations in the [code viewer](documents.md#text-and-code-editors). Search for a permission name or an activity. **Explore app files** lets you inspect the packaged resources. Knowing the data directory path does not give Luna permission to read another app’s private files.
@@ -129,6 +141,18 @@ Open **Applications** from the sidebar or the tools on Home. Choose **Installed*
 ### Inspect or install a downloaded package
 
 Tap a supported package file. **Details** includes package and certificate information when readable. **View the manifest** opens the declarations. **Look inside** browses the package as an archive. Luna shows **Already installed** when it can match the package to an installed app. Use **Open the installed app** to launch that copy. **Open** brings up the [file chooser](documents.md#opening-files) for the package file.
+
+<p align="center">
+  <a href="../.github/images/apk-actions.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/apk-actions.png">
+    <img src="../.github/images/apk-actions.png" width="32%" alt="Actions for a downloaded APK, including Install, Look inside, View the manifest and Details"></picture></a>
+  <a href="../.github/images/apk-manifest.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/apk-manifest.png">
+    <img src="../.github/images/apk-manifest.png" width="32%" alt="The Trail Atlas manifest open as XML with SDK versions, requested permissions and activities"></picture></a>
+  <a href="../.github/images/apk-bundle.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/apk-bundle.png">
+    <img src="../.github/images/apk-bundle.png" width="32%" alt="Install bundle with the required base APK and selected processor, screen density and language splits"></picture></a>
+</p>
 
 Choose **Install** to hand the package to Android. If required, tap **Allow installing**, change the permission for Luna and return. For a bundle such as XAPK, APKS or APKM, check which components Luna identified and selected. Keep the base package and required splits together. Review Android’s confirmation and any installer errors. Luna recommends recognized splits for the device’s processor, display density and language. Check for any expansion files (OBBs) Luna could not place, even if the APK installed. If the permission changed but **Install** is still disabled, close the dialog and reopen it. Inside a vault, **Install** and **Look inside** are hidden.
 

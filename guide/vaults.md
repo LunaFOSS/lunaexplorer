@@ -82,6 +82,12 @@ Luna can show vault thumbnails for supported images, audio, video and, on Androi
 3. Check **Per-vault thumbnail limits**, or open **Folder actions → Vault → Vault thumbnails** in the vault. Choose **Use global setting**, **Off** or **Custom** and tap **Save**. To enable previews for just one vault, leave the global default off and set **Custom** there. A limit follows the vault when its folder moves. Changing its configuration can return it to the global setting.
 4. If images load but look soft, change [Thumbnail quality](settings.md#thumbnail-quality). This affects the resolution requested for a view. The file and download limits still apply.
 
+<p align="center">
+  <a href="../.github/images/vault-previews.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/vault-previews.png">
+    <img src="../.github/images/vault-previews.png" width="39%" alt="Vault preview settings with a 10 MB global limit and a 4 MB override for one Lockbox"></picture></a>
+</p>
+
 **Thumbnail memory budget** starts at **Off**. Luna releases previews as you scroll away. Choose 8, 16 or 32 MiB to retain recent previews in RAM when scrolling back. All unlocked vaults share the budget. Luna drops the least recently used previews first and clears retained previews on vault lock, when it leaves the foreground or when Android requests memory. Settings exports include the preference only.
 
 ## Locking and screen privacy
@@ -201,6 +207,18 @@ To build a search without typing operators, try finding winter photos that show 
 2. In the **All** column, select `winter`. Select `snow` and `ice` under **Any** and `draft` under **Not**. Tap a choice again to remove it.
 3. Choose **In results** to see which tags occur on the matching files and how often. **All tags** restores vault-wide counts. Tap **Show** with the result count to see the files.
 4. Try **Filters** to limit the results to JPEGs or a date range. Filters and selected tags apply to the whole typed expression. Clear them if a new search returns fewer matches than you expected.
+
+<p align="center">
+  <a href="../.github/images/lockbox-tags.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/lockbox-tags.png">
+    <img src="../.github/images/lockbox-tags.png" width="32%" alt="Browse tags with winter required, snow or ice included and draft excluded"></picture></a>
+  <a href="../.github/images/lockbox-filters.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/lockbox-filters.png">
+    <img src="../.github/images/lockbox-filters.png" width="32%" alt="Filters for image extensions, file size, tag count, the Photos/Trips folder and modification dates"></picture></a>
+  <a href="../.github/images/lockbox-syntax.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/lockbox-syntax.png">
+    <img src="../.github/images/lockbox-syntax.png" width="32%" alt="Search syntax help with examples for required tags, alternatives, exclusions and groups"></picture></a>
+</p>
 
 Back follows your route. If you opened **Tag list** from a folder, Back returns there. If you came from a query, Back returns to the query.
 

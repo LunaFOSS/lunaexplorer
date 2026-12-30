@@ -6,6 +6,12 @@
 
 Open **Settings** from the gear at the bottom of the sidebar. Try searching for `thumbnail`, `history`, `app lock` or `build number`. The path under each result helps you distinguish settings with similar names. Tap a result to open its page. If you’re already on a settings page, the search icon at the top opens the same search.
 
+<p align="center">
+  <a href="../.github/images/settings-search.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/settings-search.png">
+    <img src="../.github/images/settings-search.png" width="39%" alt="Search results for thumbnail with a settings path beneath each result"></picture></a>
+</p>
+
 ## Where to find a setting
 
 The five groups below follow the order in Settings. Use these shortcuts to see a setting alongside the task it affects.
@@ -169,6 +175,12 @@ Use **Clear** in **View log** to remove the recorded entries. The log keeps a li
 ### About and licenses
 
 Open **Settings → About** to check the app version and build number. Tap **Open source licenses** and choose **Third-party notices** or **App license**. Search the text for a library name or a license term. Both documents are available offline.
+
+<p align="center">
+  <a href="../.github/images/licenses.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/licenses.png">
+    <img src="../.github/images/licenses.png" width="39%" alt="Open source licenses with the Third-party notices tab selected and a search button"></picture></a>
+</p>
 
 ---
 

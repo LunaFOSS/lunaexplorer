@@ -155,9 +155,24 @@ Open **Audio and subtitles** in the video player.
 2. Watch a line of dialogue. If the words appear late, tap **−0.25 s** to bring them forward. If they appear early, tap **+0.25 s** to delay them. **Reset timing** returns to the original timing.
 3. For a readable embedded track, tap **View text** to open the dialogue. Switch on **Metadata** for information about the track. **Save as…** exports the displayed view as a text file. To convert a separate SRT or WebVTT file with its timings, use [Convert file](#file-conversion).
 
+<p align="center">
+  <a href="../.github/images/subtitle-text.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/subtitle-text.png">
+    <img src="../.github/images/subtitle-text.png" width="42%" alt="Embedded English subtitles with timestamps, a Metadata switch and Save as action"></picture></a>
+  <a href="../.github/images/subtitle-timing.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/subtitle-timing.png">
+    <img src="../.github/images/subtitle-timing.png" width="42%" alt="Metadata view showing the subtitle track, language, duration and individual timed samples"></picture></a>
+</p>
+
 ### Subtitle appearance
 
 Open **Appearance** in the track picker or **Settings → Video player → Subtitle appearance**. Changes apply immediately and carry over to other videos. Turn off **Custom appearance** to return to the file’s styling and the device’s caption defaults.
+
+<p align="center">
+  <a href="../.github/images/subtitle-style.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/subtitle-style.png">
+    <img src="../.github/images/subtitle-style.png" width="39%" alt="Subtitle appearance preview with bold yellow text at 120 percent and a custom color field"></picture></a>
+</p>
 
 - For better contrast over bright scenes, turn on **Custom appearance**. Choose a font, **Bold text**, **Text size** from 50% to 200% and a light **Text color**. Try a dark **Text edge → Outline** and adjust **Outline thickness**. You can also choose a shadow or use **Background color** with **Background opacity**.
 - If different speakers are color-coded, enable **Keep text colors**. Turn it off for a uniform color. **Keep emphasis** and **Keep relative text sizes** preserve other styling independently.
@@ -173,6 +188,15 @@ Cutting requires a video outside a vault. If **Cut video** is disabled, let play
 2. In **Cut**, play or scrub to the first scene and tap **Set start**. Repeat with **Set end**. Use the range slider, type precise times or step backward and forward by a frame. Stepping uses frame presentation times. The first step may need to scan the file.
 3. Use **Go to start** and **Go to end** to check the boundaries. Tap **Play clip** to preview the range. In landscape the playback and marking controls stay beside the tabs.
 4. In **Export**, enter the name and choose how to handle subtitles. Select **Verify (SHA-256)** if you want Luna to check the written file. Tap **Save clip** and choose where to save the MP4.
+
+<p align="center">
+  <a href="../.github/images/video-cut.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/video-cut.png">
+    <img src="../.github/images/video-cut.png" width="42%" alt="Cut video with the range set from 8.250 to 31.400 seconds and Play clip available"></picture></a>
+  <a href="../.github/images/video-export.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/video-export.png">
+    <img src="../.github/images/video-export.png" width="42%" alt="Export tab with the MP4 filename, Burn in subtitles selected and Verify enabled"></picture></a>
+</p>
 
 **No subtitles** copies the compressed video and selected audio without re-encoding them. The end falls on an encoded frame boundary. To start between keyframes, the MP4 can include earlier frames and instructions for a player to skip them. **Those earlier frames remain in the file.** Players that ignore the instructions may show them. Avoid this method if the earlier footage must be removed for privacy. If the codecs cannot be copied into MP4, Luna reports the problem.
 

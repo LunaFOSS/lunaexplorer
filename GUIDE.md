@@ -115,6 +115,6 @@ Use [Save with Luna](guide/android.md#save-with-luna) to keep the PDF from your 
 | My backup stopped after switching phones | [Imported schedules start disabled](guide/settings.md#review-an-import). Check paths and credentials, preview the job and [enable the schedule](guide/procedures.md#schedules-and-run-history). |
 | I need to report a bug | Record the [version, reproduction steps and local diagnostics](guide/settings.md#diagnose-a-problem). |
 
-Screenshots use fictional data and [Luna Vista](https://github.com/LunaFOSS/lunavista) artwork. Tap an image for its full-size light or custom theme version. The [dark screenshots](.github/images/dark/) are available separately. Protected vault contents are deliberately absent from the screenshots.
+Screenshots use fictional data and [Luna Vista](https://github.com/LunaFOSS/lunavista) artwork. Tap an image for its full-size light or custom theme version. The [dark screenshots](.github/images/dark/) are available separately. The Lockbox search examples use invented tags and counts. No unlocked vault contents appear in the screenshots.
 
 [Back to top](#luna-explorer-user-guide) · [Browse the chapters](#chapters) · [Project and source](README.md)

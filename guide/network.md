@@ -11,13 +11,10 @@ Open **Settings → Network**, choose the service and add an account. Use a name
 <p align="center">
   <a href="../.github/images/network.png"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/network.png">
-    <img src="../.github/images/network.png" width="32%" alt="Network settings for SMB, Backblaze B2, FTP, SFTP, SSH and WebDAV"></picture></a>
+    <img src="../.github/images/network.png" width="42%" alt="Network settings for SMB, Backblaze B2, FTP, SFTP, SSH and WebDAV"></picture></a>
   <a href="../.github/images/network-smb.png"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/network-smb.png">
-    <img src="../.github/images/network-smb.png" width="32%" alt="Saved SMB servers, credential settings and thumbnail limits"></picture></a>
-  <a href="../.github/images/terminal.png"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/terminal.png">
-    <img src="../.github/images/terminal.png" width="32%" alt="The terminal chooser with a local shell and three saved SSH accounts"></picture></a>
+    <img src="../.github/images/network-smb.png" width="42%" alt="Saved SMB servers, credential settings and thumbnail limits"></picture></a>
 </p>
 
 | What you have | Where to start | What to enter |
@@ -63,6 +60,12 @@ Set up browsing under **Settings → Network → SFTP** or shell access under **
 
 For a regular WebDAV share choose **Network → WebDAV → Add a WebDAV server**. Enter the full **HTTPS folder URL**. For Nextcloud an example is `https://cloud.example.org/remote.php/dav/files/mira/`. Use the account’s actual WebDAV address and an app password. Leave **Username** empty for anonymous access. Choose **Test connection**, then **Save**. See [Nextcloud’s WebDAV instructions](https://docs.nextcloud.com/server/stable/user_manual/en/files/access_webdav.html) for finding the URL.
 
+<p align="center">
+  <a href="../.github/images/webdav-location.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/webdav-location.png">
+    <img src="../.github/images/webdav-location.png" width="39%" alt="WebDAV server editor showing the HTTPS folder URL, username and Test connection button"></picture></a>
+</p>
+
 **Ordinary WebDAV locations are read-only.** Open files, download them or copy a folder to another destination for editing. The [vault settings](vaults.md#file-vaults) handle encrypted writes separately on supported WebDAV servers.
 
 #### Certificate review
@@ -89,6 +92,18 @@ Large uploads can use multiple parts. The default part size is 100 MB. In the ac
 | Make that version current | Choose **Restore as latest** beneath an older version. Check the timestamp, choose whether to verify, then tap **Restore**. Follow the new version in [Operations](operations.md#operations-and-history). The retained history stays available. |
 | Recover a file that disappeared | Open the containing folder, an ancestor or the bucket and choose **Folder actions → Tools → Recover hidden files**. The list includes files hidden in subfolders. Use **Load more** to continue, then tap the path to open its version history. |
 | Change how removal works | In B2 settings under **Deleting**, choose **Ask every time**, **Hide, keeping old versions** or **Delete every version**. |
+
+<p align="center">
+  <a href="../.github/images/b2-versions.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/b2-versions.png">
+    <img src="../.github/images/b2-versions.png" width="32%" alt="Version history of Field journal.pdf with Download and Restore as latest for older versions"></picture></a>
+  <a href="../.github/images/b2-restore.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/b2-restore.png">
+    <img src="../.github/images/b2-restore.png" width="32%" alt="Confirming an older version by timestamp with optional SHA-256 verification"></picture></a>
+  <a href="../.github/images/b2-hidden.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/b2-hidden.png">
+    <img src="../.github/images/b2-hidden.png" width="32%" alt="Recover hidden files listing paths and timestamps from several subfolders"></picture></a>
+</p>
 
 If an action is missing, check the key’s permissions. Viewing history needs `listFiles`, downloading needs `readFiles` and restoring also needs `writeFiles`. For a key restricted by name prefix, Luna must be able to create a temporary file in the same folder.
 
@@ -117,6 +132,12 @@ The [thumbnail quality sliders](settings.md#thumbnail-quality) set the requested
 ## Terminal
 
 Open **Terminal** in Home’s tools or from **Page actions → Tools**. Choose **Local shell** or a saved SSH account. **Add an SSH server** opens the account editor. An ordinary SSH session starts the server’s usual shell in its default directory, regardless of the SFTP root folder.
+
+<p align="center">
+  <a href="../.github/images/terminal.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/terminal.png">
+    <img src="../.github/images/terminal.png" width="39%" alt="The terminal chooser with a local shell and three saved SSH accounts"></picture></a>
+</p>
 
 ### Work from a folder
 

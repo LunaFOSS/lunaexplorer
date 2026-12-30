@@ -106,6 +106,12 @@ Use **Copy changes** to keep one folder backed up in another without removing fi
 4. **Preview** the backup. Review **Copy**, **Update** and **Conflict** entries. **Check contents** means Luna needs to compare the files when the procedure runs.
 5. Save the procedure and run it manually. Inspect **History** before enabling a schedule.
 
+<p align="center">
+  <a href="../.github/images/backup-preview.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/backup-preview.png">
+    <img src="../.github/images/backup-preview.png" width="39%" alt="Copy changes preview with a conflict for Packing list.txt and one file only at the destination"></picture></a>
+</p>
+
 A new source file gets copied. A changed source can update a destination that still matches the last recorded backup. If the destination differs from both the source and the last backup, Luna reports a conflict. This can also happen on the first run if an existing file with the same path has different contents. Other files may already have been copied when a conflict is reported. Inspect both files and move aside any version you need to keep before rerunning. Deleting a source file leaves its backup in place.
 
 ## Conditions and failures
@@ -125,6 +131,12 @@ With fixed locations, enable **Schedule**. Choose **Repeat** and enter the time 
 - **Once** needs a future date and time under **Run at**. Use the calendar and clock or type `yyyy-MM-dd HH:mm`.
 - **Interval** runs every specified number of minutes, with a minimum of 15.
 - **Daily** uses a 24-hour **Hour** and **Minute**. **Weekly** also lets you choose multiple days. For a weekday backup at 8 PM, set `20` and `00` and leave only Monday through Friday selected.
+
+<p align="center">
+  <a href="../.github/images/schedule.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/schedule.png">
+    <img src="../.github/images/schedule.png" width="39%" alt="Weekly schedule set to 20:00 Monday through Friday, with separate notification switches"></picture></a>
+</p>
 
 Choose **Save procedure**. To pause future runs, open **Edit**, turn off **Schedule** and save again. Luna checks for due work about every 15 minutes using Android’s WorkManager. Android may delay background work further. Choose **Notify on success** and **Notify on failure** independently.
 

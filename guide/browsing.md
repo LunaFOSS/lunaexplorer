@@ -32,6 +32,12 @@ On a phone, the menu at the top left opens **Locations**. On a wide screen the s
 
 Open **Settings → Storage access**. Full access and individual folder grants let you choose how much local storage to make available. You can use Luna without root.
 
+<p align="center">
+  <a href="../.github/images/storage-access.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/storage-access.png">
+    <img src="../.github/images/storage-access.png" width="39%" alt="Storage access with options to grant full access or add a single location"></picture></a>
+</p>
+
 | Choose | What it gives Luna |
 | --- | --- |
 | **Turn on full access** | Direct access to shared storage that Android allows the app to read or change. Follow the system prompt and return to Luna. |
@@ -150,13 +156,10 @@ Tap the magnifier. Read **Everything inside** at the top of Search before you en
 <p align="center">
   <a href="../.github/images/search-filters.png"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/search-filters.png">
-    <img src="../.github/images/search-filters.png" width="32%" alt="File search with a size range, a modification date and two active tag and comment filters"></picture></a>
+    <img src="../.github/images/search-filters.png" width="42%" alt="File search with a size range, a modification date and two active tag and comment filters"></picture></a>
   <a href="../.github/images/search-tags.png"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/search-tags.png">
-    <img src="../.github/images/search-tags.png" width="32%" alt="A file search combining a filename, document text, the Travel tag and a comment"></picture></a>
-  <a href="../.github/images/file-tags.png"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/file-tags.png">
-    <img src="../.github/images/file-tags.png" width="32%" alt="A photo tagged Iceland, Portfolio and To review"></picture></a>
+    <img src="../.github/images/search-tags.png" width="42%" alt="A file search combining a filename, document text, the Travel tag and a comment"></picture></a>
 </p>
 
 1. Enter part of the filename. Choose **Anything**, **Files** or **Folders**. Enable **Match case** if capitalization matters. With **Regex** on, try `^IMG_[0-9]+\.jpg$` to match a camera prefix, digits and a JPEG extension.
@@ -170,6 +173,15 @@ To see the files alongside a match, select one result and choose **More → Go t
 ## File tags and comments
 
 Use tags to group files and folders and a comment to record a note about one item.
+
+<p align="center">
+  <a href="../.github/images/file-tags.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/file-tags.png">
+    <img src="../.github/images/file-tags.png" width="42%" alt="A photo tagged Iceland, Portfolio and To review"></picture></a>
+  <a href="../.github/images/file-comment.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/file-comment.png">
+    <img src="../.github/images/file-comment.png" width="42%" alt="Properties of Field notes.md showing its tags and a separate comment about the route"></picture></a>
+</p>
 
 1. Select the receipts for a trip and choose **Selection actions → File tools → Edit file tags**. Enter `Iceland` in **Tag name** and tap **Add tag**. Repeat for `Receipts` or check it in the existing list. Tap **Save**.
 2. Open **Properties** on one receipt. Tap **Edit comment**, enter `Check the exchange rate before filing` and save. Clear the text and save again to remove a note.
@@ -240,6 +252,12 @@ Open **Home → Tools → Storage analysis** or **Storage** in the sidebar. Look
 2. Luna checks nonempty files in Android’s index. It groups candidates by size and the beginning of the file, then compares full SHA-256 hashes. Check the recoverable space. If the scan stopped at its read limit, **Keep looking** starts a new scan with four times the allowance. **Scan again** repeats the scan, for example after moving files.
 3. Choose **Review all**. Tap a path to see where a copy is stored. Hold a copy to mark it, then tap other paths to change the selection. **Tick all but one of each** leaves the first listed copy in each group unmarked. Check the path before assuming it’s the one you want to keep. **Tick none** clears those choices.
 4. Review the actual paths. A copy in a backup directory may be there intentionally. Check the count and size next to **Remove**, then review the [deletion choices](operations.md#delete-and-restore). Files sent to the recycle bin still take space on that volume until removed.
+
+<p align="center">
+  <a href="../.github/images/duplicate-review.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/duplicate-review.png">
+    <img src="../.github/images/duplicate-review.png" width="39%" alt="Groups of identical files with one copy left unchecked in each group"></picture></a>
+</p>
 
 ---
 

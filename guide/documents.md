@@ -10,6 +10,18 @@
 
 Tap a file to see the viewers Luna suggests and the installed apps that can open it. For example, a Markdown file can open as a formatted document or as editable source. If the choice you want is missing, try **All viewers**. Use **Open as** to try another file type when the extension is missing or misleading. Tap **Actual** to undo that choice. Changing the type here leaves the file’s contents and name alone.
 
+<p align="center">
+  <a href="../.github/images/open-file.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/open-file.png">
+    <img src="../.github/images/open-file.png" width="32%" alt="Suggested Luna viewers for Field notes.md, including Markdown, text, code and hex"></picture></a>
+  <a href="../.github/images/all-viewers.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/all-viewers.png">
+    <img src="../.github/images/all-viewers.png" width="32%" alt="All viewers expanded to show additional ways to open Field notes.md"></picture></a>
+  <a href="../.github/images/open-as.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/open-as.png">
+    <img src="../.github/images/open-as.png" width="32%" alt="Open as with Markdown selected and alternative file types available"></picture></a>
+</p>
+
 - To keep a choice, check **Always for** before selecting the viewer or app. The label shows which extension the choice covers. For a file without an extension Luna uses its media type.
 - To make a one-time exception, select a single file and choose **Open** from the selection actions. To forget a choice, open **Settings → Files and folders → Default apps** and tap **Reset** beside it. **Reset all** clears the list.
 - [Settings → Open with Luna](android.md#choose-which-viewers-android-offers) controls the opposite direction. Choose which Luna viewers other apps can offer for their attachments. Choose **Save with Luna Explorer** in Android’s chooser to keep a file without opening it first.
@@ -118,6 +130,15 @@ Open a `.md` file in **Markdown viewer** to read headings, tables and code in co
 Choose **Book and document viewer** for EPUB, DOCX and PPTX. Use the arrows to move between sections, or tap the section counter or **Contents** to jump. Adjust **Text size** for reading. Follow internal links by tapping them. Touch and hold text and adjust the selection to copy a passage where available.
 
 If an EPUB chapter refers to images or other resources on the web, review the addresses before loading them. **Keep offline** uses only the packaged content. To fetch a resource, select its address and tap **Load selected**. New addresses reached through redirects or nested content require their own approval. Revisit the choices under **External content**. Approval ends when you close the book.
+
+<p align="center">
+  <a href="../.github/images/pptx-contents.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/pptx-contents.png">
+    <img src="../.github/images/pptx-contents.png" width="42%" alt="Contents of a PowerPoint preview with eight slide titles to jump to"></picture></a>
+  <a href="../.github/images/epub-privacy.png"><picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../.github/images/dark/epub-privacy.png">
+    <img src="../.github/images/epub-privacy.png" width="42%" alt="An EPUB requests three web resources, with two selected and a Keep offline option"></picture></a>
+</p>
 
 The reader accepts books and Office documents up to 256 MiB. Word and PowerPoint files open as reading previews. Check the original in an Office app if exact layout matters or you need to edit it. Legacy DOC and PPT files, password-protected Office documents and DRM-protected EPUBs require another app.
 
