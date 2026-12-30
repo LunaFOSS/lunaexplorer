@@ -107,7 +107,7 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.hierynomus:sshj:0.40.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.80.2")
-    implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.84")
     implementation("org.cryptomator:cryptolib:2.2.0")
     // LunaSlf4jProvider suppresses raw SMBJ messages.
     implementation("org.slf4j:slf4j-api:2.0.9")
