@@ -402,7 +402,7 @@ dependencies = [
  "libc",
  "lunacrypt",
  "lunalockbox",
- "nix 0.31.4",
+ "nix 0.32.0",
  "rustix",
  "serde",
  "serde_json",

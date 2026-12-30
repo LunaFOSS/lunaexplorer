@@ -23,7 +23,7 @@ unicode-normalization = "=0.1.24"
 zeroize = { version = "1.9.2", features = ["derive"] }
 
 [target.'cfg(all(target_os = "android", target_pointer_width = "64"))'.dependencies]
-nix = { version = "0.31.4", default-features = false, features = ["fs"] }
+nix = { version = "0.32.0", default-features = false, features = ["fs"] }
 
 [profile.release]
 overflow-checks = true
