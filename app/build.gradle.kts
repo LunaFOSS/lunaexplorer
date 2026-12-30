@@ -102,17 +102,17 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.3")
     implementation("androidx.work:work-runtime-ktx:2.10.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
-    implementation("com.hierynomus:smbj:0.14.0")
+    implementation("com.hierynomus:smbj:0.15.0")
     implementation("commons-net:commons-net:3.13.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("com.hierynomus:sshj:0.40.0")
-    implementation("org.bouncycastle:bcprov-jdk18on:1.80.2")
-    implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
-    implementation("org.cryptomator:cryptolib:2.2.0")
+    implementation("com.hierynomus:sshj:0.50.0")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.87")
+    implementation("org.cryptomator:cryptolib:2.4.0")
     // LunaSlf4jProvider suppresses raw SMBJ messages.
-    implementation("org.slf4j:slf4j-api:2.0.9")
+    implementation("org.slf4j:slf4j-api:2.0.20")
     // SMB share enumeration (srvsvc over DCE/RPC).
-    implementation("com.rapid7.client:dcerpc:0.12.1") {
+    implementation("com.rapid7.client:dcerpc:0.12.13") {
         // smbj brings the newer BouncyCastle artifact; both together produce duplicate classes.
         exclude(group = "org.bouncycastle", module = "bcprov-jdk15on")
     }
@@ -128,13 +128,13 @@ dependencies {
     implementation("androidx.media3:media3-session:1.11.0")
     implementation("androidx.media3:media3-transformer:1.11.0")
     implementation("androidx.media3:media3-effect:1.11.0")
-    implementation("dev.snipme:highlights:1.1.0")
+    implementation("dev.snipme:highlights:1.2.0")
     testImplementation("junit:junit:4.13.2")
     // Archive fixtures with non-UTF-8 filename encodings and Unicode extra fields.
     testImplementation("org.apache.commons:commons-compress:1.28.0")
     testImplementation(testFixtures(project(":core")))
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
-    testImplementation("org.robolectric:robolectric:4.16")
+    testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("androidx.test:core:1.7.0")
     testImplementation("androidx.test.ext:junit:1.3.0")
     testImplementation("androidx.work:work-testing:2.10.4")
