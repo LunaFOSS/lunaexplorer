@@ -81,7 +81,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
-import java.io.File
+import com.lunaexplorer.app.storage.ViewerInput
 import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 
@@ -293,10 +293,11 @@ private fun ImagePage(
     LaunchedEffect(entry.ref, stagedPhoto && isCurrent) {
         if (stagedPhoto) {
             if (!isCurrent || image != null || failure != null) return@LaunchedEffect
-            var staged: File? = null
+            var input: ViewerInput? = null
             try {
-                val file = viewModel.files.stagePhotoForEditor(entry).getOrThrow()
-                staged = file
+                val openedFile = viewModel.files.photoInput(entry)
+                input = openedFile
+                val file = openedFile.file
                 val preview = withContext(Dispatchers.IO) { openPhotoSource(file, photoPreviewPixels).use { it.preview.asImageBitmap() } }
                 image = BitmapPainter(preview)
                 onTextPicture(ImageTextPicture(preview.asAndroidBitmap()))
@@ -309,7 +310,7 @@ private fun ImagePage(
             } catch (_: OutOfMemoryError) {
                 failure = "This image is too large to preview"
             } finally {
-                withContext(NonCancellable + Dispatchers.IO) { staged?.delete() }
+                withContext(NonCancellable + Dispatchers.IO) { input?.close() }
             }
             return@LaunchedEffect
         }

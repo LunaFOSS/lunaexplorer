@@ -556,6 +556,25 @@ class B2StorageProviderTest {
         assertEquals("0123456789", backend.text("media", "big.bin"))
     }
 
+    @Test fun `a blocked upload cannot spool parts or interfere with protected vault exports`() = runBlocking {
+        val staging = temporary.newFolder()
+        var attempts = 0
+        val guarded = B2StorageProvider({ listOf(account) }, { it.copy(applicationKey = "s") },
+            connector, B2ListingCache(temporary.newFolder()), staging, beforeCopy = {
+                attempts++
+                throw StorageException(StorageError.UNSUPPORTED, "Blocked")
+            })
+        val created = guarded.create(root, "output.bin", directory = false)
+        refused(StorageError.UNSUPPORTED) { guarded.openWrite(created.ref) }
+        assertTrue(staging.listFiles()!!.isEmpty())
+        withContext(StorageRun(sourcesContainVaultData = true)) {
+            guarded.openWrite(created.ref).use { it.write("approved export".toByteArray()) }
+        }
+        assertEquals(1, attempts)
+        assertEquals("approved export", backend.text("media", "output.bin"))
+        assertTrue(staging.listFiles()!!.isEmpty())
+    }
+
     @Test fun `a vault upload never spools readable content and all parts reach the bucket`() = runBlocking {
         val part = "a private vault upload part ".repeat(8)
         backend.auth = B2Auth("account", minimumPartSize = part.length.toLong())

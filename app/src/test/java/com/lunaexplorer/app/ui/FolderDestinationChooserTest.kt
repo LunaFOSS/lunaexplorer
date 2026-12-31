@@ -406,8 +406,9 @@ class FolderDestinationChooserTest {
         val opened = AtomicBoolean()
         harness.graph.providers.register(object : StorageProvider by source, PathAddressable by source {
             override fun pathOf(ref: NodeRef): String? = null
-            override suspend fun openRead(ref: NodeRef) = source.openRead(ref).also {
-                if (ref == document) opened.set(true)
+            override suspend fun openRead(ref: NodeRef) = error("PDF previews must not stage a stream")
+            override suspend fun openChannel(ref: NodeRef) = source.openChannel(ref).also {
+                if (ref == document && it != null) opened.set(true)
             }
         })
         harness.viewModel.refreshAccess()

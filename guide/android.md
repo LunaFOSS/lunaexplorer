@@ -86,6 +86,8 @@ Network grants use the location you picked. A read-only shortcut to a subfolder 
 
 ### Follow a remote edit through to the server
 
+Remote edits need a [temporary local copy](settings.md#temporary-local-copies). With **Ask every time**, keep Luna visible in split screen to approve opening or creating the file. The approval covers the upload for that edit, including B2 upload parts. With **Block**, remote files open read-only. Local folders keep their usual permissions.
+
 Suppose you open a document on an SMB share in an editor. Luna reads the original to detect changes and keeps a private working copy. When the editor closes the file, Luna queues an upload if the contents changed. Tapping **Save** in the editor may leave the file open. Close it, then look in **Operations** for the upload before relying on another device to see your changes.
 
 Keep the connection available and leave the location writable until the upload finishes. If someone else changed the original, Luna can stop the replacement. Keep a separate copy of your edits in the editor if possible and inspect the [operation report](operations.md#operations-and-history). The check for changes to the original still runs with [transfer verification](operations.md#transfer-verification) off. An interrupted save of a *new* file can leave an empty file on the server.
@@ -141,6 +143,8 @@ Open **Applications** from the sidebar or the tools on Home. Choose **Installed*
 ### Inspect or install a downloaded package
 
 Tap a supported package file. **Details** includes package and certificate information when readable. **View the manifest** opens the declarations. **Look inside** browses the package as an archive. Luna shows **Already installed** when it can match the package to an installed app. Use **Open the installed app** to launch that copy. **Open** brings up the [file chooser](documents.md#opening-files) for the package file.
+
+For a package on a network share, **Details** shows basic file information first. When the server supports reading selected parts of the file, Luna can then show the package ID, version, permissions and installed version comparison. It reads up to 8 MiB without saving the APK locally. Signing certificates show **Not checked** for these previews. If the package layout or server prevents inspection, the basic details remain available.
 
 <p align="center">
   <a href="../.github/images/apk-actions.png"><picture>

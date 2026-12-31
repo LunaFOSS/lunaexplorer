@@ -3,7 +3,9 @@ package com.lunaexplorer.app.storage.b2
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.storage.NetworkDocumentRoot
 import com.lunaexplorer.app.storage.RemoteChannel
+import com.lunaexplorer.app.storage.StreamingRemoteReader
 import com.lunaexplorer.app.storage.RemoteReading
+import com.lunaexplorer.app.storage.UploadCopies
 import com.lunaexplorer.app.storage.openRemoteHandle
 import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.CachedListings
@@ -89,8 +91,10 @@ class B2StorageProvider(
     private val staging: File,
     /** Objects per listing request. B2 allows 10000 but bills each 1000 as one class C call. */
     private val pageSize: Int = 1000,
-) : CheckedDeletion, BudgetedReads, CachedListings, DeepListing, StorageVersionHistory, ServerSideCopy {
+    private val beforeCopy: suspend (String) -> Unit = {},
+) : CheckedDeletion, BudgetedReads, CachedListings, DeepListing, StorageVersionHistory, ServerSideCopy, UploadCopies {
     override val id = "b2"
+    override val uploadCopyPurpose = "Backblaze B2 needs local copies of upload parts for retries."
     override val features = setOf(Feature.STABLE_KEYS, Feature.RANGE_READ, Feature.NETWORK, Feature.VERSIONED, Feature.PREFIX_FOLDERS)
 
     private val sessions = B2Sessions(connector)
@@ -800,12 +804,15 @@ class B2StorageProvider(
         var session = sessions.session(place.account, withKey)
         val label = where(place)
         // The reader is pinned to the version's id, so a concurrent upload cannot swap bytes under it.
-        RemoteChannel(RemoteReading(bucket.openReader(item), label, budget, TAG, StorageError.AUTH) {
+        fun reader(source: B2Bucket) = if (budget?.wholeFile == true)
+            StreamingRemoteReader(budget::checkCancelled) { offset -> source.open(item, offset) }
+        else source.openReader(item)
+        RemoteChannel(RemoteReading(reader(bucket), label, budget, TAG, StorageError.AUTH) {
             sessions.forget(place.account, session)
             val account = accounts().firstOrNull { it.id == place.account.id }
                 ?: throw B2Failure(StorageError.DISCONNECTED, "${place.account.name} was removed since the file was opened")
             session = sessions.session(account, withKey)
-            sessions.bucket(account, place.bucket, withKey).openReader(item)
+            reader(sessions.bucket(account, place.bucket, withKey))
         }, item.size, CHANNEL_BLOCK)
     }
 
@@ -822,13 +829,15 @@ class B2StorageProvider(
     override suspend fun openWrite(ref: NodeRef): OutputStream {
         val place = place(ref)
         if (place.path.isEmpty()) fail(StorageError.UNSUPPORTED, "${place.name} is a folder")
+        val privateSource = currentCoroutineContext()[StorageRun]?.sourcesContainVaultData == true
+        if (!privateSource) beforeCopy(uploadCopyPurpose)
         val auth = reading(place, "authorize") { _, auth -> auth }
         val options = place.account.options
         val partSize = (options.partMegabytes.toLong() * 1_000_000).coerceIn(auth.minimumPartSize, MAX_SINGLE_UPLOAD)
         val control = OperationControl.current?.takeIf { it.limits.multipart }
         val placeholder = placeholders[ref.key]
         return B2UploadStream(staging, partSize, place.path, typeFor(place.name, "application/octet-stream"),
-            privateSource = currentCoroutineContext()[StorageRun]?.sourcesContainVaultData == true,
+            privateSource = privateSource,
             bucket = { unwrapped { sessions.bucket(place.account, place.bucket, withKey) } },
             onPublished = { completeWrite(place, ref, placeholder) },
             extraPart = { control?.tryExtra(ref) })

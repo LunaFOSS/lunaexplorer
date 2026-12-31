@@ -1,10 +1,8 @@
 package com.lunaexplorer.app.ui
 
 import android.net.Uri
-import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
-import androidx.media3.datasource.DataSpec
 import androidx.media3.extractor.DiscardingTrackOutput
 import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
@@ -18,8 +16,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
-import java.io.ByteArrayOutputStream
-import java.io.IOException
 
 internal data class AssSubtitleData(
     val codecPrivate: ByteArray? = null,
@@ -64,32 +60,15 @@ internal suspend fun readAssSubtitles(
 internal suspend fun readAssSidecar(source: PlaybackSource, uri: Uri): AssSubtitleData {
     val context = currentCoroutineContext()
     return runInterruptible(Dispatchers.IO) {
-        val stream = source.dataSources.createDataSource()
-        try {
-            val length = stream.open(DataSpec.Builder().setUri(uri).build())
-            require(length <= MAX_SUBTITLE_BYTES) { "This subtitle file is too large to open here" }
-            val bytes = ByteArrayOutputStream()
-            val block = ByteArray(32 * 1024)
-            while (true) {
-                context.ensureActive()
-                val count = stream.read(block, 0, block.size)
-                if (count == C.RESULT_END_OF_INPUT) break
-                if (count <= 0) throw IOException("This subtitle file could not be read")
-                require(count <= MAX_SUBTITLE_BYTES - bytes.size()) { "This subtitle file is too large to open here" }
-                bytes.write(block, 0, count)
-            }
-            val raw = bytes.toByteArray()
-            val charset = when {
-                raw.size >= 2 && raw[0] == 0xff.toByte() && raw[1] == 0xfe.toByte() -> Charsets.UTF_16LE
-                raw.size >= 2 && raw[0] == 0xfe.toByte() && raw[1] == 0xff.toByte() -> Charsets.UTF_16BE
-                else -> null
-            }
-            val script = if (charset == null) raw else String(raw, 2, raw.size - 2, charset).toByteArray()
-            require(script.isNotEmpty() && script.size <= MAX_SUBTITLE_BYTES) { "This subtitle file could not be read" }
-            AssSubtitleData(script = script)
-        } finally {
-            stream.close()
+        val raw = readSubtitleSidecar(source, uri, context::ensureActive)
+        val charset = when {
+            raw.size >= 2 && raw[0] == 0xff.toByte() && raw[1] == 0xfe.toByte() -> Charsets.UTF_16LE
+            raw.size >= 2 && raw[0] == 0xfe.toByte() && raw[1] == 0xff.toByte() -> Charsets.UTF_16BE
+            else -> null
         }
+        val script = if (charset == null) raw else String(raw, 2, raw.size - 2, charset).toByteArray()
+        require(script.isNotEmpty() && script.size <= MAX_SUBTITLE_BYTES) { "This subtitle file could not be read" }
+        AssSubtitleData(script = script)
     }
 }
 

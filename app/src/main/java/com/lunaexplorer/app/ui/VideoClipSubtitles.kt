@@ -1,6 +1,5 @@
 package com.lunaexplorer.app.ui
 
-import com.lunaexplorer.app.playback.MAX_SUBTITLE_BYTES
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -24,7 +23,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.TreeMap
 import java.util.concurrent.ExecutionException
@@ -32,10 +30,12 @@ import java.util.concurrent.FutureTask
 
 internal data class VideoClipSubtitle(
     val identity: MediaTrackIdentity,
-    val externalFile: File? = null,
+    val externalUri: Uri? = null,
+    val externalMimeType: String? = null,
     val authoredAss: Boolean = false,
-    val externalUri: Uri? = externalFile?.let(Uri::fromFile),
-)
+) {
+    constructor(identity: MediaTrackIdentity, file: File) : this(identity, Uri.fromFile(file), subtitleMimeType(file.name))
+}
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal suspend fun prepareVideoClipSubtitleOverlays(
@@ -48,7 +48,7 @@ internal suspend fun prepareVideoClipSubtitleOverlays(
     val delayMs = request.selection.subtitleDelayMs
     val appearance = request.selection.appearance
     val authoredAss = subtitle.authoredAss || subtitle.identity.mimeType == MimeTypes.TEXT_SSA ||
-        subtitle.externalFile?.let { subtitleMimeType(it.name) } == MimeTypes.TEXT_SSA
+        subtitle.externalMimeType == MimeTypes.TEXT_SSA
     if (!authoredAss) {
         val cues = readVideoClipSubtitles(source, subtitle, request.startMs, request.endMs, delayMs, onProgress)
         return listOf(createVideoClipSubtitleOverlay(context, cues, appearance))
@@ -128,7 +128,7 @@ internal suspend fun readVideoClipSubtitles(
     val context = currentCoroutineContext()
     val reportProgress = { progress: Float? -> context.ensureActive(); onProgress(progress) }
     val builder = VideoClipSubtitleBuilder(startMs, endMs, delayMs)
-    val external = subtitle.externalFile
+    val external = subtitle.externalUri
     val allowEmpty = if (external == null) {
         val endTimeUs = subtitleReadEndUs(endMs, delayMs)
         readEmbeddedSubtitleCues(source, subtitle.identity, onProgress = reportProgress, endTimeUs = endTimeUs) { cues, behavior ->
@@ -137,22 +137,9 @@ internal suspend fun readVideoClipSubtitles(
     } else {
         runInterruptible(Dispatchers.IO) {
             reportProgress(0f)
-            require(external.length() <= MAX_SUBTITLE_BYTES) { "This subtitle file is too large to open here" }
-            val bytes = external.inputStream().use { input ->
-                val output = ByteArrayOutputStream()
-                val buffer = ByteArray(8192)
-                while (true) {
-                    context.ensureActive()
-                    val read = input.read(buffer)
-                    if (read < 0) break
-                    require(read <= MAX_SUBTITLE_BYTES - output.size()) { "This subtitle file is too large to open here" }
-                    output.write(buffer, 0, read)
-                }
-                output.toByteArray()
-            }
+            val bytes = readSubtitleSidecar(source, external, context::ensureActive)
             context.ensureActive()
-            require(bytes.size <= MAX_SUBTITLE_BYTES) { "This subtitle file is too large to open here" }
-            val format = Format.Builder().setSampleMimeType(subtitleMimeType(external.name)).build()
+            val format = Format.Builder().setSampleMimeType(subtitle.externalMimeType).build()
             val factory = OffsetSubtitleParserFactory(SubtitleOffset())
             require(factory.supportsFormat(format)) { "These subtitles cannot be burned in" }
             val parser = factory.create(format)

@@ -27,6 +27,7 @@ import com.lunaexplorer.app.model.BookmarkList
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.OPERATION_HISTORY_LIMIT_RANGE
 import com.lunaexplorer.app.model.OverwriteDeleteDefault
+import com.lunaexplorer.app.model.TemporaryCopyMode
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.Screen
 import com.lunaexplorer.app.model.ServedFolder
@@ -354,6 +355,13 @@ internal fun AdvancedSettings(
     Spacer(Modifier.height(8.dp))
     OperationHistoryLimit(preferences.operationHistoryLimit) { limit ->
         onChange(preferences.copy(operationHistoryLimit = limit))
+    }
+    AdvancedMenu("Temporary local copies", preferences.temporaryCopies,
+        TemporaryCopyMode.entries, TemporaryCopyMode::label) {
+        onChange(preferences.copy(temporaryCopies = it))
+    }
+    if (preferences.temporaryCopies == TemporaryCopyMode.ASK) {
+        Text("If Luna can’t ask, the operation is blocked.", style = MaterialTheme.typography.bodySmall)
     }
     AdvancedMenu("Overwrite before deleting by default", preferences.overwriteDeleteDefault,
         OverwriteDeleteDefault.entries, OverwriteDeleteDefault::label) {

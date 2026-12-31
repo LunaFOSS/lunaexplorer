@@ -7,6 +7,8 @@ import android.system.OsConstants
 import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.ReadBudget
+import com.lunaexplorer.core.PathAddressable
+import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
@@ -18,6 +20,44 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.Closeable
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
+
+internal class ViewerInput private constructor(val file: File, private val original: BasicFileAttributes?) : Closeable {
+    val temporary get() = original == null
+
+    fun checkUnchanged() {
+        val before = original ?: return
+        val current = attributes(file)
+        if (!current.isRegularFile || before.fileKey() != current.fileKey() || before.size() != current.size() ||
+            before.lastModifiedTime() != current.lastModifiedTime()) {
+            throw StorageException(StorageError.CONFLICT, "The file changed while it was open. Reopen it to continue.")
+        }
+    }
+
+    override fun close() {
+        if (temporary) file.delete()
+    }
+
+    companion object {
+        fun borrowed(file: File) = ViewerInput(file, attributes(file))
+        fun owned(file: File) = ViewerInput(file, null)
+        private fun attributes(file: File) =
+            Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+
+        fun direct(provider: StorageProvider, entry: Entry, limit: Long, tooLarge: String): ViewerInput? {
+            if (entry.ref.isVaultEntry || entry.directory || entry.link || Capability.READ !in entry.capabilities) return null
+            val path = (provider as? PathAddressable)?.pathOf(entry.ref) ?: return null
+            val file = File(path)
+            val snapshot = attributes(file)
+            if (!snapshot.isRegularFile || !file.canRead()) return null
+            if (snapshot.size() > limit) throw StorageException(StorageError.UNSUPPORTED, tooLarge)
+            return ViewerInput(file, snapshot)
+        }
+    }
+}
 
 internal object ViewerFiles {
     suspend fun vaultPdf(provider: StorageProvider, entry: Entry, limit: Long = ReadingDocument.MAX_FILE_BYTES,
@@ -56,13 +96,18 @@ internal object ViewerFiles {
     }
 
     suspend fun stage(cacheDir: File, provider: StorageProvider, entry: Entry, limit: Long, tooLarge: String = TOO_LARGE,
-        budget: ReadBudget? = null): Result<File> {
+        budget: ReadBudget? = null, beforeCopy: suspend () -> Unit = {}): Result<File> {
         var staged: File? = null
         return try {
             Result.success(withContext(Dispatchers.IO) {
                 if (entry.ref.isVaultEntry) throw StorageException(StorageError.UNSUPPORTED, "This viewer needs a temporary file outside the vault")
                 require(limit > 0)
                 if ((entry.size ?: 0) > limit) throw StorageException(StorageError.UNSUPPORTED, tooLarge)
+                if (budget != null && provider !is BudgetedReads) {
+                    throw StorageException(StorageError.UNSUPPORTED, "This storage cannot limit preview downloads")
+                }
+                beforeCopy()
+                currentCoroutineContext().ensureActive()
                 val directory = File(cacheDir, "viewers")
                 check(directory.isDirectory || directory.mkdirs()) { "The document cache could not be created" }
                 // A viewer deletes its own copy; one here for a day was left by a process that died.
@@ -71,8 +116,7 @@ internal object ViewerFiles {
                 val file = File.createTempFile("document-", ".${entry.name.substringAfterLast('.', "bin")}", directory)
                 staged = file
                 val source = if (budget == null) provider.openRead(entry.ref) else
-                    (provider as? BudgetedReads)?.openRead(entry.ref, budget)
-                        ?: throw StorageException(StorageError.UNSUPPORTED, "This storage cannot limit preview downloads")
+                    (provider as BudgetedReads).openRead(entry.ref, budget)
                 source.use { input ->
                     file.outputStream().use { output ->
                         val buffer = ByteArray(128 * 1024)

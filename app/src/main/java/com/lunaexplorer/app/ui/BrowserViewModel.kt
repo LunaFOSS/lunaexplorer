@@ -79,6 +79,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     val servers = TransferAccounts(_state, graph, vault, viewModelScope, ::persist) { refreshAccess() }
     internal val webDav = WebDavAccounts(_state, graph, vault, ::persist) { refreshAccess() }
     val openWith = OpenWith(graph, viewModelScope)
+    internal val temporaryCopies get() = graph.temporaryCopies
     val packages = Packages(application, graph, viewModelScope, resolver, ::showMessage) { loadDirectory(force = true) }
     val files = BrowserFiles(application, graph, viewModelScope, _state, resolver,
         // Drop the cached listing first, or the reload would reuse it within the freshness window.
@@ -1826,6 +1827,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
     }
 
     private fun applyToGraph(preferences: Preferences) {
+        graph.temporaryCopies.update(preferences.temporaryCopies)
         graph.appScreenLockSettings.value = preferences.appScreenLockSettings
         graph.thumbnails.setVaultThumbnailBudget(if (preferences.thumbnails) preferences.vaultThumbnailCacheBytes else 0)
         graph.media.ignoreDotFiles = preferences.ignoreDotFiles

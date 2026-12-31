@@ -23,6 +23,7 @@ import com.artifex.mupdf.fitz.StructuredText
 import com.artifex.mupdf.fitz.StructuredTextWalker
 import com.artifex.mupdf.fitz.android.AndroidDrawDevice
 import com.lunaexplorer.app.storage.ReadingDocument
+import com.lunaexplorer.app.storage.ReadingPackage
 import java.io.Closeable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -184,20 +185,29 @@ internal class ReadingLayout private constructor(
 
     companion object {
         fun open(book: ReadingDocument, section: Int, width: Int, height: Int, textSize: Int,
-            checkActive: () -> Unit): ReadingLayout {
+            directory: java.io.File? = null, checkActive: () -> Unit): ReadingLayout {
             val slide = book.sections[section].slide
             if (slide != null) {
+                book.source.checkUnchanged()
                 val list = drawSlide(book, slide, textSize, checkActive)
                 return ReadingLayout(section, null, null, list, IntSize(slide.width.roundToInt(), slide.height.roundToInt()), 1)
             }
-            val stream = FileStream(book.readingPackage(section, checkActive), "r")
+            val source = book.readingPackage(section, directory, checkActive)
+            var stream: FileStream? = null
             var document: Document? = null
             try {
-                document = Document.openDocument(stream, "application/epub+zip")
+                document = when (source) {
+                    is ReadingPackage.OnDisk -> {
+                        stream = FileStream(source.file, "r")
+                        book.source.checkUnchanged()
+                        Document.openDocument(stream, "application/epub+zip")
+                    }
+                    is ReadingPackage.InMemory -> Document.openDocument(source.bytes, "application/epub+zip")
+                }
                 check(document.countChapters() == book.sections.size) { "A chapter could not be read." }
                 return paginate(document, section, width, height, textSize, checkActive, stream)
             } catch (error: Throwable) {
-                try { document?.destroy() } finally { stream.close() }
+                try { document?.destroy() } finally { stream?.close() }
                 throw error
             }
         }

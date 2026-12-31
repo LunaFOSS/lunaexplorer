@@ -28,6 +28,7 @@ import com.lunaexplorer.app.storage.formatDevice
 import com.lunaexplorer.app.storage.formatMode
 import com.lunaexplorer.app.storage.formatOctalMode
 import com.lunaexplorer.app.storage.metadataFormat
+import com.lunaexplorer.core.ApkReport
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Digest
 import com.lunaexplorer.core.EditableTag
@@ -52,6 +53,7 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
     val measurable = entries.any { it.directory }
     var totals by remember(entries) { mutableStateOf<FolderTotals?>(null) }
     var measuring by remember(entries) { mutableStateOf(measurable) }
+    var readingPackage by remember(entries) { mutableStateOf(false) }
     var facts by remember(entries) { mutableStateOf<FileFacts?>(null) }
     var message by remember(entries) { mutableStateOf<String?>(null) }
     var editingMetadata by remember(entries) { mutableStateOf(false) }
@@ -64,7 +66,23 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
     }
 
     LaunchedEffect(entries) {
-        if (single != null) facts = runCatching { viewModel.files.facts(single) }.getOrNull()
+        if (single == null) return@LaunchedEffect
+        try {
+            val basic = viewModel.files.facts(single)
+            facts = basic
+            if (viewModel.packages.remotePackage(single)) {
+                readingPackage = true
+                val report = viewModel.packages.remoteReport(single)
+                facts = basic.copy(apk = report ?: ApkReport(emptyList(), emptyList(), "Package details unavailable"))
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            ensureActive()
+            if (readingPackage) facts = facts?.copy(apk = ApkReport(emptyList(), emptyList(), "Package details unavailable"))
+        } finally {
+            readingPackage = false
+        }
     }
     LaunchedEffect(entries) {
         if (!measurable) return@LaunchedEffect
@@ -100,7 +118,7 @@ fun PropertiesScreen(entries: List<Entry>, viewModel: BrowserViewModel, onDismis
                     if (single == null) {
                         SelectionFacts(entries, totals, measuring)
                     } else {
-                        SingleFacts(single, facts, totals, measuring, viewModel,
+                        SingleFacts(single, facts, totals, measuring, readingPackage, viewModel,
                             onEditMetadata = { viewModel.requireArchivePassword(single) { editingMetadata = true } },
                             onMessage = { message = it })
                     }
@@ -235,6 +253,7 @@ private fun SingleFacts(
     facts: FileFacts?,
     totals: FolderTotals?,
     measuring: Boolean,
+    readingPackage: Boolean,
     viewModel: BrowserViewModel,
     onEditMetadata: () -> Unit,
     onMessage: (String) -> Unit,
@@ -273,6 +292,7 @@ private fun SingleFacts(
         TagEditorSection(entry, viewModel)
     }
 
+    if (readingPackage) Fact("Package", "Reading…")
     facts?.apk?.let { report ->
         report.sections.forEach { section ->
             Group(section.name)

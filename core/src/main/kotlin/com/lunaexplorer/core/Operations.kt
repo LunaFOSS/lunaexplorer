@@ -83,6 +83,7 @@ data class OperationRequest(
     val emptyFolderRoot: NodeRef? = null,
     val emptyFolderDepth: ProcedureDepth = ProcedureDepth.ALL_LEVELS,
     val documentRootId: String? = null,
+    val documentUploadApprovalId: String? = null,
     val verify: Boolean? = null,
     @kotlinx.serialization.Transient val vaultExport: VaultTreeExport? = null,
     @kotlinx.serialization.Transient val catalogEdit: VaultCatalogEdit? = null,

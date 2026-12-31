@@ -1,5 +1,10 @@
 package com.lunaexplorer.app.storage
 
+import android.os.Handler
+import android.os.ParcelFileDescriptor
+import android.os.ProxyFileDescriptorCallback
+import android.os.storage.StorageManager
+import android.system.ErrnoException
 import com.lunaexplorer.app.model.NetworkThumbnails
 import com.lunaexplorer.app.storage.smb.FakeSmbConnector
 import com.lunaexplorer.app.storage.smb.SmbAccount
@@ -20,7 +25,12 @@ import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowStorageManager
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -81,41 +91,62 @@ class NetworkThumbnailTest {
         directory = false, size = size, mimeType = "application/vnd.android.package-archive",
         capabilities = setOf(Capability.READ))
 
-    @Test fun `package staging shares the read allowance and a higher allowance retries without leaving copies`() = runBlocking {
+    @Test fun `package icon reads share the allowance and a higher allowance retries without leaving copies`() = runBlocking {
         val loader = loader()
         connector.share.put("test.apk", ByteArray(8192))
         val entry = packageEntry(null)
         assertNull(loader.load(entry, 48, 128))
-        assertEquals(128L, connector.share.bytesServed)
+        val fetched = connector.share.bytesServed
+        assertTrue(fetched in 1L..128L)
         assertEquals(0, connector.share.readersOpen)
         assertNull(loader.load(entry, 48, 128))
-        assertEquals("Same refused preview is not downloaded again", 128L, connector.share.bytesServed)
+        assertEquals("Same refused preview is not downloaded again", fetched, connector.share.bytesServed)
         assertNull(loader.load(entry, 48, 256))
-        assertEquals("A higher allowance tries again", 384L, connector.share.bytesServed)
+        assertTrue("A higher allowance tries again", connector.share.bytesServed - fetched in 1L..256L)
         assertEquals(0, connector.share.readersOpen)
         val leftovers = RuntimeEnvironment.getApplication().cacheDir.listFiles().orEmpty()
             .filter { it.name.startsWith("thumbnail-stage-") }
         assertTrue("Partial package copies are deleted", leftovers.isEmpty())
     }
 
-    @Test fun `a package known to require more than the allowance is skipped before opening it`() = runBlocking {
+    @Test fun `an oversized package may still have a small icon and stays within its allowance`() = runBlocking {
         val loader = loader()
         connector.share.put("test.apk", ByteArray(8192))
         assertNull(loader.load(packageEntry(8192), 48, 128))
-        assertEquals(0, connector.share.readersOpened)
-        assertEquals(0L, connector.share.bytesServed)
+        assertEquals(1, connector.share.readersOpened)
+        assertEquals(0, connector.share.readersOpen)
+        assertTrue(connector.share.bytesServed in 1L..128L)
     }
 
-    @Test fun `PDF staging stops at the read allowance and removes its partial file`() = runBlocking {
+    @Config(shadows = [ReadPdfRanges::class])
+    @Test fun `the remote PDF renderer can seek near the end without downloading the file and cannot exceed its budget`() = runBlocking {
         val loader = loader()
-        connector.share.put("test.pdf", ByteArray(8192))
+        connector.share.put("test.pdf", ByteArray(8192) { (it / 32).toByte() })
         val entry = Entry(NodeRef("smb", "nas:media:test.pdf"), "test.pdf", directory = false,
-            size = null, mimeType = "application/pdf", capabilities = setOf(Capability.READ))
+            size = 8192L, mimeType = "application/pdf", capabilities = setOf(Capability.READ))
+        ReadPdfRanges.firstRead = null
+        ReadPdfRanges.exhausted = false
         assertNull(loader.load(entry, 48, 128))
-        assertEquals(128L, connector.share.bytesServed)
+        assertEquals(254, ReadPdfRanges.firstRead)
+        assertTrue(ReadPdfRanges.exhausted)
+        assertTrue(connector.share.bytesServed in 1L..128L)
         assertEquals(0, connector.share.readersOpen)
-        val leftovers = RuntimeEnvironment.getApplication().cacheDir.listFiles().orEmpty()
-            .filter { it.name.startsWith("thumbnail-stage-") }
-        assertTrue(leftovers.isEmpty())
+        assertTrue(RuntimeEnvironment.getApplication().cacheDir.listFiles().orEmpty().none { it.name.startsWith("thumbnail-stage-") })
+    }
+
+    @Implements(StorageManager::class)
+    class ReadPdfRanges : ShadowStorageManager() {
+        @Implementation
+        fun openProxyFileDescriptor(mode: Int, callback: ProxyFileDescriptorCallback, handler: Handler): ParcelFileDescriptor {
+            val data = ByteArray(256)
+            if (callback.onRead(callback.onGetSize() - 64, 16, data) == 16) firstRead = data[0].toInt() and 255
+            try { callback.onRead(0, 256, data) } catch (_: ErrnoException) { exhausted = true }
+            throw IOException("Renderer did not take ownership")
+        }
+
+        companion object {
+            var firstRead: Int? = null
+            var exhausted = false
+        }
     }
 }

@@ -29,6 +29,21 @@ internal object PackageMetadata {
     fun fingerprint(bytes: ByteArray, algorithm: String = "SHA-256"): String =
         MessageDigest.getInstance(algorithm).digest(bytes).joinToString(":") { "%02X".format(it) }
 
+    fun installedFacts(packages: PackageManager, name: String, mine: Long?): List<Pair<String, String>> = buildList {
+        val installed = installedVersion(packages, name)
+        if (installed == null) {
+            add("Installed" to "Not installed")
+        } else {
+            val (installedName, installedCode) = installed
+            add("Installed version" to "${installedName ?: "unknown"} ($installedCode)")
+            if (mine != null) add("Compared to installed" to when {
+                mine > installedCode -> "Newer — this would be an update"
+                mine < installedCode -> "Older — installing needs the current one removed first"
+                else -> "The same version"
+            })
+        }
+    }
+
     fun installedVersion(packages: PackageManager, packageName: String): Pair<String?, Long>? = runCatching {
         val info = packages.getPackageInfo(packageName, 0)
         info.versionName to versionCode(info)

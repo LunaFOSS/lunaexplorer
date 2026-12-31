@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.work
 
 import android.content.Context
+import com.lunaexplorer.app.storage.TemporaryCopyBatch
 import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.work.CoroutineWorker
@@ -145,9 +146,10 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
         val changed = mutableSetOf<NodeRef>()
         try {
             supervisorScope {
-                val job = async(control, start = CoroutineStart.LAZY) {
+                val copies = TemporaryCopyBatch()
+                val job = async(control + copies, start = CoroutineStart.LAZY) {
                     if (graph.database.isCancelled(request.id)) throw CancellationException("Cancelled by user")
-                    if (request.documentRootId != null) LunaDocumentsProvider.verifyQueuedWrite(graph, request)
+                    if (request.documentRootId != null) LunaDocumentsProvider.verifyQueuedWrite(graph, request, copies)
                     var lastCancelCheck = 0L
                     val journal = OperationJournal(request, graph.database::journal)
                     val emit: suspend (OperationEvent) -> Unit = { event ->

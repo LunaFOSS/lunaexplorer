@@ -18,7 +18,10 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.util.LruCache
 import androidx.core.graphics.createBitmap
@@ -48,7 +51,7 @@ import java.nio.channels.Channels
 import java.nio.channels.SeekableByteChannel
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import java.util.zip.ZipFile
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -306,7 +309,15 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         return made?.let { scale(it, sizePx) }
     }
 
+    private val needsLegacyCleanup = AtomicBoolean(true)
+
+    private fun removeLegacyCopies() {
+        val old = Regex("""(?:(?:thumbnail|bundle)-stage--?\d+|bundle-icon--?\d+--?\d+)\.apk""")
+        context.cacheDir.listFiles { file -> old.matches(file.name) }?.forEach { it.delete() }
+    }
+
     private fun decode(entry: Entry, sizePx: Int, signal: CancellationSignal, budget: ReadBudget?): Bitmap? {
+        if (needsLegacyCleanup.compareAndSet(true, false)) removeLegacyCopies()
         if (isPsd(entry)) return psdThumbnail(entry, sizePx, budget, signal)
         if (isSvg(entry)) return svgThumbnail(entry, sizePx, budget, signal)
         val provider = registry.provider(entry.ref)
@@ -328,7 +339,7 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         val bitmap = when {
             entry.mimeType == FileTypes.apkMime -> path?.let(::apkIcon)
             entry.name.substringAfterLast('.', "").lowercase() in FileTypes.bundles ->
-                path?.let(::bundleIcon)
+                path?.let { packageIcon(entry, provider, sizePx, signal, budget) }
             entry.mimeType == "application/pdf" -> firstPdfPage(entry.ref, path, sizePx, signal)
             entry.mimeType.startsWith("video/") -> videoFrame(path, uri, sizePx)
             entry.mimeType.startsWith("audio/") -> albumArt(path, uri, sizePx)
@@ -340,11 +351,9 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
     private fun overNetwork(entry: Entry, provider: StorageProvider, sizePx: Int, signal: CancellationSignal, budget: ReadBudget?): Bitmap? {
         val extension = entry.name.substringAfterLast('.', "").lowercase()
         return when {
-            entry.mimeType == FileTypes.apkMime -> staged(entry, provider, signal, budget) { apkIcon(it.absolutePath) }
-            extension in FileTypes.bundles -> staged(entry, provider, signal, budget) { bundleIcon(it.absolutePath, keep = false) }
-            entry.mimeType == "application/pdf" -> staged(entry, provider, signal, budget) {
-                firstPdfPage(entry.ref, it.absolutePath, sizePx, signal)
-            }
+            entry.mimeType == FileTypes.apkMime || extension in FileTypes.bundles ->
+                packageIcon(entry, provider, sizePx, signal, budget)
+            entry.mimeType == "application/pdf" -> providerPdfPage(provider, entry.ref, sizePx, signal, budget)
             entry.mimeType.startsWith("image/") -> image(entry.ref, null, null, sizePx, budget, signal)
             entry.mimeType.startsWith("video/") || entry.mimeType.startsWith("audio/") ->
                 mediaSource(entry, provider, signal, budget)?.use { source ->
@@ -364,44 +373,39 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         if (budget == null) provider.openChannel(ref) else (provider as? BudgetedReads)?.openChannel(ref, budget)
     }
 
-    private fun staged(entry: Entry, provider: StorageProvider, signal: CancellationSignal, budget: ReadBudget?, read: (File) -> Bitmap?): Bitmap? {
-        if (budget != null && entry.size?.let { it > budget.remaining } == true) return null
-        // With no budget, as for a file on this device that only its provider can open, the copy still has a price.
-        if (budget == null && entry.size?.let { it > UNBUDGETED_STAGE_LIMIT } == true) return null
-        val file = File(stagingDir, "thumbnail-stage-${System.nanoTime()}.apk")
-        return try {
-            runBlocking { readSource(provider, entry.ref, budget) }.use { input ->
-                file.outputStream().use { output ->
-                    val buffer = ByteArray(256 * 1024)
-                    var copied = 0L
-                    while (true) {
-                        if (signal.isCanceled) return null
-                        val wanted = if (budget == null) minOf(buffer.size.toLong(), UNBUDGETED_STAGE_LIMIT - copied + 1).toInt()
-                            else buffer.size
-                        val got = input.read(buffer, 0, wanted)
-                        if (got < 0) break
-                        if (got == 0) return null
-                        copied += got
-                        if (budget == null && copied > UNBUDGETED_STAGE_LIMIT) return null
-                        output.write(buffer, 0, got)
-                    }
-                }
-            }
-            if (signal.isCanceled) null else read(file)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            null
-        } finally {
-            file.delete()
-        }
+    private fun bufferedPreview(provider: StorageProvider, ref: NodeRef, budget: ReadBudget?): SeekableByteChannel? {
+        val channel = previewChannel(provider, ref, budget) ?: return null
+        return if (budget == null) channel else channel.bufferedForNetworkReads(budget)
     }
 
-    /** First use deletes staging files left behind when the process was killed. */
-    private val stagingDir: File by lazy {
-        context.cacheDir.listFiles { file -> file.name.startsWith("thumbnail-stage-") || file.name.startsWith("bundle-stage-") }
-            ?.forEach { it.delete() }
-        context.cacheDir
+    private fun packageIcon(entry: Entry, provider: StorageProvider, sizePx: Int, signal: CancellationSignal, budget: ReadBudget?): Bitmap? =
+        bufferedPreview(provider, entry.ref, budget)?.use { channel ->
+            ApkPreview.icon(entry, channel, sizePx, signal::throwIfCanceled)
+        }
+
+    private fun providerPdfPage(provider: StorageProvider, ref: NodeRef, sizePx: Int, signal: CancellationSignal, budget: ReadBudget?): Bitmap? {
+        val channel = bufferedPreview(provider, ref, budget) ?: return null
+        var handedOff = false
+        try {
+            val length = channel.size()
+            if (length <= 0) return null
+            signal.throwIfCanceled()
+            val storage = context.getSystemService(StorageManager::class.java)
+            val thread = HandlerThread("luna-pdf-preview").apply { start() }
+            val proxy = StreamProvider.Proxy(channel, length, "PDF preview", release = { thread.quitSafely() },
+                authorized = { !signal.isCanceled }) { null }
+            handedOff = true
+            val descriptor = try {
+                storage.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY, proxy, Handler(thread.looper))
+            } catch (error: Throwable) {
+                proxy.onRelease()
+                throw error
+            }
+            // Only the separate PDF worker may read the descriptor served by this process.
+            return firstPdfPage(descriptor, sizePx, signal)
+        } finally {
+            if (!handedOff) channel.close()
+        }
     }
 
     private fun providerThumbnail(uri: Uri, sizePx: Int, signal: CancellationSignal): Bitmap? = runCatching {
@@ -605,29 +609,6 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
         drawableToBitmap(application.loadIcon(packages))
     }.getOrNull()
 
-    // PackageManager needs the base APK on disk; keep it only for unbudgeted previews.
-    private fun bundleIcon(path: String, keep: Boolean = true): Bitmap? = runCatching {
-        ZipFile(File(path)).use { zip ->
-            val base = zip.entries().toList()
-                .filter { !it.isDirectory && it.name.endsWith(".apk", ignoreCase = true) }
-                .let { apks ->
-                    apks.firstOrNull { it.name.substringAfterLast('/').equals("base.apk", true) }
-                        ?: apks.filterNot { it.name.contains("config.", ignoreCase = true) }
-                            .maxByOrNull { it.size }
-                        ?: apks.maxByOrNull { it.size }
-                } ?: return null
-
-            val staged = if (keep) File(context.cacheDir, "bundle-icon-${path.hashCode()}-${base.size}.apk")
-                else File(stagingDir, "bundle-stage-${System.nanoTime()}.apk")
-            if (!keep || !staged.isFile || staged.length() != base.size) {
-                zip.getInputStream(base).use { source ->
-                    staged.outputStream().use { sink -> source.copyTo(sink, 128 * 1024) }
-                }
-            }
-            try { apkIcon(staged.absolutePath) } finally { if (!keep) staged.delete() }
-        }
-    }.getOrNull()
-
     private fun drawableToBitmap(drawable: Drawable): Bitmap {
         (drawable as? BitmapDrawable)?.bitmap?.let { return it }
         val width = drawable.intrinsicWidth.coerceAtLeast(1)
@@ -656,8 +637,6 @@ class ThumbnailLoader(context: Context, private val registry: ProviderRegistry, 
     }
 
     private companion object {
-        /** The most copied into the cache for one preview when no read budget applies. */
-        const val UNBUDGETED_STAGE_LIMIT = 64L * 1024 * 1024
         const val EXIF_REWIND_LIMIT = 64 * 1024
 
         /** Roughly 8 MB as ARGB_8888, times the four decode slots. */

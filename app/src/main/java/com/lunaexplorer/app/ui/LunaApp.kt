@@ -32,6 +32,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.compose.ui.platform.LocalDensity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LifecycleStartEffect
+import com.lunaexplorer.app.storage.TemporaryCopies
 import com.lunaexplorer.app.storage.OpenCandidate
 import com.lunaexplorer.app.storage.ThumbnailLoader
 import com.lunaexplorer.core.*
@@ -127,6 +129,9 @@ fun LunaApp(viewModel: BrowserViewModel, actions: LunaActions,
                         LunaScaffold(state, viewModel, actions, windowDensity)
                     }
                 }
+                if (state.ready && LocalAppScreenLock.current?.canAccess != false && LocalPictureInPicture.current?.active != true) {
+                    TemporaryCopyPrompt(viewModel.temporaryCopies)
+                }
             }
             // At the window's density, so the label does not resize with the zoom it reports.
             CompositionLocalProvider(LocalDensity provides windowDensity) {
@@ -140,6 +145,25 @@ fun LunaApp(viewModel: BrowserViewModel, actions: LunaActions,
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+internal fun TemporaryCopyPrompt(copies: TemporaryCopies) {
+    val owner = remember { Any() }
+    LifecycleStartEffect(copies) {
+        copies.attach(owner)
+        onStopOrDispose { copies.detach(owner) }
+    }
+    val question by copies.prompt.collectAsStateWithLifecycle()
+    question?.let { request ->
+        key(request) {
+            AlertDialog(properties = vaultDialogProperties(), onDismissRequest = { copies.respond(request, false) },
+                title = { Text("Allow temporary local copy?") },
+                text = { Text(request.purpose) },
+                confirmButton = { TextButton(onClick = { copies.respond(request, true) }) { Text("Allow once") } },
+                dismissButton = { TextButton(onClick = { copies.respond(request, false) }) { Text("Cancel") } })
         }
     }
 }

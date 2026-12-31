@@ -298,6 +298,8 @@ object SettingsRegistry {
             { it.inheritTabHistory }, { p, v -> p.copy(inheritTabHistory = v) }))
         add(flag("advanced.newSystemFilesWindow", "Advanced", "Open system Files in a new window",
             { it.newSystemFilesWindow }, { p, v -> p.copy(newSystemFilesWindow = v) }))
+        add(choice("advanced.temporaryCopies", "Advanced", "Temporary local copies", TemporaryCopyMode.entries,
+            { it.temporaryCopies }, { p, v -> p.copy(temporaryCopies = v) }))
         add(flag("advanced.verifyTransfers", "Advanced", "Verify transfers by default",
             { it.verifyTransfers }, { p, v -> p.copy(verifyTransfers = v) }))
         add(int("advanced.simultaneousOperations", "Advanced", "Simultaneous operations", 1..8,

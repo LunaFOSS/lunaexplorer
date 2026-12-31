@@ -10,6 +10,8 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -22,6 +24,28 @@ import java.io.RandomAccessFile
 @Config(application = LunaApplication::class)
 class BrowserFilesImageSaveTest {
     @get:Rule val harness = BrowserViewModelHarness()
+
+    @Test fun `a category photo uses live milliseconds and guards the precise version for overwrite`() = runBlocking {
+        val file = harness.directory.resolve("photo.jpg").apply {
+            writeText("original photo")
+            assertTrue(setLastModified(1_700_000_000_456L))
+        }
+        val live = requireNotNull(harness.graph.local.child(harness.graph.local.root("harness"), file.name))
+        val indexed = live.copy(modified = 1_700_000_000_000L, version = null)
+        val files = harness.viewModel.files
+        files.photoInput(indexed).use { input ->
+            val (original, expected) = files.directPhotoRevision(indexed, input)
+            assertEquals(live.modified, original.modified)
+            assertEquals(live.version, original.version)
+            assertTrue(expected.matches(live))
+            assertNotNull(files.originalReplacementFolder(original))
+            file.appendText(" modified")
+            val changed = files.currentEntry(live.ref)
+            assertFalse(expected.matches(changed))
+            assertThrows(StorageException::class.java) { runBlocking { files.directPhotoRevision(indexed, input) } }
+        }
+        Unit
+    }
 
     @Test fun `streamed image saves retain the finished data for queued publication`() = runBlocking {
         assertTrue(harness.awaitUntil { harness.state.ready && harness.state.location != null })

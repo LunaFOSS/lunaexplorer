@@ -46,6 +46,8 @@ import com.lunaexplorer.app.storage.DocumentResourceResult
 import com.lunaexplorer.app.storage.DocumentResourceTransport
 import com.lunaexplorer.app.storage.PDF_EDIT_FILE_LIMIT
 import com.lunaexplorer.app.storage.ReadingDocument
+import com.lunaexplorer.app.storage.ReadingPackageTooLarge
+import com.lunaexplorer.app.storage.ViewerInput
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.isVaultEntry
 import java.io.Closeable
@@ -103,7 +105,7 @@ internal fun DocumentViewer(
     val extension = remember(entry, asPdf) { if (asPdf) "pdf" else documentExtension(entry) }
     if (extension == "pdf" && !editorOpen) SystemBars(shown = !fullScreen)
     LaunchedEffect(application, openPdf, entry.ref, extension, pdfRevision) {
-        var staged: File? = null
+        var source: ViewerInput? = null
         var opened: Closeable? = null
         failure = null
         try {
@@ -114,11 +116,12 @@ internal fun DocumentViewer(
                     opened = openPdf(application, viewModel.files.vaultPdf(entry))
                 } else {
                     val limit = if (extension == "pdf") PDF_EDIT_FILE_LIMIT else ReadingDocument.MAX_FILE_BYTES
-                    val local = viewModel.files.stageForViewer(entry, limit).getOrThrow()
-                    staged = local
-                    opened = if (extension == "pdf") openPdf(application,
-                        ParcelFileDescriptor.open(local, ParcelFileDescriptor.MODE_READ_ONLY))
-                        else ReadingDocument.open(local, extension.orEmpty())
+                    val input = viewModel.files.viewerInput(entry, limit).getOrThrow()
+                    source = input
+                    if (extension == "pdf") {
+                        opened = openPdf(application, ParcelFileDescriptor.open(input.file, ParcelFileDescriptor.MODE_READ_ONLY))
+                        input.checkUnchanged()
+                    } else opened = ReadingDocument.open(input, extension.orEmpty())
                 }
             }
             when (val ready = opened) {
@@ -139,7 +142,7 @@ internal fun DocumentViewer(
             book = null
             withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { opened?.close() }
-                staged?.delete()
+                source?.close()
             }
         }
     }
@@ -174,7 +177,9 @@ internal fun DocumentViewer(
                     fullScreen = fullScreen, onFullScreenChange = onFullScreenChange,
                     findOpen = findOpen && !fullScreen, onCloseFind = { onFindChange(false) },
                     initialPage = pdfPage, onPageChanged = { pdfPage = it })
-                book != null -> ReadingPages(book!!, Modifier.weight(1f))
+                book != null -> ReadingPages(book!!, Modifier.weight(1f), requestCopy = {
+                    viewModel.files.requireTemporaryCopy("Luna needs a temporary local file to display this large document preview.")
+                })
                 else -> Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator()
@@ -196,8 +201,11 @@ internal fun DocumentViewer(
 internal fun ReadingPages(
     book: ReadingDocument,
     modifier: Modifier,
+    requestCopy: suspend () -> Unit = { throw ReadingPackageTooLarge() },
     fetch: suspend (String, Set<String>) -> DocumentResourceResult = remember(book) { DocumentResourceTransport()::fetch },
 ) {
+    val cache = LocalContext.current.applicationContext.cacheDir
+    var directory by remember(book) { mutableStateOf<File?>(null) }
     var section by rememberSaveable { mutableIntStateOf(0) }
     var contents by remember { mutableStateOf(false) }
     var jump by remember { mutableStateOf<ReadingPosition?>(null) }
@@ -228,7 +236,14 @@ internal fun ReadingPages(
                 section = position.section
             }
         }, onJumpHandled = { jump = null }, Modifier.weight(1f)) { width, height, checkActive ->
-            ReadingLayout.open(book, section, width, height, textSize, checkActive)
+            try {
+                ReadingLayout.open(book, section, width, height, textSize, directory, checkActive)
+            } catch (_: ReadingPackageTooLarge) {
+                if (!book.source.temporary) requestCopy()
+                checkActive()
+                directory = File(cache, "viewers")
+                ReadingLayout.open(book, section, width, height, textSize, directory, checkActive)
+            }
         }
     }
     DocumentResourcePrompt(external)
@@ -263,7 +278,7 @@ internal fun ReadingTextSizeMenu(onChange: (Int) -> Unit) {
 internal fun OfflineReadingSection(
     subject: Any, section: Int, textSize: Int, revision: Int, jump: ReadingPosition?,
     onJump: (ReadingPosition) -> Unit, onJumpHandled: () -> Unit, modifier: Modifier,
-    open: (width: Int, height: Int, checkActive: () -> Unit) -> ReadingLayout,
+    open: suspend (width: Int, height: Int, checkActive: () -> Unit) -> ReadingLayout,
 ) {
     var progress by rememberSaveable(subject, section) { mutableFloatStateOf(0f) }
     BoxWithConstraints(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {

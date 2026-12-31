@@ -62,7 +62,10 @@ internal suspend fun <T> mapInputs(size: Int, parallelism: Int, block: suspend (
 }
 
 // Incoming URI grants last only as long as the task, so their references must not be persisted.
-class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddressable {
+class IncomingStorageProvider(
+    context: Context,
+    private val beforeCopy: suspend (String) -> Unit = {},
+) : StorageProvider, ContentAddressable {
     override val id = "incoming"
     override fun concurrency(ref: NodeRef) = queuedFile(ref)?.let {
         localConcurrency(it.absolutePath, direct = true, writable = false)
@@ -279,6 +282,7 @@ class IncomingStorageProvider(context: Context) : StorageProvider, ContentAddres
     private suspend fun withInputFiles(inputs: List<QueuedInput>, pending: suspend () -> Set<NodeRef>,
         enqueue: suspend (List<NodeRef>) -> Unit, parallelism: Int = 1,
         prepare: suspend (Int, File) -> Unit) = withContext(Dispatchers.IO) {
+        if (inputs.isNotEmpty()) beforeCopy(QUEUED_COPY)
         val files = mutableSetOf<File>()
         try {
             val refs = mapInputs(inputs.size, parallelism) { index ->

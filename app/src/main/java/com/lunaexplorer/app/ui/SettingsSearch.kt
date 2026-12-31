@@ -196,6 +196,7 @@ private val settingsIndex by lazy {
                 "advanced.inheritTabHistory" -> "navigation folder back forward copy keep browsing"
                 "advanced.newSystemFilesWindow" -> "navigation folder Android/data files app DocumentsUI separate task recents history"
                 "advanced.overwriteDeleteDefault" -> "overwrite then delete contents recycle bin vault imports extract everywhere"
+                "advanced.temporaryCopies" -> "temporary local files cache copies disk ask allow block storage privacy"
                 "advanced.verifyTransfers" -> "verification verify copy move paste save export import archive checksum SHA-256 read back"
                 "advanced.simultaneousOperations", "advanced.networkTransfers", "advanced.localTransfers",
                 "advanced.vaultTransfers", "advanced.parallelUploads" ->

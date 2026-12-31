@@ -35,7 +35,8 @@ import kotlinx.coroutines.withContext
 internal class VaultShares(private val context: Context, private val providers: ProviderRegistry,
     private val withinVaultDeadline: () -> Boolean = { true },
     private val now: () -> Long = SystemClock::elapsedRealtime) {
-    private class Grant(val entry: Entry, val channel: SeekableByteChannel, val size: Long, private val mounted: () -> Boolean) {
+    private class Grant(val entry: Entry, val channel: SeekableByteChannel, val size: Long,
+        val mountIds: Set<String> = setOf(entry.ref.provider), private val mounted: () -> Boolean) {
         @Volatile var valid = true
         var readers = 0
         var expires = Long.MAX_VALUE
@@ -77,14 +78,23 @@ internal class VaultShares(private val context: Context, private val providers: 
 
     // A remounted vault may have the same ID. The caller captures the mount before
     // producing the bytes so a new unlock cannot grant access to an old buffer.
-    fun createPrepared(entry: Entry, channel: SeekableByteChannel, provider: StorageProvider): Uri {
+    fun createPrepared(entry: Entry, channel: SeekableByteChannel, provider: StorageProvider): Uri =
+        createPrepared(entry, channel, mapOf(entry to provider))
+
+    // Every prepared item in a mixed share expires when any participating vault locks.
+    fun createPrepared(entry: Entry, channel: SeekableByteChannel, mounts: Map<Entry, StorageProvider>): Uri {
         val uri = Uri.Builder().scheme("content").authority("${context.packageName}.stream")
             .appendPath(UUID.randomUUID().toString()).build()
         try {
-            require(entry.ref.isVaultEntry && !entry.directory && Capability.READ in entry.capabilities)
-            if (!stillMounted(entry, provider)) throw FileNotFoundException("Vault locked")
+            require(!entry.directory && Capability.READ in entry.capabilities)
+            val owners = mounts.toMap()
+            require(owners.isNotEmpty() && owners.keys.all { it.ref.isVaultEntry })
+            val ids = owners.keys.mapTo(mutableSetOf()) { it.ref.provider }
+            require(!entry.ref.isVaultEntry || entry.ref.provider in ids)
+            fun mounted() = owners.all { (owner, provider) -> stillMounted(owner, provider) }
+            if (!mounted()) throw FileNotFoundException("Vault locked")
             val size = channel.size()
-            val grant = Grant(entry.copy(size = size), channel, size) { stillMounted(entry, provider) }
+            val grant = Grant(entry.copy(size = size), channel, size, ids, ::mounted)
             synchronized(grants) {
                 grant.checkAuthorized()
                 grants[uri] = grant
@@ -185,7 +195,7 @@ internal class VaultShares(private val context: Context, private val providers: 
     }
 
     fun revokeMount(id: String) = synchronized(grants) {
-        grants.filterValues { it.entry.ref.provider == id }.keys.forEach(::revoke)
+        grants.filterValues { id in it.mountIds }.keys.forEach(::revoke)
     }
 
     fun open(uri: Uri, handler: Handler): ParcelFileDescriptor {

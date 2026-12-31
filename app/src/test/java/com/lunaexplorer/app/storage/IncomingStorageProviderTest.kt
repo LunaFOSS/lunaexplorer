@@ -128,6 +128,23 @@ class IncomingStorageProviderTest {
         assertArrayEquals(bytes, provider.openRead(ref).use { it.readBytes() })
     }
 
+    @Test fun `copy policy is checked before a queued output exists or any bytes are prepared`() = runTest {
+        val directory = File(context.noBackupFilesDir, "incoming-saves")
+        val before = directory.listFiles().orEmpty().toSet()
+        val blocked = IncomingStorageProvider(context) {
+            assertEquals(QUEUED_COPY, it)
+            assertEquals(before, directory.listFiles().orEmpty().toSet())
+            throw StorageException(StorageError.UNSUPPORTED, "Blocked")
+        }
+        val error = failing {
+            blocked.withGeneratedFile("file.txt", "text/plain", { emptySet() },
+                { error("Unexpected enqueue") }) { error("Unexpected write") }
+        }
+        assertEquals(StorageError.UNSUPPORTED, error.reason)
+        assertEquals(before, directory.listFiles().orEmpty().toSet())
+        assertArrayEquals(bytes, blocked.openRead(blocked.referenceTo(uri)).use { it.readBytes() })
+    }
+
     @Test fun `a queued save can outlive a one-shot grant and a name conflict`() = runTest {
         var reads = 0
         resolver.registerInputStreamSupplier(uri) {

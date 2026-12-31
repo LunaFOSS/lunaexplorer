@@ -248,7 +248,11 @@ object AndroidBinaryXml {
         fun at(index: Int): String = strings.getOrElse(index) { "" }
     }
 
-    private fun readStringPool(reader: Reader, offset: Int): StringPool {
+    // Icon previews only need a few path strings from an application's entire resource table.
+    internal fun resourceString(reader: PoolReader, offset: Int, index: Int): String? =
+        readStringPool(reader, offset, index).strings.singleOrNull()
+
+    private fun readStringPool(reader: PoolReader, offset: Int, selected: Int? = null): StringPool {
         val type = reader.u16(offset)
         if (type != CHUNK_STRING_POOL) {
             throw StorageException(
@@ -263,11 +267,14 @@ object AndroidBinaryXml {
         val stringsStart = reader.u32(offset + 20)
         val utf8 = (flags and 0x100) != 0
 
-        val strings = ArrayList<String>(count.coerceAtMost(1 shl 16))
+        val total = if (selected == null) count else 1
+        val strings = ArrayList<String>(total.coerceAtMost(1 shl 16))
         // Entries can point at the same bytes; a real pool never decodes more than the file holds.
         var budget = reader.size
         fun affordable(length: Int) = (length <= budget).also { if (it) budget -= length }
-        for (index in 0 until count) {
+        for (position in 0 until total) {
+            val index = selected ?: position
+            if (index !in 0 until count) continue
             val entryOffset = reader.u32(offset + headerSize + index * 4)
             var at = offset + stringsStart + entryOffset
             if (at < 0 || at >= reader.size) { strings += ""; continue }
@@ -289,29 +296,37 @@ object AndroidBinaryXml {
         return StringPool(strings, offset + size)
     }
 
-    private class Reader(private val bytes: ByteArray) {
-        val size get() = bytes.size
+    internal interface PoolReader {
+        val size: Int
+        fun left(at: Int): Int = (size - at).coerceAtLeast(0)
+        fun u8(at: Int): Int
+        fun u16(at: Int): Int
+        fun u32(at: Int): Int
+        fun utf8(at: Int, length: Int): String
+        fun utf16(at: Int, units: Int): String
+    }
 
-        fun left(at: Int): Int = (bytes.size - at).coerceAtLeast(0)
+    private class Reader(private val bytes: ByteArray) : PoolReader {
+        override val size get() = bytes.size
 
-        fun u8(at: Int): Int = if (at < 0 || at >= bytes.size) 0 else bytes[at].toInt() and 0xFF
+        override fun u8(at: Int): Int = if (at < 0 || at >= bytes.size) 0 else bytes[at].toInt() and 0xFF
 
-        fun u16(at: Int): Int =
+        override fun u16(at: Int): Int =
             if (at < 0 || at > bytes.size - 2) 0
             else (bytes[at].toInt() and 0xFF) or ((bytes[at + 1].toInt() and 0xFF) shl 8)
 
-        fun u32(at: Int): Int =
+        override fun u32(at: Int): Int =
             if (at < 0 || at > bytes.size - 4) 0
             else (bytes[at].toInt() and 0xFF) or ((bytes[at + 1].toInt() and 0xFF) shl 8) or
                 ((bytes[at + 2].toInt() and 0xFF) shl 16) or ((bytes[at + 3].toInt() and 0xFF) shl 24)
 
-        fun utf8(at: Int, length: Int): String {
+        override fun utf8(at: Int, length: Int): String {
             val end = (at + length).coerceAtMost(bytes.size)
             if (at >= end) return ""
             return String(bytes, at, end - at, Charsets.UTF_8)
         }
 
-        fun utf16(at: Int, units: Int): String {
+        override fun utf16(at: Int, units: Int): String {
             val end = (at + units * 2).coerceAtMost(bytes.size)
             if (at >= end) return ""
             return String(bytes, at, end - at, Charsets.UTF_16LE)

@@ -42,6 +42,8 @@ import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.StorageVersionHistory
 import com.lunaexplorer.core.StoredFileVersion
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -104,6 +106,14 @@ class ToolUiRegressionTest {
         assertEquals(folder, request.destination)
         assertEquals("Example-1.xapk", request.name)
         assertEquals(true, request.verify)
+        runBlocking {
+            ZipInputStream(harness.graph.incoming.openRead(request.sources.single())).use { bundle ->
+                val first = requireNotNull(bundle.nextEntry)
+                assertEquals("base.apk", first.name)
+                assertEquals(ZipEntry.STORED, first.method)
+                assertEquals("base package", bundle.readBytes().decodeToString())
+            }
+        }
     }
 
     @Test fun `recovering a hidden file offers verification when confirming the chosen version`() {

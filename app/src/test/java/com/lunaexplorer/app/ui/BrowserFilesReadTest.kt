@@ -1,11 +1,16 @@
 package com.lunaexplorer.app.ui
 
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.model.TemporaryCopyMode
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -22,6 +27,105 @@ class BrowserFilesReadTest {
     private val memory = MemoryStorageProvider("reader")
     private val ref = memory.file(memory.root, "notes.txt", "notes")
     private val entry = Entry(ref, "notes.txt", directory = false)
+
+    @Test fun `remote JPEG inspection overwrite check and rewrite share one download`() = runBlocking {
+        val image = memory.file(memory.root, "photo.jpg", "")
+        val data = ByteArray(8 shl 20)
+        byteArrayOf(-1, -40, -1, -2, 0, 4, 99, 99, -1, -38, 0, 2).copyInto(data)
+        data[data.lastIndex - 1] = -1
+        data[data.lastIndex] = -39
+        val original = memory.stat(image).copy(size = data.size.toLong())
+        var downloads = 0
+        val remote = object : StorageProvider by memory, BudgetedReads {
+            override val features = setOf(Feature.NETWORK)
+            override suspend fun stat(ref: NodeRef) = original
+            override suspend fun openRead(ref: NodeRef, budget: ReadBudget): InputStream {
+                downloads++
+                return data.inputStream()
+            }
+            override suspend fun openChannel(ref: NodeRef, budget: ReadBudget) = error("Ranged rereads")
+        }
+        harness.graph.providers.register(remote)
+        harness.graph.temporaryCopies.update(TemporaryCopyMode.BLOCK)
+        harness.viewModel.files.withPhotoMetadata(original) { _, document, verify, revision ->
+            assertEquals(original.size, revision().bytes)
+            val output = java.io.ByteArrayOutputStream()
+            document.write(output, PhotoMetadataChanges(clearAll = true))
+            assertEquals(data.size - 6, output.size())
+            verify()
+        }
+        assertEquals(1, downloads)
+    }
+
+    @Test fun `large JPEGs can reuse an allowed working file while Ask and Block prefer direct access`() = runBlocking {
+        assertTrue(harness.awaitUntil { harness.state.ready })
+        val image = memory.file(memory.root, "large.jpg", "")
+        val data = ByteArray(17 shl 20)
+        byteArrayOf(-1, -40, -1, -38, 0, 2).copyInto(data)
+        data[data.lastIndex - 1] = -1
+        data[data.lastIndex] = -39
+        val original = memory.stat(image).copy(size = data.size.toLong())
+        var downloads = 0
+        var channels = 0
+        harness.graph.providers.register(object : StorageProvider by memory, BudgetedReads {
+            override val features = setOf(Feature.NETWORK, Feature.RANGE_READ)
+            override suspend fun stat(ref: NodeRef) = original
+            override suspend fun openRead(ref: NodeRef, budget: ReadBudget): InputStream {
+                downloads++
+                return data.inputStream()
+            }
+            override suspend fun openChannel(ref: NodeRef, budget: ReadBudget): java.nio.channels.SeekableByteChannel {
+                channels++
+                return org.apache.commons.compress.utils.SeekableInMemoryByteChannel(data)
+            }
+        })
+        val cache = harness.application.cacheDir.resolve("viewers")
+        fun copies() = cache.listFiles().orEmpty().filter { it.name.startsWith("document-") }.toSet()
+        val baseline = copies()
+        for (mode in TemporaryCopyMode.entries) {
+            harness.graph.temporaryCopies.update(mode)
+            harness.viewModel.files.withPhotoMetadata(original) { _, document, _, _ ->
+                assertEquals(if (mode == TemporaryCopyMode.ALLOW) 1 else 0, (copies() - baseline).size)
+                document.write(java.io.ByteArrayOutputStream(), PhotoMetadataChanges(clearAll = true))
+            }
+            assertEquals(baseline, copies())
+        }
+        assertEquals(1, downloads)
+        assertEquals(2, channels)
+    }
+
+    @Test fun `stream only photos ask once for each purpose across an entire metadata batch`() = runBlocking {
+        assertTrue(harness.awaitUntil { harness.state.ready && harness.state.location != null })
+        val images = listOf("one.jpg", "two.jpg").map { memory.stat(memory.file(memory.root, it, "")).copy(size = null) }
+        val bytes = byteArrayOf(-1, -40, -1, -2, 0, 4, 99, 99, -1, -38, 0, 2, 1, 2, -1, -39)
+        val graph = harness.graph
+        graph.providers.register(object : StorageProvider by memory, BudgetedReads {
+            override val features = setOf(Feature.NETWORK)
+            override suspend fun stat(ref: NodeRef) = images.single { it.ref == ref }
+            override suspend fun openRead(ref: NodeRef, budget: ReadBudget) = bytes.inputStream()
+        })
+        val copies = graph.temporaryCopies
+        val owner = Any()
+        copies.attach(owner)
+        try {
+            copies.update(TemporaryCopyMode.ASK)
+            withTimeout(10_000) {
+                val saving = async {
+                    harness.viewModel.files.saveEditedPhotos(images, graph.local.root("harness"),
+                        images.map { it.name }, PhotoMetadataChanges(clearAll = true), confirmed = false)
+                }
+                val first = copies.prompt.filterNotNull().first()
+                copies.respond(first, true)
+                val second = copies.prompt.filterNotNull().first { it !== first }
+                assertNotEquals(first.purpose, second.purpose)
+                copies.respond(second, true)
+                assertEquals(2, graph.database.request(saving.await())?.sources?.size)
+                assertNull(copies.prompt.value)
+            }
+        } finally {
+            copies.detach(owner)
+        }
+    }
 
     @Test fun `a known length image fills its final array directly across short reads`() = runBlocking {
         val size = (8 shl 20) + 19

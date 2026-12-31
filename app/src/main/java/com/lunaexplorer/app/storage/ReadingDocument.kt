@@ -8,8 +8,6 @@ import java.io.Closeable
 import java.io.File
 import java.net.URI
 import java.net.URLDecoder
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -23,7 +21,29 @@ import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserException
 import org.xmlpull.v1.XmlPullParserFactory
 
+internal sealed interface ReadingPackage {
+    class OnDisk(val file: File) : ReadingPackage
+    class InMemory(val bytes: ByteArray) : ReadingPackage
+}
+
+internal class ReadingPackageTooLarge : java.io.IOException("This document needs a temporary preview file.")
+
+private class ReadingBuffer : ByteArrayOutputStream() {
+    private val limit = 4 * 1024 * 1024
+
+    override fun write(value: Int) {
+        if (count >= limit) throw ReadingPackageTooLarge()
+        super.write(value)
+    }
+
+    override fun write(buffer: ByteArray, offset: Int, length: Int) {
+        if (length > limit - count) throw ReadingPackageTooLarge()
+        super.write(buffer, offset, length)
+    }
+}
+
 internal class ReadingDocument private constructor(
+    val source: ViewerInput,
     private val archive: ZipFile,
     val sections: List<Section>,
     val notice: String?,
@@ -39,7 +59,7 @@ internal class ReadingDocument private constructor(
         val fill: Int?, val html: String?, val image: String?,
     )
 
-    private var prepared: File? = null
+    private var prepared: ReadingPackage? = null
     private var preparedRevision = -1
     private var closed = false
 
@@ -101,16 +121,21 @@ internal class ReadingDocument private constructor(
     }
 
     @Synchronized
-    fun readingPackage(section: Int = 0, checkActive: () -> Unit): File {
+    fun readingPackage(section: Int = 0, directory: File? = null, checkActive: () -> Unit): ReadingPackage {
         check(!closed)
+        source.checkUnchanged()
         val resources = epubResources
         resources?.prepare(sections[section].path, checkActive)
         val revision = resources?.revision ?: 0
-        if (!needsReadingPackage && !convertImages && revision == 0) return File(archive.name)
+        if (!needsReadingPackage && !convertImages && revision == 0) return ReadingPackage.OnDisk(source.file)
         prepared?.let { if (preparedRevision == revision) return it }
-        val file = File.createTempFile("reading-", ".epub", File(archive.name).parentFile)
+        val file = directory?.let {
+            check(it.isDirectory || it.mkdirs()) { "Could not open the viewer cache." }
+            File.createTempFile("reading-", ".epub", it)
+        }
         try {
-            ZipOutputStream(file.outputStream().buffered()).use { output ->
+            val buffer = if (file == null) ReadingBuffer() else null
+            ZipOutputStream(buffer ?: checkNotNull(file).outputStream().buffered()).use { output ->
                 var expanded = 0L
                 fun write(name: String, bytes: ByteArray) {
                     expanded += bytes.size
@@ -148,14 +173,14 @@ internal class ReadingDocument private constructor(
                 }
                 resources?.writeDownloaded(checkActive) { path, bytes -> write(path, readerImage(path, bytes)) }
             }
-            val previous = prepared
-            if (previous == null) prepared = file else {
-                Files.move(file.toPath(), previous.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            }
+            val built = if (file == null) ReadingPackage.InMemory(checkNotNull(buffer).toByteArray())
+                else ReadingPackage.OnDisk(file)
+            (prepared as? ReadingPackage.OnDisk)?.file?.delete()
+            prepared = built
             preparedRevision = revision
-            return previous ?: file
+            return built
         } catch (error: Throwable) {
-            file.delete()
+            file?.delete()
             throw error
         }
     }
@@ -164,7 +189,10 @@ internal class ReadingDocument private constructor(
     override fun close() {
         closed = true
         epubResources?.clear()
-        try { archive.close() } finally { prepared?.delete() }
+        try { archive.close() } finally {
+            (prepared as? ReadingPackage.OnDisk)?.file?.delete()
+            prepared = null
+        }
     }
 
     companion object {
@@ -174,9 +202,12 @@ internal class ReadingDocument private constructor(
         private const val MAX_PREVIEW_CHARS = 16 * 1024 * 1024
         private const val MAX_PARTS = 20_000
 
-        fun open(file: File, extension: String): ReadingDocument {
-            val archive = ZipFile(file)
+        fun open(file: File, extension: String): ReadingDocument = open(ViewerInput.borrowed(file), extension)
+
+        fun open(source: ViewerInput, extension: String): ReadingDocument {
+            val archive = ZipFile(source.file)
             try {
+                source.checkUnchanged()
                 require(archive.size() <= MAX_PARTS) { "This document contains too many parts to preview." }
                 var expanded = 0L
                 val names = HashSet<String>()
@@ -199,9 +230,9 @@ internal class ReadingDocument private constructor(
                     }
                 }
                 return when (format) {
-                    "epub" -> epub(archive)
-                    "docx" -> word(archive)
-                    "pptx" -> presentation(archive)
+                    "epub" -> epub(source, archive)
+                    "docx" -> word(source, archive)
+                    "pptx" -> presentation(source, archive)
                     else -> error("This document format is not supported by the built-in reader.")
                 }
             } catch (failure: Throwable) {
@@ -210,7 +241,7 @@ internal class ReadingDocument private constructor(
             }
         }
 
-        private fun epub(zip: ZipFile): ReadingDocument {
+        private fun epub(source: ViewerInput, zip: ZipFile): ReadingDocument {
             val container = xml(zip, "META-INF/container.xml")
             val packageName = container.descendants("rootfile").firstOrNull()?.attr("full-path")
                 ?.let { packagePath("", it) } ?: error("The EPUB has no readable package document.")
@@ -258,14 +289,14 @@ internal class ReadingDocument private constructor(
                     }
                 }
             }
-            return ReadingDocument(zip, sections.map { it.copy(title = labels[it.path]?.takeIf(String::isNotBlank) ?: it.title) }, null, needsPackage,
+            return ReadingDocument(source, zip, sections.map { it.copy(title = labels[it.path]?.takeIf(String::isNotBlank) ?: it.title) }, null, needsPackage,
                 convertImages = zip.entries().asSequence().any { usesPlatformDecoder(it.name) },
                 epubResources = EpubResources(zip, manifest.values.mapNotNull { item ->
                     packagePath(packageName, item.attr("href"))?.let { it to item.attr("media-type") }
                 }.toMap()))
         }
 
-        private fun word(zip: ZipFile): ReadingDocument {
+        private fun word(source: ViewerInput, zip: ZipFile): ReadingDocument {
             val main = mainPart(zip, "word/document.xml")
             val document = xml(zip, main)
             val relationships = relationships(zip, main)
@@ -274,7 +305,7 @@ internal class ReadingDocument private constructor(
             val html = htmlPage("Word document", content)
             require(html.length <= MAX_PREVIEW_CHARS) { "This document is too large to preview." }
             val imageIds = document.descendants("blip").map { it.attr("embed") } + document.descendants("imagedata").map { it.attr("id") }
-            return ReadingDocument(zip, listOf(Section("Document", "__luna_document.html", html)),
+            return ReadingDocument(source, zip, listOf(Section("Document", "__luna_document.html", html)),
                 "Reading preview · Complex page layout, tracked changes, charts and embedded objects may differ.", needsReadingPackage = true,
                 wordImages = imageIds.mapNotNull(relationships::get).toSet())
         }
@@ -338,7 +369,7 @@ internal class ReadingDocument private constructor(
             }
         }
 
-        private fun presentation(zip: ZipFile): ReadingDocument {
+        private fun presentation(source: ViewerInput, zip: ZipFile): ReadingDocument {
             val main = mainPart(zip, "ppt/presentation.xml")
             val presentation = xml(zip, main)
             val rels = relationships(zip, main)
@@ -396,7 +427,7 @@ internal class ReadingDocument private constructor(
                     Section("${index + 1}. $title", path, slide = Slide(960f, units(height).coerceAtLeast(1f), background, items))
                 }
             require(sections.isNotEmpty()) { "The presentation has no slides." }
-            return ReadingDocument(zip, sections,
+            return ReadingDocument(source, zip, sections,
                 "Slide preview · Fonts, themes, diagrams and complex layouts may differ. Animations and embedded media are not played.")
         }
 

@@ -119,6 +119,22 @@ class StreamProviderTest {
         } finally { shares.revoke(uri) }
     }
 
+    @Test fun `a prepared non-vault item from a mixed share expires with either vault`(): Unit = runBlocking {
+        val first = MemoryStorageProvider("vault-first")
+        val second = MemoryStorageProvider("vault-second")
+        val plain = MemoryStorageProvider("plain")
+        val entry = plain.stat(plain.file(plain.root, "image", "data"))
+        val owners = listOf(first, second).associate { it.stat(it.file(it.root, "photo", "data")) to it }
+        val registry = ProviderRegistry(listOf(first, second, plain))
+        val shares = VaultShares(RuntimeEnvironment.getApplication(), registry)
+        val uri = shares.createPrepared(entry, MetadataMemoryChannel(bytes.copyOf()), owners)
+        try {
+            assertEquals(entry.name, shares.entry(uri).name)
+            registry.unregister(second)
+            assertThrows(FileNotFoundException::class.java) { shares.entry(uri) }
+        } finally { shares.revoke(uri) }
+    }
+
     @Test fun `prepared bytes cannot be granted against a replacement vault mount`() = runBlocking {
         val original = MemoryStorageProvider("vault-test")
         val entry = original.stat(original.file(original.root, "original", "secret"))

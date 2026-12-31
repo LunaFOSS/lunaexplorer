@@ -21,6 +21,9 @@ import com.lunaexplorer.app.storage.FileVaultPasswords
 import com.lunaexplorer.app.storage.RemoteVaultCredentials
 import com.lunaexplorer.app.storage.RememberedVaults
 import com.lunaexplorer.app.storage.IncomingStorageProvider
+import com.lunaexplorer.app.storage.LunaDocumentsProvider
+import com.lunaexplorer.app.storage.TemporaryCopies
+import com.lunaexplorer.app.model.TemporaryCopyMode
 import com.lunaexplorer.app.storage.KeystoreVaultKeys
 import com.lunaexplorer.app.storage.LocalRoot
 import com.lunaexplorer.app.storage.LocalStorageProvider
@@ -102,13 +105,18 @@ class AppGraph(
     sftpConnector: TransferConnector = SshjConnector(),
 ) : NetworkAccounts {
     val debugLog: DebugLog = DebugLog.installed ?: DebugLog.install(application)
+    val database = LunaDatabase(application)
+    internal val temporaryCopies = TemporaryCopies({ LunaDocumentsProvider.writeFlagsChanged(application) }) {
+        database.loadSession()?.preferences?.temporaryCopies ?: TemporaryCopyMode.ALLOW
+    }
     val local = LocalStorageProvider(names = SystemNames(application), probe = probe)
     val saf = SafStorageProvider(application)
     // Swept at startup: a process killed mid-read leaves its staged archive copies behind.
     private val archiveStaging: File = File(application.cacheDir, "archive-stage")
         .apply { mkdirs(); sweepArchiveStaging(this) }
     // The registry is looked up lazily because it is built below and contains this provider.
-    val insideArchives: ArchiveProvider = ArchiveProvider({ providers }, stagingDirectory = archiveStaging)
+    val insideArchives: ArchiveProvider = ArchiveProvider({ providers }, stagingDirectory = archiveStaging,
+        beforeCopy = temporaryCopies::requireCopy)
     val vault = CredentialVault(File(application.filesDir, "vault/credentials"), vaultKeys)
     internal val fileVaultPasswords = FileVaultPasswords(File(application.noBackupFilesDir, "vault-passwords"), vaultKeys)
     internal val remoteVaultCredentials = RemoteVaultCredentials(File(application.noBackupFilesDir, "remote-vault-credentials"), vaultKeys)
@@ -124,6 +132,7 @@ class AppGraph(
         accounts = { b2Accounts },
         withKey = { account -> vault.secrets.value?.let { account.copy(applicationKey = it.b2Keys[account.id].orEmpty()) } },
         connector = b2Connector,
+        beforeCopy = temporaryCopies::requireCopy,
         cache = B2ListingCache(File(application.cacheDir, "b2-listings")),
         // Swept at startup: a process killed mid-upload leaves the part it was holding behind.
         staging = File(application.cacheDir, "b2-uploads").apply { deleteRecursively(); mkdirs() },
@@ -145,7 +154,7 @@ class AppGraph(
     private val sessionWebDavCertificates = mutableMapOf<String, WebDavCertificate>()
     internal val webDav = WebDavStorageProvider({ webDavAccounts },
         { account -> vault.secrets.value?.webDavLogins?.get(account.id) }, certificateFor = ::webDavCertificate)
-    val incoming = IncomingStorageProvider(application)
+    val incoming = IncomingStorageProvider(application, temporaryCopies::requireCopy)
     val shizuku = ShizukuLink(shizukuGateway, CoroutineScope(SupervisorJob() + Dispatchers.Default), roots = { local.definitions() })
     // [local] stays the plain provider for callers that only map paths; everything that opens files goes through the registry.
     private val assistedLocal = AssistedLocalProvider(local, application.packageName) { shizuku.files }
@@ -164,7 +173,6 @@ class AppGraph(
 
     /** Whether Android closes [ref] to file managers (Android/data and Android/obb since Android 11). */
     fun closedToApps(ref: NodeRef): Boolean = assistedLocal.closes(ref)
-    val database = LunaDatabase(application)
     internal val annotations = FileAnnotations(database, providers, clipFiles.provider.id)
     val procedures = ProcedureStore(application)
     val procedureScheduler = ProcedureScheduler(application, procedures)
@@ -194,7 +202,8 @@ class AppGraph(
         interrupted
     }, VaultNotifications(application)::post,
         alarm = VaultTimeoutAlarm(application), clearThumbnails = { thumbnails.clearVaultThumbnails(it) })
-    val archives = ArchiveEngine(providers, stagingDirectory = archiveStaging)
+    val archives = ArchiveEngine(providers, stagingDirectory = archiveStaging,
+        beforeCopy = temporaryCopies::requireCopy)
     val engine = OperationEngine(providers, archives = archives)
     val search = SearchEngine(providers)
     val sizer = FolderSizer(providers)

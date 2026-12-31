@@ -2,8 +2,9 @@ package com.lunaexplorer.app.model
 
 import kotlinx.serialization.Serializable
 
-/** Limits by storage provider id. A provider not named reads [NetworkThumbnails.MB_25]. */
-fun Map<String, NetworkThumbnails>.on(provider: String): NetworkThumbnails = this[provider] ?: NetworkThumbnails.MB_25
+// WebDAV has no thumbnail controls. Its direct reads are for files opened by the user.
+fun Map<String, NetworkThumbnails>.on(provider: String): NetworkThumbnails =
+    this[provider] ?: if (provider == "webdav") NetworkThumbnails.OFF else NetworkThumbnails.MB_25
 
 /** How much network file data one thumbnail may read. Finite budgets are whole megabytes. */
 @Serializable

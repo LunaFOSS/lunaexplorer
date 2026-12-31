@@ -10,7 +10,6 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.channels.SeekableByteChannel
 import java.nio.file.StandardOpenOption
-import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipException
 import org.apache.commons.compress.archivers.tar.TarFile
@@ -43,6 +42,7 @@ class ArchiveProvider(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     // Readers that need to seek can stage streams here. Null uses the JVM temporary directory.
     private val stagingDirectory: File? = null,
+    private val beforeCopy: suspend (String) -> Unit = {},
 ) : ContainerStorage, BudgetedReads, DeferredWrites {
     override val id = "archive"
 
@@ -409,7 +409,7 @@ class ArchiveProvider(
                 reader = null, staged = null, password = password)
         }
         val staged = stage(provider, archive, ".zip", job, report, total)
-        val local = FileChannel.open(staged.toPath(), StandardOpenOption.READ)
+        val local = staged.openArchiveStage()
         val zip = try {
             SeekableZip.builder().setSeekableByteChannel(local).setCharset(ZIP_LEGACY_CHARSET).setIgnoreLocalFileHeader(true).get()
         } catch (failure: Throwable) {
@@ -527,7 +527,7 @@ class ArchiveProvider(
             val total = sourceSize(provider, archive)
             val copy = stage(provider, archive, ".${format.extension}", job, report, total)
             staged = copy
-            FileChannel.open(copy.toPath(), StandardOpenOption.READ)
+            copy.openArchiveStage()
         }
         try {
             val total = runCatching { channel.size() }.getOrNull()
@@ -608,10 +608,12 @@ class ArchiveProvider(
         report: Reporter,
         total: Long?,
     ): File {
-        val raw = holding({ it.close() }) { provider.openRead(archive) }
+        requireArchiveScratchAllowed(archive.isVaultEntry)
+        beforeCopy("Luna needs a temporary local copy to browse this archive.")
+        ensureOperationActive()
         val file = File.createTempFile("luna-archive", suffix, stagingDirectory)
         try {
-            raw.use { input ->
+            holding({ it.close() }) { provider.openRead(archive) }.use { input ->
                 val watched = WatchedStream(input, job) { report(ArchiveReading(it, total, fromStart = true)) }
                 file.outputStream().use { output -> watched.copyTo(output, 128 * 1024) }
                 report(ArchiveReading(watched.bytes, total, fromStart = true), closing = true)
@@ -937,9 +939,8 @@ class ArchiveProvider(
     // Mutations are recorded in Pending and applied by one rewrite per archive in flush(). Reads
     // within the run see them as already applied.
     override suspend fun create(parent: NodeRef, name: String, directory: Boolean, mimeType: String): Entry {
-        if (currentCoroutineContext()[StorageRun]?.sourcesContainVaultData == true) {
-            throw StorageException(StorageError.UNSUPPORTED, "Editing this archive requires a plaintext temporary file; create a new archive instead")
-        }
+        requireArchiveScratchAllowed(parent.isVaultEntry,
+            "Editing this archive requires a plaintext temporary file; create a new archive instead")
         val (handle, folder) = decode(parent)
         val archive = editableArchive(handle, "added to")
         validateName(name)
@@ -948,8 +949,12 @@ class ArchiveProvider(
         if (archive.effective(writer()).any { it.path == path || it.path == "$path/" }) {
             throw StorageException(StorageError.CONFLICT, "$name is already in this archive")
         }
-        val scratch = if (directory) null else File(scratchRoot(), "luna-member-${UUID.randomUUID()}").also {
-            it.parentFile?.mkdirs(); it.createNewFile()
+        val scratch = if (directory) null else {
+            beforeCopy(EDIT_ZIP)
+            ensureOperationActive()
+            val root = scratchRoot()
+            root.mkdirs()
+            File.createTempFile("luna-member-", null, root)
         }
         val run = writer()
         archive.holding(run).added[path] = PendingAdd(path, directory, scratch)
@@ -1086,7 +1091,11 @@ class ArchiveProvider(
             },
         )
         try {
-            if (run is StorageRun) run.onArchiveUpdate(archive.label)
+            if (run is StorageRun) {
+                // The engine flushes after the run has left the coroutine context.
+                requireArchiveScratchAllowed(run.sourcesContainVaultData)
+                run.onArchiveUpdate(archive.label)
+            }
             applyEdits(handle, archive, edits)
         } finally {
             pending.clear()
@@ -1124,7 +1133,7 @@ class ArchiveProvider(
     // Replace the cached index after rewriting; its source handle and member offsets are stale.
     private suspend fun applyEdits(handle: String, archive: Opened, edits: ArchiveEdits) {
         if (edits.empty) return
-        val rewriter = ArchiveRewriter(registry(), dispatcher, stagingDirectory)
+        val rewriter = ArchiveRewriter(registry(), dispatcher, stagingDirectory, beforeCopy)
             .unlockedWith(archive.password)
         var produced: NodeRef? = null
         rewriter.rewrite(archive.source, edits).collect { step ->

@@ -33,6 +33,7 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
+import com.lunaexplorer.app.storage.ViewerInput
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.ExpectedReplacement
 import com.lunaexplorer.core.NodeRef
@@ -44,7 +45,6 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.io.IOException
 import java.security.MessageDigest
 import kotlin.math.abs
@@ -72,8 +72,19 @@ private enum class PhotoTool(val label: String) {
     TRANSFORM("Transform"), ADJUST("Adjust"), DRAW("Draw"), TEXT("Text"),
 }
 
-private data class PhotoSave(val operationId: String, val edits: PhotoEdits)
+private data class PhotoSave(val operationId: String, val edits: PhotoEdits, val replacedDirectInput: Boolean)
 private data class PhotoPreviewFrame(val edits: PhotoEdits, val bitmap: Bitmap)
+
+internal suspend fun BrowserFiles.directPhotoRevision(entry: Entry, input: ViewerInput): Pair<Entry, ExpectedReplacement> =
+    withContext(Dispatchers.IO) {
+        require(!input.temporary && !entry.ref.isVaultEntry)
+        input.checkUnchanged()
+        // MediaStore listings only carry whole seconds.
+        val original = currentEntry(entry.ref)
+        val revision = captureOriginalReplacement(original, input.file::inputStream)
+        input.checkUnchanged()
+        original to revision
+    }
 
 @Composable
 internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () -> Unit) {
@@ -92,6 +103,8 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
     var textDraft by remember { mutableStateOf<PhotoText?>(null) }
     var visibleTextAnchor by remember { mutableStateOf<Offset?>(null) }
     var source by remember { mutableStateOf<PhotoSource?>(null) }
+    var directInput by remember(entry.ref) { mutableStateOf<ViewerInput?>(null) }
+    var originalEntry by remember(entry.ref) { mutableStateOf(entry) }
     var originalRevision by remember(entry.ref) { mutableStateOf<(suspend () -> ExpectedReplacement)?>(null) }
     var loadFailure by remember { mutableStateOf<String?>(null) }
     var discard by remember { mutableStateOf(false) }
@@ -101,7 +114,13 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
     val browser by viewModel.state.collectAsState()
     val saveStatus = saving?.let { copy -> browser.operations.firstOrNull { it.id == copy.operationId }?.status }
     LaunchedEffect(saveStatus) {
-        if (saveStatus == "SUCCEEDED") saved = saving?.edits ?: saved
+        if (saveStatus == "SUCCEEDED") saving?.let { copy ->
+            saved = copy.edits
+            if (copy.replacedDirectInput) {
+                directInput = null
+                originalRevision = null
+            }
+        }
         if (saveStatus != null && saveStatus !in setOf("QUEUED", "RUNNING")) saving = null
     }
     val vaultId = entry.ref.provider.takeIf { entry.ref.isVaultEntry }
@@ -139,7 +158,7 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
         else -> null
     }
     LaunchedEffect(entry.ref) {
-        var staged: File? = null
+        var input: ViewerInput? = null
         var opened: PhotoSource? = null
         try {
             if (vaultId != null) {
@@ -156,11 +175,21 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
                 }
                 finally { if (opened?.holdsEncodedBytes != true) bytes.fill(0) }
             } else {
-                val file = viewModel.files.stagePhotoForEditor(entry).getOrThrow()
-                staged = file
-                withContext(Dispatchers.IO) { opened = openPhotoSource(file) }
+                val openedFile = viewModel.files.photoInput(entry)
+                input = openedFile
+                val file = openedFile.file
+                val revision = if (originalFormat != null && !openedFile.temporary) {
+                    val (live, expected) = viewModel.files.directPhotoRevision(entry, openedFile)
+                    originalEntry = live
+                    expected
+                } else null
+                withContext(Dispatchers.IO) {
+                    opened = openPhotoSource(file)
+                    openedFile.checkUnchanged()
+                }
+                directInput = openedFile.takeUnless { it.temporary }
                 originalRevision = if (originalFormat == null) null else ({
-                    viewModel.files.captureOriginalReplacement(entry, file::inputStream)
+                    revision ?: viewModel.files.captureOriginalReplacement(entry, file::inputStream)
                 })
             }
             source = opened
@@ -174,7 +203,7 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
             loadFailure = "This image is too large to edit"
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
-                try { opened?.close() } finally { staged?.delete() }
+                try { opened?.close() } finally { input?.close() }
             }
         }
     }
@@ -297,19 +326,26 @@ internal fun PhotoEditor(entry: Entry, viewModel: BrowserViewModel, onClose: () 
     if (output != null && photo != null) {
         val name = entry.name.substringBeforeLast('.') + "-edited." + output.extension
         suspend fun save(folder: NodeRef, chosen: String, confirmed: Boolean, expected: ExpectedReplacement? = null): String {
+            val input = directInput
+            val replacing = input != null && expected != null
             val operationId = try {
-                viewModel.files.saveEditedPhoto(entry, folder, chosen, output.mimeType, confirmed, expected) { stream, checkCancelled ->
+                viewModel.files.saveEditedPhoto(originalEntry, folder, chosen, output.mimeType, confirmed, expected) { stream, checkCancelled ->
+                    input?.checkUnchanged()
+                    if (replacing) photo.prepareOverwrite()
                     photo.encode(edits, output, stream, checkCancelled)
+                    input?.checkUnchanged()
                 }
             } catch (_: OutOfMemoryError) {
                 currentCoroutineContext().ensureActive()
                 throw IOException("This image is too large to save")
             }
-            saving = PhotoSave(operationId, edits)
+            saving = PhotoSave(operationId, edits, replacing)
             return operationId
         }
         val overwrite = originalRevision?.takeIf { output == originalFormat }?.let { revision ->
-            DestinationOverwrite(entry, revision) { folder, expected -> save(folder, entry.name, confirmed = false, expected = expected) }
+            DestinationOverwrite(originalEntry, revision) { folder, expected ->
+                save(folder, originalEntry.name, confirmed = false, expected = expected)
+            }
         }
         SaveToFolderDialog(viewModel, name, browser.preferences.showHidden, browser.session.skipVaultTransferWarning,
             onDismiss = { format = null }, failureMessage = "This image could not be saved", sourceVault = vaultId,

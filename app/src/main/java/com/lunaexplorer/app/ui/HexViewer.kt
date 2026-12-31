@@ -41,6 +41,8 @@ import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.HexBlocks
 import com.lunaexplorer.core.HexLayout
 import com.lunaexplorer.core.HexWindow
+import com.lunaexplorer.core.OperationControl
+import com.lunaexplorer.core.isVaultEntry
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -68,10 +70,12 @@ internal fun HexViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
     LaunchedEffect(entry.ref) {
         var staged: File? = null
         var bytes: HexBlocks? = null
+        val network = !entry.ref.isVaultEntry && viewModel.files.overNetwork(entry.ref)
+        val control = if (network) OperationControl() else null
         try {
             // Assigned inside the IO block: withContext drops its result if cancelled on return, which
             // would leak the open channel or the copy.
-            withContext(Dispatchers.IO) {
+            suspend fun open() = withContext(Dispatchers.IO) {
                 val channel = viewModel.files.openChannel(entry)?.let(::sized) ?: run {
                     val copy = viewModel.files.stageForViewer(entry, HEX_STAGE_LIMIT, HEX_TOO_LARGE).getOrThrow()
                     staged = copy
@@ -79,6 +83,7 @@ internal fun HexViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
                 }
                 bytes = try { HexBlocks(channel) } catch (error: Throwable) { channel.close(); throw error }
             }
+            if (control == null) open() else control.runCancellable { open() }
             val settle = if (staged == null && viewModel.files.overNetwork(entry)) NETWORK_SETTLE_MILLIS else 0
             session = HexSession(bytes!!, this, settle)
             viewModel.awaitViewerClose(entry.ref)
@@ -88,6 +93,8 @@ internal fun HexViewer(entry: Entry, viewModel: BrowserViewModel, onDismiss: () 
             failure = error.message ?: HexSession.UNREADABLE
         } finally {
             session = null
+            // HexBlocks.close waits for the reader. Interrupt pending network I/O first.
+            control?.cancel()
             withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { bytes?.close() }
                 staged?.delete()

@@ -144,16 +144,20 @@ private fun renamePasses(renamed: Map<String, String>, members: Set<String>): Li
     return passes
 }
 
+internal const val EDIT_ZIP = "Luna needs temporary local copies of the ZIP archive and any added files to update it."
+
 // zip4j deletes before publishing, so edit a scratch copy, verify content and encryption, then publish through commit.
 class ArchiveRewriter(
     private val registry: ProviderRegistry,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     /** Where scratch copies are made; null uses the JVM's temporary directory. */
     private val scratchDirectory: File? = null,
+    private val beforeCopy: suspend (String) -> Unit = {},
 ) {
     /** The final step carries the republished archive in [ArchiveProgress.produced]. */
     fun rewrite(archive: NodeRef, edits: ArchiveEdits): Flow<ArchiveProgress> = flow {
         if (edits.empty) throw StorageException(StorageError.UNSUPPORTED, "Nothing to change in this archive")
+        requireArchiveScratchAllowed(archive.isVaultEntry)
         val provider = registry.provider(archive)
         val original = provider.stat(archive)
         if (archiveFormatOf(original.name) != ArchiveFormat.ZIP) {
@@ -169,6 +173,8 @@ class ArchiveRewriter(
         }
         edits.renamed.forEach { (from, to) -> validateMemberRename(from, to) }
 
+        beforeCopy(EDIT_ZIP)
+        ensureOperationActive()
         val scratch = File(scratchDirectory ?: File(System.getProperty("java.io.tmpdir")),
             "luna-rewrite-${UUID.randomUUID()}.zip")
         var staged: Entry? = null

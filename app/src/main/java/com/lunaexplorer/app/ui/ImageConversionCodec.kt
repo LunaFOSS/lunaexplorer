@@ -13,6 +13,7 @@ import androidx.annotation.RequiresApi
 import androidx.exifinterface.media.ExifInterface
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.app.storage.TemporaryCopyBatch
 import kotlinx.coroutines.sync.Mutex
 import java.io.DataInputStream
 import java.io.File
@@ -68,6 +69,7 @@ internal class ImageConversionSource internal constructor(
     private val extraImages: Boolean,
 ) {
     internal val access = Mutex()
+    internal val previewCopies = TemporaryCopyBatch()
     val originalBytes: Long = input.length
     val defaultReductionFormat: ImageConversionFormat = when (sourceMime) {
         "image/png" -> ImageConversionFormat.PNG

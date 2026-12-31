@@ -127,6 +127,8 @@ Open **Settings → Credential vault** to manage SMB, FTP and WebDAV passwords, 
 
 Under **Settings → Network**, open **SMB**, **FTP**, **SFTP** or **Backblaze B2** to set **Network thumbnails** for that service. The limit starts at 25 MB per thumbnail. It limits the bytes Luna can read, so even a large file can have a preview. For a metered connection choose **Off** or **10 MB**. To set another limit, choose **Custom**, enter a whole number of MB and tap **Save**. **Unlimited** can make browsing a large media folder expensive. Opening the file itself can still transfer its contents.
 
+For PDF thumbnails and APK icons, Luna reads the parts it needs directly from storage. APK previews support bitmap, vector and layered adaptive icons. If Luna cannot seek in the file, the preview exceeds the data limit, or the icon format is unsupported, the generic icon stays in place. Browsing does not save a temporary copy of the document or package.
+
 The [thumbnail quality sliders](settings.md#thumbnail-quality) set the requested image resolution separately. For encrypted content check [vault previews](vaults.md#vault-previews) too. If transfers are competing with browsing, adjust [operation performance](operations.md#operation-performance).
 
 ## Terminal

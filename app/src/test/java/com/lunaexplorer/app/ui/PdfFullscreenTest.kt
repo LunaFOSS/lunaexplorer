@@ -72,6 +72,14 @@ class PdfFullscreenTest {
         awaitPage(1)
     }
 
+    @Test fun `viewing a local PDF needs no duplicate and closing it keeps the original`() {
+        show()
+        assertTrue(File(harness.application.cacheDir, "viewers").listFiles().orEmpty().none { it.extension == "pdf" })
+        compose.runOnIdle { shown = false }
+        compose.waitForIdle()
+        assertEquals("PDF fixture", File(harness.directory, "manual.pdf").readText())
+    }
+
     @Test fun `full screen expands the page and preserves navigation and zoom when controls return`() {
         show()
         compose.onNodeWithContentDescription("Next page").performClick()

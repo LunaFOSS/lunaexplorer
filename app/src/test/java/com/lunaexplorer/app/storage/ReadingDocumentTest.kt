@@ -1,7 +1,10 @@
 package com.lunaexplorer.app.storage
 
+import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.StorageException
 import java.io.File
 import java.util.zip.ZipFile
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import org.junit.Assert.*
@@ -16,6 +19,47 @@ import org.robolectric.annotation.Config
 @Config(manifest = Config.NONE, sdk = [28])
 class ReadingDocumentTest {
     @get:Rule val temporary = TemporaryFolder()
+
+    private val scratch by lazy { temporary.newFolder("viewer-cache") }
+
+    private fun ReadingDocument.diskPackage(section: Int = 0): File =
+        (readingPackage(section, scratch) {} as ReadingPackage.OnDisk).file
+
+    @Test fun `small document previews are generated in memory without writing beside the original`() {
+        val file = archive("word/document.xml" to """<w:document xmlns:w="urn:w"><w:body><w:p><w:r><w:t>Demo</w:t></w:r></w:p></w:body></w:document>""")
+        ReadingDocument.open(file, "docx").use { book ->
+            val source = book.readingPackage {} as ReadingPackage.InMemory
+            assertSame(source, book.readingPackage {})
+            assertEquals(listOf(file), temporary.root.listFiles().orEmpty().toList())
+            ZipInputStream(source.bytes.inputStream()).use { input ->
+                assertTrue(generateSequence { input.nextEntry }.any { it.name == book.sections.single().path })
+            }
+        }
+        assertTrue(file.exists())
+    }
+
+    @Test fun `large generated previews require explicit scratch storage and are removed on close`() {
+        val file = temporary.newFile("images.docx")
+        val image = ByteArray(4 * 1024 * 1024 + 65536).also(java.util.Random(10)::nextBytes)
+        ZipOutputStream(file.outputStream()).use { zip ->
+            zip.putNextEntry(ZipEntry("word/document.xml"))
+            zip.write("""<document xmlns="urn:w"><body><p><r><drawing><blip embed="pic"/></drawing></r></p></body></document>""".toByteArray())
+            zip.putNextEntry(ZipEntry("word/_rels/document.xml.rels"))
+            zip.write("""<Relationships xmlns="urn:r"><Relationship Id="pic" Target="media/picture.png"/></Relationships>""".toByteArray())
+            zip.putNextEntry(ZipEntry("word/media/picture.png"))
+            zip.write(image)
+        }
+        val preview = ReadingDocument.open(file, "docx").use { book ->
+            assertThrows(ReadingPackageTooLarge::class.java) { book.readingPackage {} }
+            assertEquals(listOf(file), temporary.root.listFiles().orEmpty().toList())
+            book.diskPackage().also {
+                assertEquals(scratch, it.parentFile)
+                ZipFile(it).use { zip -> assertEquals(image.size.toLong(), zip.getEntry("word/media/picture.png").size) }
+            }
+        }
+        assertFalse(preview.exists())
+        assertTrue(file.exists())
+    }
 
     private fun archive(vararg entries: Pair<String, String>): File = temporary.newFile().also { file ->
         ZipOutputStream(file.outputStream()).use { zip ->
@@ -42,10 +86,25 @@ class ReadingDocumentTest {
         ReadingDocument.open(file, "epub").use { book ->
             assertEquals(listOf("Book/chapter 1.xhtml", "Book/second.xhtml"), book.sections.map { it.path })
             assertEquals(listOf("The beginning", "Afterwards"), book.sections.map { it.title })
-            ZipFile(book.readingPackage {}).use { preview ->
+            ZipFile(book.diskPackage()).use { preview ->
                 assertTrue(preview.getInputStream(preview.getEntry("Book/chapter 1.xhtml")).bufferedReader().use { "First" in it.readText() })
             }
         }
+    }
+
+    @Test fun `an EPUB replaced during viewing is not silently reopened as a new chapter`() {
+        val file = archive(
+            "META-INF/container.xml" to """<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>""",
+            "book.opf" to """<package version="3.0"><manifest><item id="one" href="one.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="one"/></spine></package>""",
+            "one.xhtml" to "<html><body>Page</body></html>",
+        )
+        ReadingDocument.open(file, "epub").use { book ->
+            assertEquals(file, (book.readingPackage {} as ReadingPackage.OnDisk).file)
+            file.appendText("changed")
+            val failure = assertThrows(StorageException::class.java) { book.readingPackage {} }
+            assertEquals(StorageError.CONFLICT, failure.reason)
+        }
+        assertTrue(file.exists())
     }
 
     @Test fun `archive paths keep unicode plus signs and hidden characters but reject escaping the package`() {
@@ -86,7 +145,7 @@ class ReadingDocumentTest {
         val book = ReadingDocument.open(source, "epub")
         val prepared = book.use {
             assertEquals(setOf(stylesheet, cover), book.externalResources(0) {})
-            assertEquals(source, book.readingPackage {})
+            assertEquals(source, book.diskPackage())
             book.addExternalResource(cover, byteArrayOf(1, 2, 3)) {}
             book.addExternalResource(stylesheet, """@import url('print.css'); @font-face{font-family:Reader;src:url(../fonts/reading.otf)}""".toByteArray(),
                 "https://cdn.example/css/theme.css") {}
@@ -94,14 +153,15 @@ class ReadingDocumentTest {
             book.addExternalResource(nested, "p {color:red}".toByteArray()) {}
             book.addExternalResource(font, byteArrayOf(4, 5, 6)) {}
             assertTrue(book.externalResources(0) {}.isEmpty())
-            val firstPackage = book.readingPackage {}
+            val firstPackage = book.diskPackage()
+            assertEquals(scratch, firstPackage.parentFile)
             assertTrue(firstPackage.setLastModified(1000L))
             assertTrue(book.externalResources(2) {}.isEmpty())
-            assertEquals(1000L, book.readingPackage(2) {}.lastModified())
+            assertEquals(1000L, book.diskPackage(2).lastModified())
             assertThrows(IllegalArgumentException::class.java) { book.externalResources(3) {} }
-            assertEquals(1000L, book.readingPackage(3) {}.lastModified())
+            assertEquals(1000L, book.diskPackage(3).lastModified())
             assertEquals(setOf(second), book.externalResources(1) {})
-            book.readingPackage(1) {}.also { file ->
+            book.diskPackage(1).also { file ->
                 ZipFile(file).use { zip ->
                     fun part(path: String) = zip.getInputStream(zip.getEntry(path)).use { it.readBytes() }
                     val chapter = part("OPS/a.xhtml").decodeToString()
@@ -118,7 +178,7 @@ class ReadingDocumentTest {
             }
         }
         assertFalse(prepared.exists())
-        assertThrows(IllegalStateException::class.java) { book.readingPackage {} }
+        assertThrows(IllegalStateException::class.java) { book.diskPackage() }
     }
 
     @Test fun `cyclic and repeated stylesheet imports keep the approved chapter readable`() {
@@ -135,7 +195,7 @@ class ReadingDocumentTest {
             book.addExternalResource(external, """@import "styled.css";""".repeat(300).toByteArray()) {}
             assertEquals(setOf(child), book.externalResources(0) {})
             book.addExternalResource(child, """@import "main.css"; .highlight{color:red}""".toByteArray()) {}
-            ZipFile(book.readingPackage {}).use { zip ->
+            ZipFile(book.diskPackage()).use { zip ->
                 val chapter = zip.getInputStream(zip.getEntry("c.xhtml")).bufferedReader().use { it.readText() }
                 assertTrue("Chapter text" in chapter)
                 val href = Regex("""href="([^"]+)"""").find(chapter)!!.groupValues[1]
@@ -165,7 +225,7 @@ class ReadingDocumentTest {
             assertTrue(html.contains("<table><tr><td"))
             assertTrue(html.contains("Cell text"))
             assertTrue(html.contains("src=\"word/media/picture.png\""))
-            ZipFile(book.readingPackage {}).use { preview ->
+            ZipFile(book.diskPackage()).use { preview ->
                 assertNotNull(preview.getEntry(book.sections.single().path))
                 assertNotNull(preview.getEntry("word/media/picture.png"))
                 assertNull(preview.getEntry("word/document.xml"))

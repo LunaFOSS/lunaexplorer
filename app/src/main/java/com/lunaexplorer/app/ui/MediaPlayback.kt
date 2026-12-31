@@ -603,9 +603,8 @@ internal class MediaPlayback(
     fun clipSelection(): VideoClipSelection {
         val subtitle = (preferredSubtitle ?: trackIdentities[subtitleTrack])?.let { identity ->
             val external = externalSubtitles.firstOrNull { it.id == identity.id }
-            VideoClipSubtitle(identity, external?.uri?.takeIf { it.scheme == "file" }?.path?.let(::File),
-                authoredAss = trackIdentities.any { (id, track) -> track == identity && id in assTrackIds },
-                externalUri = external?.uri)
+            VideoClipSubtitle(identity, external?.uri, external?.mimeType,
+                authoredAss = trackIdentities.any { (id, track) -> track == identity && id in assTrackIds })
         }
         return VideoClipSelection(preferredAudio ?: trackIdentities[audioTrack], audioOff, subtitle,
             subtitleDelayMs, subtitleAppearance, player.videoFormat, audioTracks.isNotEmpty())

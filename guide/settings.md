@@ -105,9 +105,25 @@ To make a recurring workflow appear in a folder’s menu, [enable the procedure 
 
 - **Security** and **Playback** control [app lock](#app-lock) and what keeps playing while Luna is locked.
 - **Navigation** controls [history in new tabs](browsing.md#paths-and-tabs) and whether [Open in system files app](browsing.md#android-data-and-obb-folders) starts a new window.
-- **Operations** sets the defaults for [verification](operations.md#transfer-verification), [overwriting before deletion](operations.md#delete-and-restore) and [how much history to keep](operations.md#operations-and-history).
+- **Operations** sets the defaults for [verification](operations.md#transfer-verification), [overwriting before deletion](operations.md#delete-and-restore), [how much history to keep](operations.md#operations-and-history) and [temporary local copies](#temporary-local-copies).
 - **Operation performance** sets [how many jobs and transfers run together](operations.md#operation-performance), including multipart uploads to B2.
 - **Startup** controls [emoji font requests](#privacy-and-diagnostics). **Reset** returns [settings to their defaults](#reset-all-settings).
+
+### Temporary local copies
+
+Open **Settings → Advanced → Operations → Temporary local copies**. Luna reads files directly when possible. Some tasks need a working file in Luna’s private storage, for example opening an archive from a server that only supplies a stream, saving an attachment after the sender closes, or retrying a B2 upload part.
+
+| Choice | What happens when a copy is needed |
+| --- | --- |
+| **Allow** (default) | Luna creates working files automatically when needed, including to avoid downloading a large JPEG repeatedly during metadata edits. |
+| **Ask every time** | Luna explains why it needs the copy. **Allow once** covers that use for this operation, including files in the same batch. Another operation asks again. If Luna is closed or locked and cannot ask, the step stops. |
+| **Block** | Luna skips optional disk caches and refuses steps that require a working file. |
+
+Small previews stay in memory. If a preview outgrows the memory limit, Luna checks this setting before continuing on disk.
+
+A viewer may open directly even when saving an edit needs a copy. For example, converting a CSV reads the original as a stream. The converted output still needs to stay available while the save is queued, including during a name conflict.
+
+This setting leaves [vault protections](vaults.md#file-vaults) in force. **Allow** never permits a temporary plaintext copy of a vault file. It also leaves normal destination writes alone, including the partial files Luna uses to publish a completed transfer safely.
 
 ## App lock
 

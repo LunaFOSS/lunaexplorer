@@ -7,11 +7,14 @@ import com.lunaexplorer.app.storage.cryptomator.readHttpChunk
 import com.lunaexplorer.app.storage.cryptomator.validSegment
 import com.lunaexplorer.app.storage.cryptomator.webDavHttpClient
 import com.lunaexplorer.app.storage.storageHost
+import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.OperationControl
+import com.lunaexplorer.core.ReadBudget
+import com.lunaexplorer.core.ReadBudgetExceeded
 import com.lunaexplorer.core.RetainedObjects
 import com.lunaexplorer.core.RootKind
 import com.lunaexplorer.core.StorageConcurrency
@@ -23,11 +26,11 @@ import com.lunaexplorer.core.StorageKind
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.StorageRoot
 import com.lunaexplorer.core.mimeTypeForFileName
-import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.SocketTimeoutException
+import java.nio.channels.SeekableByteChannel
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
 import javax.net.ssl.SSLException
@@ -65,7 +68,7 @@ internal class WebDavStorageProvider(
     private val savedLogin: (WebDavAccount) -> WebDavLogin?,
     transport: OkHttpClient = OkHttpClient(),
     private val certificateFor: (origin: String) -> WebDavCertificate? = { null },
-) : StorageProvider {
+) : StorageProvider, BudgetedReads {
     override val id = "webdav"
     override fun concurrency(ref: NodeRef): StorageConcurrency? {
         val item = try { place(ref) } catch (_: StorageException) { return null }
@@ -142,21 +145,54 @@ internal class WebDavStorageProvider(
         return child.account.id == parent.account.id && child.parts.take(parent.parts.size) == parent.parts
     }
 
-    override suspend fun openRead(ref: NodeRef): InputStream {
-        val item = place(ref)
+    private fun download(item: Place): Request.Builder {
         if (item.parts.isEmpty()) fail(StorageError.UNSUPPORTED, "A folder cannot be downloaded as a file")
-        val request = request(item, item.url, savedLogin(item.account)).get().build()
+        return request(item, item.url, savedLogin(item.account)).get()
+    }
+
+    // Range support varies by resource. Only readers with a fallback should probe it.
+    override suspend fun openChannel(ref: NodeRef, budget: ReadBudget): SeekableByteChannel? =
+        WebDavRangeReader(budget) { range, version ->
+            val item = place(ref)
+            val request = download(item).header("Range", range)
+            if (version != null) request.header("If-Match", version)
+            approvedConnection(item.folder).newCall(request.build())
+        }.open()
+
+    override suspend fun openRead(ref: NodeRef): InputStream = stream(ref, null)
+
+    override suspend fun openRead(ref: NodeRef, budget: ReadBudget): InputStream = stream(ref, budget)
+
+    private suspend fun stream(ref: NodeRef, budget: ReadBudget?): InputStream {
+        budget?.checkCancelled()
+        if (budget?.remaining == 0L) throw ReadBudgetExceeded(budget.max)
+        val item = place(ref)
+        val request = download(item).build()
         val operation = OperationControl.current
-        return execute(connectionFor(item.folder), request, release = InputStream::close) { response, registration ->
+        return execute(connectionFor(item.folder), request, release = InputStream::close) { response, registration, call ->
             if (response.code != 200) failHttp("GET", response.code)
-            val stream = response.body!!.byteStream()
-            object : FilterInputStream(stream) {
-                override fun read() = operation.readHttpChunk { stream.read() }
-                override fun read(buffer: ByteArray, off: Int, len: Int) =
-                    operation.readHttpChunk { stream.read(buffer, off, len) }
+            val body = response.body!!
+            val stream = body.byteStream()
+            object : InputStream() {
+                private val single = ByteArray(1)
+                private var remaining = body.contentLength()
+
+                override fun read(): Int = if (read(single, 0, 1) < 0) -1 else single[0].toInt() and 0xff
+
+                override fun read(buffer: ByteArray, off: Int, len: Int): Int = operation.readHttpChunk {
+                    if (len == 0) return@readHttpChunk 0
+                    budget?.checkCancelled()
+                    if (remaining == 0L) return@readHttpChunk -1
+                    val wanted = if (remaining < 0) len else minOf(len.toLong(), remaining).toInt()
+                    val got = budget?.read(wanted) { stream.read(buffer, off, it) } ?: stream.read(buffer, off, wanted)
+                    if (remaining > 0 && got > 0) remaining -= got
+                    if (got < 0) remaining = 0
+                    got
+                }
 
                 override fun close() {
-                    try { super.close() } finally { registration?.close() }
+                    if (remaining != 0L) call.cancel()
+                    try { stream.close() } finally { registration?.close() }
                 }
             }
         }
@@ -177,7 +213,7 @@ internal class WebDavStorageProvider(
         while (true) {
             val request = request(item, url, login).method("PROPFIND", PROPERTIES)
                 .header("Depth", if (children) "1" else "0").build()
-            val result = execute(transport, request) { response, _ ->
+            val result = execute(transport, request) { response, _, _ ->
                 response.use {
                     when (it.code) {
                         404 -> return@use PropertiesResult.Missing
@@ -213,7 +249,10 @@ internal class WebDavStorageProvider(
             }
         }
 
-    private suspend fun connectionFor(folder: HttpUrl): OkHttpClient = withContext(Dispatchers.IO) {
+    private suspend fun connectionFor(folder: HttpUrl): OkHttpClient =
+        withContext(Dispatchers.IO) { approvedConnection(folder) }
+
+    private fun approvedConnection(folder: HttpUrl): OkHttpClient =
         synchronized(approvedClients) {
             val origin = WebDavCertificate.originOf(folder)
             val certificate = certificateFor(origin)
@@ -226,11 +265,10 @@ internal class WebDavStorageProvider(
             if (certificate == null) client
             else webDavHttpClient(folder, certificate, client).also { approvedClients[origin] = ApprovedClient(certificate, it) }
         }
-    }
 
     // PROPFIND consumes the response here. GET hands the cancellation registration to the open stream.
     private suspend fun <T> execute(connection: OkHttpClient, request: Request, release: ((T) -> Unit)? = null,
-        parse: (Response, AutoCloseable?) -> T): T =
+        parse: (Response, AutoCloseable?, Call) -> T): T =
         suspendCancellableCoroutine { continuation ->
             val operation = continuation.context[OperationControl]
             if (operation?.cancelled == true) {
@@ -254,7 +292,7 @@ internal class WebDavStorageProvider(
                 override fun onResponse(call: Call, response: Response) {
                     try {
                         if (operation?.cancelled == true) throw CancellationException("Operation cancelled")
-                        val value = parse(response, registration)
+                        val value = parse(response, registration, call)
                         if (release == null) registration?.close()
                         continuation.resume(value) { _, abandoned, _ -> release?.invoke(abandoned) }
                     } catch (error: Exception) {
@@ -323,8 +361,8 @@ internal class WebDavStorageProvider(
 
 internal class WebDavTlsFailure : IOException()
 
-private fun Exception.webDavError(): Exception = when (this) {
-    is StorageException, is WebDavCertificateException -> this
+internal fun Exception.webDavError(): Exception = when (this) {
+    is CancellationException, is StorageException, is WebDavCertificateException -> this
     is SSLException -> {
         val certificateFailure = this is SSLPeerUnverifiedException ||
             generateSequence<Throwable>(this) { it.cause }.any { it is CertificateException || it is CertPathValidatorException }
@@ -335,7 +373,7 @@ private fun Exception.webDavError(): Exception = when (this) {
     else -> StorageException(StorageError.IO, "WebDAV request failed")
 }
 
-private fun failHttp(method: String, code: Int): Nothing {
+internal fun failHttp(method: String, code: Int): Nothing {
     val reason = when (code) {
         401 -> StorageError.AUTH
         403 -> StorageError.PERMISSION

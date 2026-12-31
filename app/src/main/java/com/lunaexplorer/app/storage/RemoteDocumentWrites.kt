@@ -12,7 +12,9 @@ import com.lunaexplorer.core.ExpectedOperationSource
 import com.lunaexplorer.core.ExpectedReplacement
 import com.lunaexplorer.core.OperationRequest
 import com.lunaexplorer.core.OperationType
+import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.isVaultEntry
+import com.lunaexplorer.core.protectVaultBacking
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -40,8 +42,18 @@ internal object RemoteDocumentWrites {
         Capability.READ in entry.capabilities && (Capability.WRITE in entry.capabilities ||
         Capability.RENAME in entry.capabilities && Capability.DELETE in entry.capabilities)
 
+    suspend fun approve(graph: AppGraph, provider: StorageProvider, batch: TemporaryCopyBatch) {
+        val upload = (provider as? UploadCopies)?.uploadCopyPurpose
+        val purpose = if (upload == null) QUEUED_COPY else "$QUEUED_COPY $upload"
+        withContext(batch) { graph.temporaryCopies.requireCopy(purpose) }
+        if (batch.answers[purpose] == true) {
+            batch.answers[QUEUED_COPY] = true
+            if (upload != null) batch.answers[upload] = true
+        }
+    }
+
     suspend fun open(context: Context, graph: AppGraph, entry: Entry, mode: String, documentRootId: String,
-        handler: Handler, checkWritable: suspend () -> Unit): ParcelFileDescriptor {
+        handler: Handler, batch: TemporaryCopyBatch = TemporaryCopyBatch(), checkWritable: suspend () -> Unit): ParcelFileDescriptor {
         if (!canWrite(entry) || mode !in setOf("w", "wt", "wa", "rw", "rwt")) {
             throw FileNotFoundException("The document cannot be written")
         }
@@ -55,6 +67,9 @@ internal object RemoteDocumentWrites {
                 checkWritable()
                 val provider = graph.providers.provider(entry.ref)
                 val parent = provider.replacementFolder(entry) ?: throw FileNotFoundException("Cannot replace this document safely")
+                approve(graph, provider, batch)
+                checkWritable()
+                graph.providers.protectVaultBacking(entry.ref)
                 val path = File.createTempFile("document-", ".tmp", context.cacheDir)
                 val local: RandomAccessFile
                 lateinit var request: OperationRequest
@@ -62,7 +77,7 @@ internal object RemoteDocumentWrites {
                     local = RandomAccessFile(path, "rw").also { scratch = it }
                     if (mode == "wa") entry.size?.let(local::setLength)
                     ParcelFileDescriptor.open(path, access, handler) { error ->
-                        if (handedOff.compareAndSet(true, false)) saves.launch {
+                        if (handedOff.compareAndSet(true, false)) saves.launch(batch) {
                             save(graph, entry, request, local, error, checkWritable)
                         }
                     }.also { descriptor = it }
@@ -79,8 +94,10 @@ internal object RemoteDocumentWrites {
                 if (!original.matches(entry) || !original.matches(after) || after.name != entry.name || !canWrite(after)) {
                     throw FileNotFoundException("The document changed while it was opening")
                 }
-                request = OperationRequest(type = OperationType.COPY, destination = parent.ref, name = entry.name,
+                val edit = OperationRequest(type = OperationType.COPY, destination = parent.ref, name = entry.name,
                     conflictPolicy = ConflictPolicy.REPLACE, expectedReplacement = original, documentRootId = documentRootId)
+                request = if (provider is UploadCopies && batch.answers[provider.uploadCopyPurpose] == true)
+                    edit.copy(documentUploadApprovalId = edit.id) else edit
                 checkWritable()
                 output
             }

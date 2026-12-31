@@ -1,6 +1,7 @@
 package com.lunaexplorer.app.ui
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -30,6 +31,32 @@ class PhotoEditorUiTest : RobolectricBrowserUiTest() {
         compose.onNodeWithText("Keep editing").performClick()
         compose.onNodeWithContentDescription("Undo").performClick()
         compose.onNodeWithContentDescription("Save a copy").assertIsNotEnabled()
+    }
+
+    @Test fun canSaveAnotherCopyAfterOverwritingTheOriginal() {
+        openPhoto(Bitmap.createBitmap(8, 4, Bitmap.Config.ARGB_8888))
+        awaitText("Draw")
+        fun rotateAndSave() {
+            compose.onNodeWithContentDescription("Rotate right").performClick()
+            compose.onNodeWithContentDescription("Save a copy").performClick()
+            compose.onNodeWithText("PNG").performClick()
+        }
+        rotateAndSave()
+        awaitText("Overwrite original")
+        compose.onNodeWithText("Overwrite original").performClick()
+        awaitText("Overwrite original?")
+        compose.onNodeWithText("Overwrite").performClick()
+        awaitText("Saved")
+        compose.onNodeWithText("Done").performClick()
+        rotateAndSave()
+        awaitText("Go to same folder")
+        compose.onNodeWithText("Go to same folder").performClick()
+        awaitText(fixture.directory.absolutePath)
+        compose.onNodeWithText("Choose this folder").performClick()
+        compose.onNode(hasText("Save") and hasAnyAncestor(isDialog())).performClick()
+        awaitText("Saved")
+        assertEquals(4, BitmapFactory.decodeFile(fixture.directory.resolve("picture.png").absolutePath).width)
+        assertEquals(8, BitmapFactory.decodeFile(fixture.directory.resolve("picture-edited.png").absolutePath).width)
     }
 
     @Test fun doubleTapZoomsAndCropHandlesStillDrag() {

@@ -82,7 +82,7 @@ fun PackageSheet(
             }
             if (!entry.ref.isVaultEntry) SheetAction(Icons.Outlined.FolderZip, "Look inside", "Browse it as an archive", onClick = onBrowse)
             SheetAction(Icons.Outlined.Description, "View the manifest", "What the package declares", onClick = onManifest)
-            SheetAction(Icons.Outlined.Info, "Details", "Version, certificate and everything else", onClick = onProperties)
+            SheetAction(Icons.Outlined.Info, "Details", "Version, permissions and more", onClick = onProperties)
             SheetAction(Icons.AutoMirrored.Outlined.OpenInNew, "Open", "Choose a handler or a type", onClick = onOpenWith)
         }
     }

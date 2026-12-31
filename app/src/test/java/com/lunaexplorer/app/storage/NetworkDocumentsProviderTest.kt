@@ -14,7 +14,10 @@ import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.Preferences
 import com.lunaexplorer.app.model.ServedFolder
+import com.lunaexplorer.app.model.TemporaryCopyMode
 import com.lunaexplorer.app.storage.b2.B2Account
+import com.lunaexplorer.app.storage.b2.B2ListingCache
+import com.lunaexplorer.app.storage.b2.B2StorageProvider
 import com.lunaexplorer.app.storage.b2.FakeB2Connector
 import com.lunaexplorer.app.storage.smb.FakeSmbConnector
 import com.lunaexplorer.app.storage.smb.SmbAccount
@@ -30,7 +33,12 @@ import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.StorageProvider
 import java.io.FileNotFoundException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
@@ -278,6 +286,109 @@ class NetworkDocumentsProviderTest {
             check(System.nanoTime() < deadline) { "Expected $status but found ${row?.status}: ${row?.detail}" }
             shadowOf(Looper.getMainLooper()).idle()
             Thread.sleep(10)
+        }
+    }
+
+    @Test fun `unavailable working copies prevent empty remote files without blocking directory operations`() {
+        publish(share.copy(readOnly = false))
+        graph.vault.open(false)
+        for (mode in listOf(TemporaryCopyMode.BLOCK, TemporaryCopyMode.ASK)) {
+            graph.temporaryCopies.update(mode)
+            val root = roots().getValue("Movies")
+            assertEquals(0, root.flags and Root.FLAG_SUPPORTS_CREATE)
+            provider.queryDocument(root.id, null).use { row ->
+                assertTrue(row.moveToFirst())
+                assertEquals(0, row.getInt(row.getColumnIndexOrThrow(Document.COLUMN_FLAGS)) and Document.FLAG_DIR_SUPPORTS_CREATE)
+            }
+            val existing = children(root.id).getValue("film.mp4")
+            assertEquals(0, existing.flags and Document.FLAG_SUPPORTS_WRITE)
+            assertTrue(existing.flags and Document.FLAG_SUPPORTS_RENAME != 0)
+            assertTrue(existing.flags and Document.FLAG_SUPPORTS_DELETE != 0)
+            assertThrows(UnsupportedOperationException::class.java) { provider.createDocument(root.id, "text/plain", "failed.txt") }
+            assertNull(backend.share.stat("public/failed.txt"))
+            val folder = provider.createDocument(root.id, Document.MIME_TYPE_DIR, "folder")
+            provider.deleteDocument(folder)
+        }
+    }
+
+    private fun <T> answer(allow: Boolean, action: () -> T): T = runBlocking {
+        val result = async(Dispatchers.IO) { action() }
+        val question = withTimeout(5000) { graph.temporaryCopies.prompt.filterNotNull().first() }
+        graph.temporaryCopies.respond(question, allow)
+        result.await()
+    }
+
+    @Test fun `a save as approval precedes creation and covers only the first edit of that document`() {
+        publish(share.copy(readOnly = false))
+        graph.vault.open(false)
+        graph.temporaryCopies.update(TemporaryCopyMode.ASK)
+        graph.temporaryCopies.attach(this)
+        val root = roots().getValue("Movies")
+        assertTrue(root.flags and Root.FLAG_SUPPORTS_CREATE != 0)
+        assertThrows(UnsupportedOperationException::class.java) {
+            answer(false) { provider.createDocument(root.id, "text/plain", "declined.txt") }
+        }
+        assertNull(backend.share.stat("public/declined.txt"))
+        val id = answer(true) { provider.createDocument(root.id, "text/plain", "save.txt") }
+        graph.temporaryCopies.detach(this)
+        provider.queryDocument(id, null).use { row ->
+            assertTrue(row.moveToFirst())
+            assertTrue(row.getInt(row.getColumnIndexOrThrow(Document.COLUMN_FLAGS)) and Document.FLAG_SUPPORTS_WRITE != 0)
+        }
+        val listing = children(root.id)
+        val existing = listing.getValue("film.mp4")
+        assertThrows(UnsupportedOperationException::class.java) { provider.openDocument(existing.id, "w", null) }
+        assertThrows(UnsupportedOperationException::class.java) { provider.openDocument(listing.getValue("save.txt").id, "w", null) }
+        ParcelFileDescriptor.AutoCloseOutputStream(provider.openDocument(id, "w", null)).use {
+            it.write("hello".encodeToByteArray())
+        }
+        waitForStatus("SUCCEEDED")
+        assertThrows(UnsupportedOperationException::class.java) { provider.openDocument(id, "w", null) }
+        assertEquals(5L, backend.share.stat("public/save.txt")?.size)
+    }
+
+    @Test fun `switching to Block invalidates an unused save as approval`() {
+        publish(share.copy(readOnly = false))
+        graph.vault.open(false)
+        graph.temporaryCopies.update(TemporaryCopyMode.ASK)
+        graph.temporaryCopies.attach(this)
+        val root = roots().getValue("Movies")
+        val id = answer(true) { provider.createDocument(root.id, "text/plain", "save.txt") }
+        graph.temporaryCopies.update(TemporaryCopyMode.BLOCK)
+        graph.temporaryCopies.detach(this)
+        assertThrows(UnsupportedOperationException::class.java) { provider.openDocument(id, "w", null) }
+    }
+
+    @Test fun `approved B2 document upload can finish after the editor leaves Luna`() {
+        val connector = FakeB2Connector().apply { backend.put("media", "test.txt", "before") }
+        val cloud = B2Account(id = "cloud", name = "Cloud", keyId = "key-id", bucket = "media")
+        val state = BrowserState(b2Accounts = listOf(cloud))
+        val base = NodeRef("b2", "cloud:media:")
+        val folder = ServedFolder("Files", "Cloud", base, readOnly = false,
+            networkIdentity = requireNotNull(NetworkDocumentRoot.resolve(state, base)).identity)
+        val b2 = B2StorageProvider({ listOf(cloud) }, { it.copy(applicationKey = "test") }, connector,
+            B2ListingCache(app.cacheDir.resolve("test-b2-listings")), app.cacheDir.resolve("test-b2-upload"),
+            beforeCopy = graph.temporaryCopies::requireCopy)
+        graph.providers.register(b2)
+        try {
+            runBlocking {
+                graph.database.saveSession(state.copy(preferences = Preferences(documentsProvider = true,
+                    servedFolders = listOf(folder), temporaryCopies = TemporaryCopyMode.ASK)))
+            }
+            LunaDocumentsProvider.rootsChanged(app)
+            graph.vault.open(false)
+            graph.temporaryCopies.update(TemporaryCopyMode.ASK)
+            graph.temporaryCopies.attach(this)
+            val file = children(roots().getValue("Cloud").id).getValue("test.txt")
+            val descriptor = answer(true) { provider.openDocument(file.id, "w", null) }
+            graph.temporaryCopies.detach(this)
+            ParcelFileDescriptor.AutoCloseOutputStream(descriptor).use { it.write("after".encodeToByteArray()) }
+            waitForStatus("SUCCEEDED")
+            assertEquals("after", connector.backend.text("media", "test.txt"))
+            assertThrows(UnsupportedOperationException::class.java) { provider.openDocument(file.id, "w", null) }
+        } finally {
+            b2.disconnect(cloud.id)
+            graph.providers.register(graph.b2)
         }
     }
 

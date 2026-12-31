@@ -1,10 +1,15 @@
 package com.lunaexplorer.app.storage
 
 import com.lunaexplorer.app.debug.DebugLog
+import com.lunaexplorer.core.BudgetedReads
+import com.lunaexplorer.core.Feature
+import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.OperationControl
 import com.lunaexplorer.core.ReadBudget
 import com.lunaexplorer.core.ReadBudgetExceeded
 import com.lunaexplorer.core.StorageError
+import com.lunaexplorer.core.StorageProvider
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -19,6 +24,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.ClosedChannelException
 import java.nio.channels.NonWritableChannelException
 import java.nio.channels.SeekableByteChannel
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val SLOW_READ_MS = 1_000L
 
@@ -39,22 +45,77 @@ interface RemoteReader : Closeable {
     fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int
 }
 
+// A version-pinned HTTP body can serve a long run of reads after a seek.
+internal class StreamingRemoteReader(
+    private val checkCancelled: () -> Unit,
+    private val open: (Long) -> InputStream,
+) : RemoteReader {
+    private var next = 0L
+    private var stream: InputStream? = null
+    private var closed = false
+
+    override fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int {
+        if (length == 0) return 0
+        checkCancelled()
+        val current = synchronized(this) {
+            if (closed) throw ClosedChannelException()
+            stream.also { if (offset != next) stream = null }
+        }
+        val input = if (current != null && offset == next) current else {
+            current?.close()
+            checkCancelled()
+            val opened = open(offset)
+            val accepted = synchronized(this) {
+                if (!closed) stream = opened
+                !closed
+            }
+            if (!accepted) {
+                opened.close()
+                throw ClosedChannelException()
+            }
+            next = offset
+            opened
+        }
+        var count = 0
+        while (count < length) {
+            checkCancelled()
+            val n = input.read(into, at + count, length - count)
+            if (n <= 0) throw IOException("Remote stream ended early")
+            next += n
+            count += n
+        }
+        return count
+    }
+
+    override fun close() {
+        synchronized(this) {
+            closed = true
+            stream.also { stream = null }
+        }?.close()
+    }
+}
+
+internal interface RemoteBlockReader : RemoteReader {
+    val budget: ReadBudget?
+    fun checkCancelled()
+}
+
 open class RemoteFailure(val reason: StorageError, message: String, cause: Throwable? = null) : Exception(message, cause)
 
 // Retry matching failures once on a reopened file; expose remote failures as IOExceptions.
 internal class RemoteReading(
     reader: RemoteReader,
     private val label: String,
-    val budget: ReadBudget? = null,
+    override val budget: ReadBudget? = null,
     private val tag: String = "Smb",
     private val retryOn: StorageError = StorageError.DISCONNECTED,
     private val reopen: () -> RemoteReader,
-) : Closeable {
+) : RemoteBlockReader {
     private val control = OperationControl.current
     @Volatile private var current: RemoteReader? = reader
     @Volatile private var closed = false
 
-    fun checkCancelled() {
+    override fun checkCancelled() {
         if (control?.cancelled == true) throw CancellationException("Read cancelled")
         budget?.checkCancelled()
     }
@@ -66,7 +127,7 @@ internal class RemoteReading(
             ?: reader.read(offset, into, at, length)
     }
 
-    fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int {
+    override fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int {
         if (closed) throw ClosedChannelException()
         val started = System.nanoTime()
         return try {
@@ -157,21 +218,31 @@ internal class RemoteInputStream(private val reading: RemoteReading, private val
 
 // Cache small reads so archive headers do not cost a network request per field.
 internal class RemoteChannel(
-    private val reading: RemoteReading,
+    private val reading: RemoteBlockReader,
     private val size: Long,
     private val block: Int = 64 * 1024,
+    initial: ByteArray? = null,
 ) : SeekableByteChannel {
     private class Block(val start: Long, val bytes: ByteArray, val length: Int)
     private val blocks = ArrayDeque<Block>()
     private var position = 0L
-    private var open = true
+    private val open = AtomicBoolean(true)
 
-    override fun read(dst: ByteBuffer): Int {
-        if (!open) throw ClosedChannelException()
+    init {
+        if (initial != null && initial.isNotEmpty()) blocks.add(Block(0, initial, initial.size))
+    }
+
+    private fun checkOpen() {
+        if (!open.get()) throw ClosedChannelException()
+    }
+
+    @Synchronized override fun read(dst: ByteBuffer): Int {
+        checkOpen()
+        require(!dst.isReadOnly)
         reading.checkCancelled()
+        if (!dst.hasRemaining()) return 0
         if (position >= size) return -1
         val wanted = minOf(dst.remaining().toLong(), size - position).toInt()
-        if (wanted == 0) return 0
         val alreadyFetched = reading.budget != null && blocks.any {
             position >= it.start && position - it.start < it.length
         }
@@ -234,21 +305,55 @@ internal class RemoteChannel(
         }
     }
 
-    override fun write(src: ByteBuffer): Int = throw NonWritableChannelException()
-    override fun position(): Long = position
-    override fun position(newPosition: Long): SeekableByteChannel = apply { position = newPosition.coerceAtLeast(0) }
-    override fun size(): Long = size
-    override fun truncate(size: Long): SeekableByteChannel = throw NonWritableChannelException()
-    override fun isOpen(): Boolean = open
+    override fun write(src: ByteBuffer): Int { checkOpen(); throw NonWritableChannelException() }
+    @Synchronized override fun position(): Long { checkOpen(); return position }
+    @Synchronized override fun position(newPosition: Long): SeekableByteChannel = apply {
+        checkOpen()
+        require(newPosition >= 0)
+        position = newPosition
+    }
+    override fun size(): Long { checkOpen(); return size }
+    override fun truncate(size: Long): SeekableByteChannel { checkOpen(); throw NonWritableChannelException() }
+    override fun isOpen(): Boolean = open.get()
 
     override fun close() {
-        if (!open) return
-        open = false
-        blocks.clear()
-        reading.close()
+        if (!open.getAndSet(false)) return
+        // Cancel a blocked read before taking its lock to clear the cache.
+        try { reading.close() } finally { synchronized(this) { blocks.clear() } }
     }
 
     private companion object {
         const val BLOCKS_KEPT = 8
+    }
+}
+
+// Some servers support byte ranges only for individual files with a validator.
+internal suspend fun StorageProvider.openViewerChannel(ref: NodeRef): SeekableByteChannel? {
+    if (!ref.isVaultEntry && Feature.NETWORK in features && Feature.RANGE_READ !in features && this is BudgetedReads) {
+        return openChannel(ref, ReadBudget(Long.MAX_VALUE))
+    }
+    return openChannel(ref)
+}
+
+internal fun SeekableByteChannel.bufferedForNetworkReads(budget: ReadBudget): SeekableByteChannel {
+    if (this is RemoteChannel) return this
+    val source = this
+    try {
+        budget.checkCancelled()
+        val position = source.position()
+        // The source already charges its own reads, including any read-ahead.
+        val reader = object : RemoteBlockReader {
+            override val budget = budget
+            override fun checkCancelled() = budget.checkCancelled()
+            override fun read(offset: Long, into: ByteArray, at: Int, length: Int): Int {
+                source.position(offset)
+                return source.read(ByteBuffer.wrap(into, at, length))
+            }
+            override fun close() = source.close()
+        }
+        return RemoteChannel(reader, source.size()).position(position)
+    } catch (error: Throwable) {
+        try { close() } catch (closing: Exception) { error.addSuppressed(closing) }
+        throw error
     }
 }

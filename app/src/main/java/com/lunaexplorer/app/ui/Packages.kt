@@ -3,16 +3,21 @@ package com.lunaexplorer.app.ui
 import android.app.Application
 import android.content.Intent
 import com.lunaexplorer.app.AppGraph
+import com.lunaexplorer.app.storage.ApkPreview
 import com.lunaexplorer.app.storage.AppFilter
 import com.lunaexplorer.app.storage.InstalledApp
 import com.lunaexplorer.app.storage.PackageBundle
+import com.lunaexplorer.core.ApkReport
+import com.lunaexplorer.core.BudgetedReads
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
+import com.lunaexplorer.core.Feature
 import com.lunaexplorer.core.NodeRef
 import com.lunaexplorer.core.NonClosing
 import com.lunaexplorer.core.OperationRequest
 import com.lunaexplorer.core.OperationType
 import com.lunaexplorer.core.PathAddressable
+import com.lunaexplorer.core.isVaultEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.OutputStream
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -41,6 +47,16 @@ class Packages(
     fun requestInstallPermission() = start(graph.installer.unknownSourcesIntent())
 
     suspend fun inspect(entry: Entry): PackageBundle = graph.installer.inspect(entry)
+
+    internal fun remotePackage(entry: Entry): Boolean = !entry.ref.isVaultEntry && !entry.directory &&
+        Capability.READ in entry.capabilities && isPackage(entry) &&
+        Feature.NETWORK in graph.providers.provider(entry.ref).features
+
+    internal suspend fun remoteReport(entry: Entry): ApkReport? {
+        if (!remotePackage(entry)) return null
+        val reads = graph.providers.provider(entry.ref) as? BudgetedReads ?: return null
+        return ApkPreview.details(entry, reads, application.packageManager)
+    }
 
     suspend fun manifestOf(entry: Entry): String = graph.installer.manifestOf(entry)
 
@@ -146,18 +162,41 @@ class Packages(
         graph.incoming.withGeneratedPackage(mime, graph.database::pendingSources, enqueue = { source ->
             graph.queue.enqueue(request.copy(sources = listOf(source)), "Extract ${app.label}")
         }) { output ->
-            if (bundle) writeBundle(app, components, output)
+            if (bundle) writeBundle(app, components, output, coroutineContext::ensureActive)
             else File(components.single().second).inputStream().use { it.copyTo(output) }
         }
         request.id
     }
 
-    private fun writeBundle(app: InstalledApp, components: List<Pair<String, String>>, output: OutputStream) {
+    private fun writeBundle(app: InstalledApp, components: List<Pair<String, String>>, output: OutputStream,
+        cancel: () -> Unit) {
+        val buffer = ByteArray(128 * 1024)
         ZipOutputStream(NonClosing(output)).use { zip ->
             for ((name, path) in components) {
-                zip.putNextEntry(ZipEntry(name))
-                File(path).inputStream().use { it.copyTo(zip) }
-                zip.closeEntry()
+                File(path).inputStream().use { source ->
+                    fun copy(write: (ByteArray, Int, Int) -> Unit) {
+                        while (true) {
+                            cancel()
+                            val count = source.read(buffer)
+                            if (count < 0) break
+                            write(buffer, 0, count)
+                        }
+                    }
+                    val entry = ZipEntry(name)
+                    // A stored base supports range reads. ZipOutputStream needs its CRC before the header.
+                    if (name == "base.apk") {
+                        val checksum = CRC32()
+                        copy(checksum::update)
+                        entry.method = ZipEntry.STORED
+                        entry.size = source.channel.position()
+                        entry.compressedSize = entry.size
+                        entry.crc = checksum.value
+                        source.channel.position(0)
+                    }
+                    zip.putNextEntry(entry)
+                    copy(zip::write)
+                    zip.closeEntry()
+                }
             }
             zip.putNextEntry(ZipEntry("manifest.json"))
             zip.write(bundleManifest(app, components).toByteArray())

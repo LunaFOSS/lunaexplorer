@@ -242,7 +242,7 @@ Use **Hex viewer** to inspect the bytes behind a file, including files with an u
 
 In **Find**, leave **Hex** off to match the exact UTF-8 bytes of a word. Turn it on to look for byte pairs such as `50 4B 03 04`, a common ZIP entry signature. Spaces between pairs are optional. Step between matches with the arrows or tap **Stop** to end a long search. Use **Earlier** and **Later** when the viewer splits a large file into windows.
 
-The hex viewer reads directly from storage when it can jump to individual bytes. A provider that only streams data requires a temporary copy of up to 256 MiB. Inside a vault, the viewer needs direct access to the bytes to avoid making a temporary copy.
+The hex viewer reads directly from storage when it can jump to individual bytes. This includes WebDAV servers that support byte ranges and identify a stable file version. A provider that only streams data requires a [temporary copy](settings.md#temporary-local-copies) of up to 256 MiB. Inside a vault, the viewer needs direct access to the bytes to avoid making a temporary copy.
 
 ---
 

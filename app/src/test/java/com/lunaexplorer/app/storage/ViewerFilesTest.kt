@@ -29,10 +29,21 @@ class ViewerFilesTest {
 
     private fun stagedFiles(): List<File> = File(cache, "viewers").listFiles().orEmpty().toList()
 
+    @Test fun `a blocked viewer does not open a stream or create a working file`() = runBlocking {
+        val policy = TemporaryCopies { com.lunaexplorer.app.model.TemporaryCopyMode.BLOCK }
+        val result = ViewerFiles.stage(cache, provider { error("Unexpected read") }, entry, 1024) {
+            policy.requireCopy("Document")
+        }
+        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("blocked"))
+        assertFalse(File(cache, "viewers").exists())
+    }
+
     @Test fun `vault entries never reach the ordinary viewer cache`() = runBlocking {
         var opened = false
         val vault = entry.copy(ref = NodeRef("vault-test", "opaque"))
-        val result = ViewerFiles.stage(cache, provider { opened = true; byteArrayOf(1).inputStream() }, vault, 1024)
+        val result = ViewerFiles.stage(cache, provider { opened = true; byteArrayOf(1).inputStream() }, vault, 1024) {
+            fail("A vault copy must not be offered for approval")
+        }
         assertTrue(result.isFailure)
         assertFalse(opened)
         assertFalse(File(cache, "viewers").exists())

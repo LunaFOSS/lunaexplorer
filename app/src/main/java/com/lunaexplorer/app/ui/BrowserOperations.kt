@@ -302,6 +302,8 @@ class BrowserOperations internal constructor(
 
     private suspend fun snapshotOfLiveDatabase(ref: NodeRef, name: String? = null): NodeRef? {
         val path = resolver.pathOf(ref) ?: return null
+        if (!graph.database.isLiveDatabase(path)) return null
+        graph.temporaryCopies.requireCopy("Luna needs a consistent local snapshot to copy a live database.")
         val copy = graph.database.snapshot(path, name ?: File(path).name) ?: return null
         return resolver.refFor(copy.absolutePath) ?: run {
             withContext(Dispatchers.IO) { copy.parentFile?.deleteRecursively() }

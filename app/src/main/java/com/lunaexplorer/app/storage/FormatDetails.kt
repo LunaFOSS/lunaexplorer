@@ -164,19 +164,7 @@ class FormatDetails(private val context: Context) {
             }
             info.requestedPermissions?.size?.let { add("Permissions requested" to it.toString()) }
 
-            val installed = PackageMetadata.installedVersion(packages, info.packageName)
-            if (installed == null) {
-                add("Installed" to "Not installed")
-            } else {
-                val (installedName, installedCode) = installed
-                add("Installed version" to "${installedName ?: "unknown"} ($installedCode)")
-                val mine = PackageMetadata.versionCode(info)
-                add("Compared to installed" to when {
-                    mine > installedCode -> "Newer — this would be an update"
-                    mine < installedCode -> "Older — installing needs the current one removed first"
-                    else -> "The same version"
-                })
-            }
+            addAll(PackageMetadata.installedFacts(packages, info.packageName, PackageMetadata.versionCode(info)))
             addAll(ApkInstaller.certificateDetailsOf(context, path))
         }
     }

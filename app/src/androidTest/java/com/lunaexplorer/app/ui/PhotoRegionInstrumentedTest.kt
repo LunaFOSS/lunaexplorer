@@ -17,6 +17,39 @@ import java.io.File
 
 @RunWith(AndroidJUnit4::class)
 class PhotoRegionInstrumentedTest {
+    @Test fun replacingOriginalKeepsFullResolutionRegionsForLaterEdits() {
+        val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir
+        val file = File.createTempFile("original-", ".png", cache)
+        val replacement = File.createTempFile("replacement-", ".png", cache)
+        val bitmap = Bitmap.createBitmap(64, 32, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.eraseColor(Color.RED)
+            file.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            openPhotoSource(file, maxPixels = 64).use { source ->
+                assertTrue(source.reduced)
+                source.prepareOverwrite()
+                bitmap.eraseColor(Color.BLUE)
+                replacement.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                assertTrue(replacement.renameTo(file))
+                val output = ByteArrayOutputStream()
+                source.encode(PhotoEdits().rotate(), PhotoFormat.PNG, output) {}
+                val copy = output.toByteArray().let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                assertEquals(32, copy.width)
+                assertEquals(64, copy.height)
+                assertEquals(Color.RED, copy.getPixel(0, 0))
+                val tile = source.renderRegion(PhotoEdits(), Rect(4, 4, 8, 8), 1) {}
+                assertEquals(Color.RED, tile.getPixel(0, 0))
+                tile.recycle()
+                copy.recycle()
+                source.preview.recycle()
+            }
+        } finally {
+            bitmap.recycle()
+            file.delete()
+            replacement.delete()
+        }
+    }
+
     @Test fun opensAndCropsA300MegapixelPhoto() {
         val width = 20_000
         val height = 15_000

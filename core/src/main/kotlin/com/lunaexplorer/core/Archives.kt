@@ -219,11 +219,27 @@ private class MemberProgress(
         ArchiveProgress(name, done, done, bytes, complete = true, produced = produced, bytesTotal = total)
 }
 
+// A grant for ordinary scratch files never authorizes plaintext from a vault or a mixed selection.
+internal suspend fun requireArchiveScratchAllowed(vaultSource: Boolean, message: String = "Vault files cannot be kept in temporary archive storage") {
+    if (vaultSource || currentCoroutineContext()[StorageRun]?.sourcesContainVaultData == true) {
+        throw StorageException(StorageError.UNSUPPORTED, message)
+    }
+}
+
+/** No reader owns this copy yet if opening the channel fails. */
+internal fun File.openArchiveStage(): FileChannel = try {
+    FileChannel.open(toPath(), StandardOpenOption.READ)
+} catch (failure: Throwable) {
+    delete()
+    throw failure
+}
+
 class ArchiveEngine(
     private val registry: ProviderRegistry,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
     /** Where stream-only ZIP, 7z and RAR sources are staged; null uses the JVM's temporary directory. */
     private val stagingDirectory: File? = null,
+    private val beforeCopy: suspend (String) -> Unit = {},
 ) {
     fun create(
         sources: List<NodeRef>,
@@ -242,6 +258,7 @@ class ArchiveEngine(
             throw StorageException(StorageError.UNSUPPORTED, "${options.format.label} archives can be opened but not created")
         }
         val target = registry.provider(parent)
+        if (target is ArchiveProvider) requireArchiveScratchAllowed(sources.any { it.isVaultEntry })
         registry.protectVaultBacking(parent)
         val stageName = archiveStagingName()
         onStage?.invoke(stageName, null)
@@ -355,8 +372,11 @@ class ArchiveEngine(
         val source = registry.provider(archive)
         val item = source.stat(archive)
         checkSource?.invoke(item)
-        val result = withStagedSource(source, item, onStagedSource, overwriteStage) { verifiedSource ->
-            val target = registry.provider(parent)
+        val format = formatOf(item.name)
+        val target = registry.provider(parent)
+        val vaultSource = archive.isVaultEntry || item.ref.isVaultEntry
+        if (target is ArchiveProvider) requireArchiveScratchAllowed(vaultSource)
+        val result = withExtractionSource(source, item, format, vaultSource, onStagedSource, overwriteStage) { prepared ->
             registry.protectVaultBacking(parent)
             val destination = if (into == null) parent else {
                 validateName(into)
@@ -364,14 +384,13 @@ class ArchiveEngine(
                 ensureOperationActive()
                 target.create(parent, name, directory = true).ref
             }
-            val format = formatOf(item.name)
             val checkFolders = checkZipFolders && into == null && format == ArchiveFormat.ZIP
             val single = format == ArchiveFormat.GZIP || format == ArchiveFormat.XZ || format == ArchiveFormat.BZIP2
             val progress = MemberProgress(if (single) 1 else 0) { emit(it) }
             if (!checkFolders) progress.target(destination)
             checkSource?.invoke(item)
             // Deletion and vault operations must reject omitted members even without readback.
-            val strict = verify || onPublishedCheck != null || archive.isVaultEntry || parent.isVaultEntry
+            val strict = verify || onPublishedCheck != null || vaultSource || parent.isVaultEntry
             val verification = if (strict) ExtractionVerification(verify, deleting = onPublishedCheck != null) else null
             val names = ExtractionNames(archive, keepBoth, onStage, onRetained, onDiscard)
             val onMember: suspend (String, Boolean, InputStream) -> Unit = { name, directory, stream ->
@@ -381,8 +400,8 @@ class ArchiveEngine(
                 progress.finished(name, written)
             }
             when (format) {
-                ArchiveFormat.ZIP -> (verifiedSource ?: indexedSource(source, archive, format)).use { channel ->
-                    extractZip(channel, password, strict, onMember) { zip ->
+                ArchiveFormat.ZIP -> {
+                    extractZip(checkNotNull(prepared), password, strict, onMember) { zip ->
                         val folders = if (checkFolders) mutableSetOf<String>() else null
                         progress.index(zip.entries.iterator()) { entry ->
                             val name = zipMemberName(entry)
@@ -399,13 +418,9 @@ class ArchiveEngine(
                         }
                     }
                 }
-                ArchiveFormat.SEVEN_Z -> (verifiedSource ?: indexedSource(source, archive, format)).use { channel ->
-                    extractSevenZ(channel, item.name, password, strict, progress, onMember)
-                }
-                ArchiveFormat.RAR -> (verifiedSource ?: indexedSource(source, archive, format)).use { channel ->
-                    extractRar(channel, password, target, destination, verification, names, progress)
-                }
-                else -> (verifiedSource?.let(Channels::newInputStream) ?: source.openRead(archive)).use { raw ->
+                ArchiveFormat.SEVEN_Z -> extractSevenZ(checkNotNull(prepared), item.name, password, strict, progress, onMember)
+                ArchiveFormat.RAR -> extractRar(checkNotNull(prepared), password, target, destination, verification, names, progress)
+                else -> (prepared?.let(Channels::newInputStream) ?: source.openRead(archive)).use { raw ->
                     val buffered = raw.buffered(128 * 1024)
                     when (format) {
                         ArchiveFormat.TAR -> readTar(buffered, strict, onMember)
@@ -618,11 +633,18 @@ class ArchiveEngine(
         }
     }
 
-    private suspend fun withStagedSource(provider: StorageProvider, item: Entry, onStagedSource: ((Long, ByteArray) -> Unit)?, overwrite: Boolean,
+    // Resolve the need for a local copy before creating even the destination folder.
+    private suspend fun withExtractionSource(provider: StorageProvider, item: Entry, format: ArchiveFormat, vaultSource: Boolean,
+        onStagedSource: ((Long, ByteArray) -> Unit)?, overwrite: Boolean,
         read: suspend (SeekableByteChannel?) -> ArchiveProgress): ArchiveProgress {
-        if (onStagedSource == null) return read(null)
         val ref = item.ref
-        if (ref.isVaultEntry) throw StorageException(StorageError.UNSUPPORTED, "Extract without deleting the vault archive")
+        if (onStagedSource == null) return when (format) {
+            ArchiveFormat.ZIP, ArchiveFormat.SEVEN_Z, ArchiveFormat.RAR -> indexedSource(provider, ref, format, vaultSource).use { read(it) }
+            else -> read(null)
+        }
+        requireArchiveScratchAllowed(vaultSource, "Extract without deleting the vault archive")
+        beforeCopy("Luna needs a temporary local copy to verify the extracted archive before deleting the original.")
+        ensureOperationActive()
         val folder = stagingDirectory ?: File(System.getProperty("java.io.tmpdir"))
         val path = File(folder, "luna-extract-${UUID.randomUUID()}.verified").toPath()
         return FileChannel.open(path, StandardOpenOption.CREATE_NEW, StandardOpenOption.READ,
@@ -661,9 +683,11 @@ class ArchiveEngine(
     }
 
     /** The provider's channel, or a temporary local copy that is deleted on close. */
-    private suspend fun indexedSource(source: StorageProvider, archive: NodeRef, format: ArchiveFormat): SeekableByteChannel {
+    private suspend fun indexedSource(source: StorageProvider, archive: NodeRef, format: ArchiveFormat, vaultSource: Boolean): SeekableByteChannel {
         source.openChannel(archive)?.let { return it }
-        if (archive.isVaultEntry) throw StorageException(StorageError.UNSUPPORTED, "This archive needs seekable vault storage")
+        requireArchiveScratchAllowed(vaultSource, "This archive needs seekable vault storage")
+        beforeCopy("Luna needs a temporary local copy to extract this archive.")
+        ensureOperationActive()
         val staged = File.createTempFile("luna-extract", ".${format.extension}", stagingDirectory)
         try {
             source.openRead(archive).use { input ->
@@ -681,11 +705,10 @@ class ArchiveEngine(
             staged.delete()
             throw failure
         }
-        val channel = FileChannel.open(staged.toPath(), StandardOpenOption.READ)
+        val channel = staged.openArchiveStage()
         return object : SeekableByteChannel by channel {
             override fun close() {
-                channel.close()
-                staged.delete()
+                try { channel.close() } finally { staged.delete() }
             }
         }
     }

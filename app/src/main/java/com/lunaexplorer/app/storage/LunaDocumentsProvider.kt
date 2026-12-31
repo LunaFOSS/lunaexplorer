@@ -25,7 +25,10 @@ import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.model.BrowserState
 import com.lunaexplorer.app.model.ServedFolder
 import com.lunaexplorer.core.KeepVersions
+import com.lunaexplorer.core.ExpectedOperationSource
 import com.lunaexplorer.core.OperationRequest
+import com.lunaexplorer.core.OperationType
+import com.lunaexplorer.core.involvesVault
 import com.lunaexplorer.core.validateName
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
@@ -36,11 +39,16 @@ import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageProvider
 import com.lunaexplorer.core.protectVaultBacking
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 // Binder entry points read saved roots without the UI and block on providers off the main thread.
@@ -48,6 +56,27 @@ class LunaDocumentsProvider : DocumentsProvider() {
     private val thread by lazy { HandlerThread("luna-documents").apply { start() } }
     private val handler by lazy { Handler(thread.looper) }
     @Volatile private var served: Served? = null
+
+    // Android Files creates the document, then a different app opens the returned URI.
+    private class FirstWrite(val expected: ExpectedOperationSource, val copies: TemporaryCopyBatch, val revision: Long,
+        val roots: Long = generation.get(), val issued: Long = System.nanoTime())
+    private val firstWrites = linkedMapOf<String, FirstWrite>()
+
+    private fun firstWriteId(id: String, entry: Entry, copies: TemporaryCopyBatch, revision: Long): String {
+        val alias = "$SAVE_PREFIX${UUID.randomUUID()}:$id"
+        synchronized(firstWrites) {
+            if (firstWrites.size >= 64) firstWrites.remove(firstWrites.keys.first())
+            firstWrites[alias] = FirstWrite(ExpectedOperationSource(entry), copies, revision)
+        }
+        return alias
+    }
+
+    private fun firstWrite(id: String, entry: Entry, policy: TemporaryCopies, consume: Boolean): TemporaryCopyBatch? {
+        if (!id.startsWith(SAVE_PREFIX)) return null
+        val saved = synchronized(firstWrites) { if (consume) firstWrites.remove(id) else firstWrites[id] } ?: return null
+        return saved.copies.takeIf { saved.revision == policy.policyRevision && saved.roots == generation.get() &&
+            System.nanoTime() - saved.issued < FIRST_WRITE_NANOS && saved.expected.matches(entry) }
+    }
 
     private class Served(val generation: Long, val loadedAt: Long, val roots: List<ServedRoot>)
     private class ServedRoot(val folder: ServedFolder, val provider: StorageProvider, val ref: NodeRef,
@@ -121,6 +150,8 @@ class LunaDocumentsProvider : DocumentsProvider() {
     override fun queryRoots(projection: Array<String>?): Cursor = guard {
         val cursor = MatrixCursor(projection ?: ROOT_COLUMNS)
         val roots = servedRoots()
+        val remoteWrites = roots.any { it.network != null && it.writable } &&
+            runBlocking { graph().temporaryCopies.canRequestDocumentCopy() }
         for (root in roots) {
             val local = root.network == null
             val entry = if (!local) root.description() else try { runBlocking { root.provider.stat(root.ref) } }
@@ -128,7 +159,7 @@ class LunaDocumentsProvider : DocumentsProvider() {
                 catch (_: Exception) { continue }
             if (!entry.directory) continue
             var flags = Root.FLAG_SUPPORTS_IS_CHILD
-            if (Capability.CREATE in entry.capabilities && root.canWriteDirectly(root.ref) &&
+            if ((local || remoteWrites) && Capability.CREATE in entry.capabilities && root.canWriteDirectly(root.ref) &&
                 (!local || roots.none { !it.writable && it.containsLocal(root.ref) })) flags = flags or Root.FLAG_SUPPORTS_CREATE
             if (local) flags = flags or Root.FLAG_LOCAL_ONLY
             cursor.newRow()
@@ -154,7 +185,11 @@ class LunaDocumentsProvider : DocumentsProvider() {
     override fun queryDocument(documentId: String, projection: Array<String>?): Cursor = guard {
         val item = locate(documentId)
         val entry = describe(item)
-        MatrixCursor(projection ?: DOCUMENT_COLUMNS).also { row(it, item.root, entry) }
+        val writes = item.network == null || item.root.writable && runBlocking {
+            val policy = graph().temporaryCopies
+            policy.canRequestDocumentCopy() || firstWrite(documentId, entry, policy, consume = false) != null
+        }
+        MatrixCursor(projection ?: DOCUMENT_COLUMNS).also { row(it, item.root, entry, writes, documentId) }
     }
 
     override fun queryChildDocuments(parentDocumentId: String, projection: Array<String>?, sortOrder: String?): Cursor = guard {
@@ -171,11 +206,12 @@ class LunaDocumentsProvider : DocumentsProvider() {
         try {
             runBlocking {
                 if (network != null && !item.stat(graph()).directory) throw FileNotFoundException("Not a folder")
+                val writes = network == null || flags && item.root.writable && graph().temporaryCopies.canRequestDocumentCopy()
                 val children = if (flags && provider is DocumentListing) provider.listDocuments(item.ref) else provider.list(item.ref)
                 children.collect { batch ->
                     for (entry in batch) {
                         if (network != null && (entry.link || entry.ref == item.ref || !network.contains(item.ref, entry.ref))) continue
-                        row(cursor, nested[entry.ref] ?: item.root, entry)
+                        row(cursor, nested[entry.ref] ?: item.root, entry, writes)
                     }
                 }
                 item.checkAccess()
@@ -224,7 +260,8 @@ class LunaDocumentsProvider : DocumentsProvider() {
         if (writing && network != null) {
             if (!RemoteDocumentWrites.canWrite(entry)) throw UnsupportedOperationException("This file is read-only")
             return blocking(signal) {
-                RemoteDocumentWrites.open(context, graph, entry, mode, item.root.id, handler, item::checkAccess)
+                val batch = firstWrite(documentId, entry, graph.temporaryCopies, consume = true) ?: TemporaryCopyBatch()
+                RemoteDocumentWrites.open(context, graph, entry, mode, item.root.id, handler, batch, item::checkAccess)
             }
         }
         val path = (item.provider as? PathAddressable)?.pathOf(ref)
@@ -260,15 +297,24 @@ class LunaDocumentsProvider : DocumentsProvider() {
         item.requireName(displayName)
         val graph = graph()
         graph.providers.protectVaultBacking(item.ref)
+        val directory = mimeType == Document.MIME_TYPE_DIR
+        val copies = if (item.network != null && !directory) TemporaryCopyBatch() else null
+        val revision = graph.temporaryCopies.policyRevision
         val created = runBlocking {
             val parent = item.stat(graph, writing = true)
             if (!parent.directory || !item.root.canWriteDirectly(item.ref) || Capability.CREATE !in parent.capabilities)
                 throw UnsupportedOperationException("This folder cannot accept files")
-            item.provider.create(item.ref, displayName, directory = mimeType == Document.MIME_TYPE_DIR, mimeType = mimeType)
+            if (copies != null) {
+                RemoteDocumentWrites.approve(graph, item.provider, copies)
+                item.checkAccess()
+                graph.providers.protectVaultBacking(item.ref)
+            }
+            item.provider.create(item.ref, displayName, directory = directory, mimeType = mimeType)
         }
         if (item.provider === graph.b2 && !created.directory) graph.b2.finishDocumentCreation(created.ref)
         childrenChanged(parentDocumentId)
-        item.root.documentId(created.ref)
+        val id = item.root.documentId(created.ref)
+        if (copies != null && copies.answers[QUEUED_COPY] == true) firstWriteId(id, created, copies, revision) else id
     }
 
     override fun deleteDocument(documentId: String) {
@@ -325,7 +371,10 @@ class LunaDocumentsProvider : DocumentsProvider() {
     }
 
     // Remote IDs include the served root, so nested tree grants never inherit a different root's rights.
-    private fun locate(documentId: String): Located {
+    private fun locate(requestedId: String): Located {
+        val documentId = if (requestedId.startsWith(SAVE_PREFIX))
+            requestedId.substringAfter(':', "").takeIf { it.startsWith(NETWORK_PREFIX) }
+                ?: throw FileNotFoundException("Invalid document") else requestedId
         val scoped = documentId.startsWith(NETWORK_PREFIX)
         val payload = if (scoped) documentId.removePrefix(NETWORK_PREFIX) else documentId
         val ref = refOf(if (scoped) payload.substringAfter(':', "") else payload)
@@ -343,14 +392,14 @@ class LunaDocumentsProvider : DocumentsProvider() {
         throw FileNotFoundException("This item is not in a folder Luna serves")
     }
 
-    private fun row(cursor: MatrixCursor, root: ServedRoot, entry: Entry) {
+    private fun row(cursor: MatrixCursor, root: ServedRoot, entry: Entry, writes: Boolean, id: String = root.documentId(entry.ref)) {
         val capabilities = entry.capabilities
         val network = root.network
         var flags = 0
         if (root.writable) {
-            if (entry.directory) {
+            if (writes && entry.directory) {
                 if (Capability.CREATE in capabilities && root.canWriteDirectly(entry.ref)) flags = flags or Document.FLAG_DIR_SUPPORTS_CREATE
-            } else {
+            } else if (writes) {
                 val writable = if (network == null) Capability.WRITE in capabilities && root.canWriteDirectly(entry.ref)
                     else RemoteDocumentWrites.canWrite(entry)
                 if (writable) flags = flags or Document.FLAG_SUPPORTS_WRITE
@@ -361,7 +410,7 @@ class LunaDocumentsProvider : DocumentsProvider() {
             }
         }
         cursor.newRow()
-            .add(Document.COLUMN_DOCUMENT_ID, root.documentId(entry.ref))
+            .add(Document.COLUMN_DOCUMENT_ID, id)
             .add(Document.COLUMN_DISPLAY_NAME, entry.name)
             .add(Document.COLUMN_MIME_TYPE, mimeOf(entry))
             .add(Document.COLUMN_SIZE, entry.size)
@@ -403,6 +452,9 @@ class LunaDocumentsProvider : DocumentsProvider() {
     }
 
     companion object {
+        private const val SAVE_PREFIX = "new-"
+        private const val FIRST_WRITE_NANOS = 60_000_000_000L
+        private val notifications = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         private const val NETWORK_PREFIX = "network:"
         private fun networkId(rootId: String, ref: NodeRef) = "$NETWORK_PREFIX$rootId:${idOf(ref)}"
 
@@ -423,7 +475,7 @@ class LunaDocumentsProvider : DocumentsProvider() {
             }
         }
 
-        internal suspend fun verifyQueuedWrite(graph: AppGraph, request: OperationRequest) {
+        internal suspend fun verifyQueuedWrite(graph: AppGraph, request: OperationRequest, copies: TemporaryCopyBatch) {
             val state = graph.database.loadSession()
             val target = requireNotNull(request.expectedReplacement).ref
             val parent = requireNotNull(request.destination)
@@ -436,6 +488,16 @@ class LunaDocumentsProvider : DocumentsProvider() {
             val entry = network.verify(provider, target)
             if (!RemoteDocumentWrites.canWrite(entry) || provider.parentOf(target) != parent || entry.name != request.name) {
                 throw FileNotFoundException("The shared document has changed")
+            }
+            if (provider is UploadCopies && request.documentUploadApprovalId == request.id && !request.involvesVault &&
+                request.type == OperationType.COPY && request.sources.singleOrNull()?.provider == graph.incoming.id) {
+                copies.answers[provider.uploadCopyPurpose] = true
+            }
+        }
+
+        internal fun writeFlagsChanged(context: Context) {
+            notifications.launch {
+                runCatching { context.contentResolver.notifyChange(DocumentsContract.buildRootsUri(authority(context)), null) }
             }
         }
 

@@ -148,6 +148,7 @@ data class Preferences(
     val overwriteDeleteDefault: OverwriteDeleteDefault = OverwriteDeleteDefault.VAULT_IMPORTS,
     val operationHistoryLimit: Int? = null,
     val verifyTransfers: Boolean = false,
+    val temporaryCopies: TemporaryCopyMode = TemporaryCopyMode.ALLOW,
     val simultaneousOperations: Int = 3,
     val networkTransfers: Int = 3,
     val localTransfers: Int = 2,
@@ -236,6 +237,10 @@ data class SessionChoices(
     val skipVaultDeleteWarning: Boolean = false,
     val skipVaultShareWarning: Boolean = false,
 )
+
+enum class TemporaryCopyMode(val label: String) {
+    ALLOW("Allow"), ASK("Ask every time"), BLOCK("Block")
+}
 
 enum class DropAction(val label: String) { ASK("Ask every time"), COPY("Always copy"), MOVE("Always move") }
 

@@ -30,7 +30,12 @@ import com.lunaexplorer.app.storage.ShareStream
 import com.lunaexplorer.app.storage.SqlInput
 import com.lunaexplorer.app.storage.SqlPage
 import com.lunaexplorer.app.storage.SqliteBrowser
+import com.lunaexplorer.app.storage.withConversionStream
 import com.lunaexplorer.app.storage.ViewerFiles
+import com.lunaexplorer.app.storage.TemporaryCopyBatch
+import com.lunaexplorer.app.storage.ViewerInput
+import com.lunaexplorer.app.storage.openViewerChannel
+import com.lunaexplorer.app.storage.bufferedForNetworkReads
 import com.lunaexplorer.app.storage.anonymousPdfEditFile
 import com.lunaexplorer.app.storage.convertEncodedAudio
 import com.lunaexplorer.app.storage.fileShareChooser
@@ -186,6 +191,10 @@ class BrowserFiles internal constructor(
             }
         }
 
+    internal suspend fun currentEntry(ref: NodeRef): Entry = withContext(Dispatchers.IO) {
+        graph.providers.provider(ref).stat(ref)
+    }
+
     internal suspend fun captureOriginalReplacement(entry: Entry, snapshot: (() -> InputStream)? = null): ExpectedReplacement =
         withContext(Dispatchers.IO) {
             graph.providers.protectVaultBacking(entry.ref)
@@ -240,6 +249,7 @@ class BrowserFiles internal constructor(
     }
 
     suspend fun createClipFile(): File {
+        requireTemporaryCopy("The video clip is rendered locally before it is saved.")
         var created: File? = null
         try {
             return withContext(Dispatchers.IO) { graph.clipFiles.create().also { created = it } }
@@ -401,7 +411,7 @@ class BrowserFiles internal constructor(
     internal suspend fun withImageConversionSource(entry: Entry,
         use: suspend (ImageConversionSource, verify: suspend () -> Unit) -> Unit) {
         val provider = graph.providers.provider(entry.ref)
-        var staged: File? = null
+        var staged: ViewerInput? = null
         var memory: ByteArray? = null
         var opened: ImageConversionSource? = null
         val active = AtomicBoolean(true)
@@ -410,6 +420,7 @@ class BrowserFiles internal constructor(
             require(!original.directory && Capability.READ in original.capabilities) { "Choose a readable image" }
             suspend fun verify() = withContext(Dispatchers.IO) {
                 check(active.get()) { "Open the image again" }
+                staged?.checkUnchanged()
                 val current = provider.stat(entry.ref)
                 if (current.size != original.size || current.modified != original.modified || current.version != original.version) {
                     throw StorageException(StorageError.CONFLICT, "This file changed while it was open")
@@ -423,8 +434,9 @@ class BrowserFiles internal constructor(
                     verifyConversionLength(original, bytes.size.toLong())
                     openImageConversion(bytes, cancel)
                 } else {
-                    val file = stagePhotoForEditor(original).getOrThrow()
-                    staged = file
+                    val input = photoInput(original)
+                    staged = input
+                    val file = input.file
                     verifyConversionLength(original, file.length())
                     openImageConversion(file, cancel)
                 }.also { opened = it; verify() }
@@ -433,7 +445,7 @@ class BrowserFiles internal constructor(
         } finally {
             active.set(false)
             withContext(NonCancellable + Dispatchers.IO) {
-                fun discard() { memory?.fill(0); staged?.delete() }
+                fun discard() { memory?.fill(0); staged?.close() }
                 val source = opened
                 if (source == null) discard() else source.access.withLock { discard() }
             }
@@ -456,11 +468,32 @@ class BrowserFiles internal constructor(
                 val maxPixels = (plan.width * scale).toLong().coerceAtLeast(1) * (plan.height * scale).toLong().coerceAtLeast(1)
                 source.access.withLock {
                     verify()
-                    val preview = if (entry.ref.isVaultEntry) {
-                        val buffer = VaultImageBuffer(tooLarge = "This image is too large to preview in memory")
+                    val vault = entry.ref.isVaultEntry
+                    val job = currentCoroutineContext().job
+                    val spill: (() -> File)? = if (vault) null else ({
+                        // Android encoders write synchronously on this IO thread.
+                        runBlocking(job + source.previewCopies) {
+                            requireTemporaryCopy("This large preview needs local storage while you adjust the image.")
+                        }
+                        cancel()
+                        val directory = File(application.cacheDir, "viewers")
+                        check(directory.isDirectory || directory.mkdirs()) { "Could not open the preview cache" }
+                        File.createTempFile("image-preview-", ".${plan.format.extension}", directory)
+                    })
+                    val preview = PreviewOutput(if (vault) VAULT_MEDIA_BYTES else PREVIEW_MEMORY_BYTES, spill).use { buffer ->
                         try {
                             source.encode(plan, buffer, cancel)
-                            verify()
+                        } catch (error: IOException) {
+                            cancel()
+                            throw buffer.failure ?: error
+                        }
+                        buffer.finish()
+                        verify()
+                        val file = buffer.file
+                        if (file != null) {
+                            ImageConversionPreview(file.length(), openPhotoSource(file, maxPixels)) { file.delete() }
+                                .also { buffer.retainFile() }
+                        } else {
                             val bytes = buffer.toByteArray()
                             var holdsBytes = false
                             try {
@@ -468,18 +501,7 @@ class BrowserFiles internal constructor(
                                 holdsBytes = photo.holdsEncodedBytes
                                 ImageConversionPreview(bytes.size.toLong(), photo)
                             } finally { if (!holdsBytes) bytes.fill(0) }
-                        } finally { buffer.clear() }
-                    } else {
-                        val directory = File(application.cacheDir, "viewers")
-                        check(directory.isDirectory || directory.mkdirs()) { "Could not open the preview cache" }
-                        val file = File.createTempFile("image-preview-", ".${plan.format.extension}", directory)
-                        var kept = false
-                        try {
-                            file.outputStream().buffered().use { source.encode(plan, it, cancel) }
-                            verify()
-                            ImageConversionPreview(file.length(), openPhotoSource(file, maxPixels)) { file.delete() }
-                                .also { kept = true }
-                        } finally { if (!kept) file.delete() }
+                        }
                     }
                     prepared = preview
                     cancel()
@@ -508,8 +530,8 @@ class BrowserFiles internal constructor(
 
     internal suspend fun saveTableConversion(entry: Entry, input: TableConversionFormat, output: TableConversionFormat,
         destination: NodeRef, name: String, confirmed: Boolean): String =
-        saveFileConversion(entry, destination, name, output.mimeType, confirmed, TABLE_CONVERSION_BYTES) { source, target, cancel ->
-            convertTable(source.conversionStream(), input, output, target, cancel)
+        saveStreamConversion(entry, destination, name, output.mimeType, confirmed, TABLE_CONVERSION_BYTES) { source, target, cancel ->
+            convertTable(source, input, output, target, cancel)
         }
 
     internal suspend fun saveAudioConversion(entry: Entry, input: AudioConversionFormat, output: AudioConversionFormat,
@@ -541,8 +563,8 @@ class BrowserFiles internal constructor(
 
     internal suspend fun saveSubtitleConversion(entry: Entry, input: SubtitleConversionFormat, output: SubtitleConversionFormat,
         destination: NodeRef, name: String, confirmed: Boolean): String =
-        saveFileConversion(entry, destination, name, output.mimeType, confirmed, SUBTITLE_CONVERSION_BYTES) { source, target, cancel ->
-            convertSubtitle(source.conversionStream(), input, output, target, cancel)
+        saveStreamConversion(entry, destination, name, output.mimeType, confirmed, SUBTITLE_CONVERSION_BYTES) { source, target, cancel ->
+            convertSubtitle(source, input, output, target, cancel)
         }
 
     internal suspend fun saveJsonFormat(entry: Entry, pretty: Boolean, destination: NodeRef, name: String,
@@ -582,21 +604,42 @@ class BrowserFiles internal constructor(
     private suspend fun saveFileConversion(entry: Entry, destination: NodeRef, name: String, mimeType: String,
         confirmed: Boolean, limit: Long, expectedReplacement: ExpectedReplacement? = null,
         convert: (SeekableByteChannel, OutputStream, () -> Unit) -> Unit): String =
-        queueEditedCopy(entry, destination, name, confirmed, expectedReplacement) { privateVault, enqueue ->
+        queueConversion(entry, destination, name, mimeType, confirmed, expectedReplacement) { target ->
             val cancel = currentCoroutineContext()::ensureActive
-            val write: suspend (OutputStream) -> Unit = { target ->
+            withVerifiedFileChannel(entry, limit) { channel, _, verify ->
+                verify()
+                convert(channel, target, cancel)
+                verify()
+            }
+        }
+
+    private suspend fun saveStreamConversion(entry: Entry, destination: NodeRef, name: String, mimeType: String,
+        confirmed: Boolean, limit: Long, convert: (InputStream, OutputStream, () -> Unit) -> Unit): String =
+        queueConversion(entry, destination, name, mimeType, confirmed, null) { target ->
+            val cancel = currentCoroutineContext()::ensureActive
+            if (entry.ref.isVaultEntry) {
                 withVerifiedFileChannel(entry, limit) { channel, _, verify ->
                     verify()
-                    convert(channel, target, cancel)
+                    convert(channel.conversionStream(), target, cancel)
                     verify()
                 }
+            } else {
+                val network = graph.thumbnails.networkOf(entry.ref) != null
+                graph.providers.provider(entry.ref).withConversionStream(entry.ref, limit, remote = network) {
+                    convert(it, target, cancel)
+                }
             }
+        }
+
+    private suspend fun queueConversion(entry: Entry, destination: NodeRef, name: String, mimeType: String,
+        confirmed: Boolean, expectedReplacement: ExpectedReplacement?, write: suspend (OutputStream) -> Unit): String =
+        queueEditedCopy(entry, destination, name, confirmed, expectedReplacement) { privateVault, enqueue ->
             if (privateVault == null) graph.incoming.withGeneratedFile(name, mimeType, graph.database::pendingSources, enqueue, write)
             else withGeneratedVaultInput(name, mimeType, privateVault, enqueue, write)
         }
 
     internal suspend fun saveEditedPhotos(entries: List<Entry>, destination: NodeRef, names: List<String>,
-        changes: PhotoMetadataChanges, confirmed: Boolean): String = withContext(Dispatchers.IO) {
+        changes: PhotoMetadataChanges, confirmed: Boolean): String = withContext(Dispatchers.IO + TemporaryCopyBatch()) {
         require(entries.isNotEmpty() && entries.size == names.size)
         names.forEach(::validateName)
         val formats = entries.map { requireNotNull(metadataFormat(it)?.takeIf { format -> format.photo != null }) }
@@ -619,7 +662,8 @@ class BrowserFiles internal constructor(
         val encode: suspend (Int, OutputStream) -> Unit = { index, output ->
             val entry = entries[index]
             try {
-                writeMediaMetadata(entry, formats[index], changes, output, currentCoroutineContext()::ensureActive)
+                writeMediaMetadata(entry, formats[index], changes, output, currentCoroutineContext()::ensureActive,
+                    protectedBatch = vaults.isNotEmpty())
             } catch (error: Exception) {
                 cancel()
                 throw IOException("${entry.name}: ${error.message ?: "Metadata could not be saved"}", error)
@@ -730,7 +774,7 @@ class BrowserFiles internal constructor(
     internal suspend fun withPhotoMetadata(entry: Entry,
         use: suspend (Entry, PhotoMetadataDocument, verifySource: suspend () -> Unit, revision: suspend () -> ExpectedReplacement) -> Unit) {
         val format = requireNotNull(metadataFormat(entry)?.photo)
-        withVerifiedFileChannel(entry) { channel, original, verify ->
+        withVerifiedFileChannel(entry, directRemote = true) { channel, original, verify ->
             val cancel = currentCoroutineContext()::ensureActive
             val document = withContext(Dispatchers.IO) {
                 PhotoMetadataDocument.read(format, channel, cancel).also { it.values }
@@ -764,7 +808,8 @@ class BrowserFiles internal constructor(
         expectedReplacement: ExpectedReplacement? = null): String {
         val format = requireNotNull(metadataFormat(entry))
         return saveEditedPhoto(entry, destination, name, format.mimeType, confirmed, expectedReplacement) { output, cancel ->
-            writeMediaMetadata(entry, format, PhotoMetadataChanges(clearAll = true, clearColorProfile = true), output, cancel)
+            writeMediaMetadata(entry, format, PhotoMetadataChanges(clearAll = true, clearColorProfile = true), output, cancel,
+                protectedBatch = destination.isVaultEntry)
         }
     }
 
@@ -779,7 +824,8 @@ class BrowserFiles internal constructor(
         var directory: File? = null
         val vaultUris = mutableListOf<Uri>()
         val vaultChannels = mutableMapOf<Int, MetadataMemoryChannel>()
-        val mounts = entries.filter { it.ref.isVaultEntry }.associate { it.ref.provider to graph.providers.provider(it.ref) }
+        val mounts = entries.filter { it.ref.isVaultEntry }.distinctBy { it.ref.provider }
+            .associateWith { graph.providers.provider(it.ref) }
         val discard = {
             vaultChannels.values.forEach(MetadataMemoryChannel::close)
             vaultUris.forEach(graph.vaultShares::revoke)
@@ -787,18 +833,21 @@ class BrowserFiles internal constructor(
             Unit
         }
         try {
-            return withContext(Dispatchers.IO) {
+            return withContext(Dispatchers.IO + TemporaryCopyBatch()) {
                 val cancel = currentCoroutineContext()::ensureActive
-                if (entries.any { !it.ref.isVaultEntry }) directory = graph.metadataShares.create()
+                if (mounts.isEmpty()) {
+                    requireTemporaryCopy("Cleaned files are kept locally for sharing. Cleanup is scheduled after 24 hours.")
+                    directory = graph.metadataShares.create()
+                }
                 var vaultBytesLeft = VAULT_MEDIA_BYTES
                 val diskStreams = entries.mapIndexed { index, entry ->
                     cancel()
                     val format = formats[index]
                     val exportedEntry = entry.copy(mimeType = format.mimeType)
-                    if (entry.ref.isVaultEntry) {
-                        val buffer = VaultImageBuffer(vaultBytesLeft, "The selected vault files are too large to share in memory")
+                    if (mounts.isNotEmpty()) {
+                        val buffer = VaultImageBuffer(vaultBytesLeft, "The selected files are too large to share in memory")
                         val bytes = try {
-                            writeMediaMetadata(entry, format, photoChanges, buffer, cancel)
+                            writeMediaMetadata(entry, format, photoChanges, buffer, cancel, protectedBatch = true)
                             cancel()
                             buffer.toByteArray()
                         } finally { buffer.clear() }
@@ -817,8 +866,7 @@ class BrowserFiles internal constructor(
                     stream ?: run {
                         cancel()
                         val exportedEntry = entries[index].copy(mimeType = formats[index].mimeType)
-                        val uri = graph.vaultShares.createPrepared(exportedEntry, vaultChannels.getValue(index),
-                            mounts.getValue(exportedEntry.ref.provider))
+                        val uri = graph.vaultShares.createPrepared(exportedEntry, vaultChannels.getValue(index), mounts)
                         vaultUris += uri
                         vaultChannels.remove(index)
                         ShareStream(exportedEntry, uri)
@@ -834,8 +882,8 @@ class BrowserFiles internal constructor(
     }
 
     private suspend fun writeMediaMetadata(entry: Entry, format: MediaMetadataFormat, photoChanges: PhotoMetadataChanges?,
-        output: OutputStream, cancel: () -> Unit) {
-        withVerifiedFileChannel(entry) { source, _, verify ->
+        output: OutputStream, cancel: () -> Unit, protectedBatch: Boolean = false) {
+        withVerifiedFileChannel(entry, directRemote = true, protectedBatch = protectedBatch) { source, _, verify ->
             verify()
             val photo = format.photo
             if (photo != null) {
@@ -847,8 +895,8 @@ class BrowserFiles internal constructor(
         }
     }
 
-    private suspend fun <T> withVerifiedFileChannel(entry: Entry, limit: Long? = null,
-        use: suspend (SeekableByteChannel, Entry, verify: suspend () -> Unit) -> T): T {
+    private suspend fun <T> withVerifiedFileChannel(entry: Entry, limit: Long? = null, directRemote: Boolean = false,
+        protectedBatch: Boolean = false, use: suspend (SeekableByteChannel, Entry, verify: suspend () -> Unit) -> T): T {
         val provider = graph.providers.provider(entry.ref)
         val context = currentCoroutineContext()
         val stageLimit = limit ?: MEDIA_STAGE_BYTES
@@ -860,18 +908,32 @@ class BrowserFiles internal constructor(
                 require(!current.directory && Capability.READ in current.capabilities) { "Choose a readable file" }
                 require(limit == null || current.size?.let { it <= limit } != false) { "This file is too large to prepare" }
                 val remote = graph.thumbnails.networkOf(entry.ref) != null
-                val budget = if (remote) ReadBudget(stageLimit + 1, context::ensureActive) else null
+                val budget = when {
+                    !remote -> null
+                    directRemote && !entry.ref.isVaultEntry -> ReadBudget.wholeFile(stageLimit + 1, context::ensureActive)
+                    else -> ReadBudget(stageLimit + 1, context::ensureActive)
+                }
                 channel = when {
                     budget == null -> provider.openChannel(entry.ref)
                     entry.ref.isVaultEntry -> (provider as? BudgetedReads)?.openChannel(entry.ref, budget)
-                    else -> null
+                    !directRemote -> null
+                    current.size?.let { it in 1..MEDIA_MEMORY_BYTES } == true ->
+                        MetadataMemoryChannel(readBytes(current, MEDIA_MEMORY_BYTES, budgetNetwork = true).getOrThrow())
+                    // JPEG validation, hashing and export can each read the full source.
+                    !protectedBatch && metadataFormat(current)?.photo == PhotoMetadataFormat.JPEG &&
+                        current.size?.let { it > MEDIA_MEMORY_BYTES && it <= Int.MAX_VALUE &&
+                            it < application.cacheDir.usableSpace / 2 } == true &&
+                        graph.temporaryCopies.allowsOptionalCopy() -> null
+                    else -> (provider as? BudgetedReads)?.openChannel(entry.ref, budget)?.bufferedForNetworkReads(budget)
                 }
-                if (channel == null && entry.ref.isVaultEntry) {
+                if (channel == null && (entry.ref.isVaultEntry || protectedBatch)) {
                     channel = MetadataMemoryChannel(readBytes(current, minOf(stageLimit, VAULT_MEDIA_BYTES.toLong()),
                         budgetNetwork = true).getOrThrow())
                 } else if (channel == null) {
                     val copy = ViewerFiles.stage(application.cacheDir, provider, current, stageLimit,
-                        "This file is too large to prepare", budget).getOrThrow()
+                        "This file is too large to prepare", budget) {
+                        requireTemporaryCopy("This file needs a seekable local copy while Luna reads it.")
+                    }.getOrThrow()
                     staged = copy
                     channel = Files.newByteChannel(copy.toPath())
                 }
@@ -972,17 +1034,26 @@ class BrowserFiles internal constructor(
         return (provider as? ContentAddressable)?.contentUri(ref)
     }
 
-    /** The viewer owns this temporary file and deletes it when it closes. */
-    suspend fun stageForViewer(entry: Entry, limit: Long, tooLarge: String = ViewerFiles.TOO_LARGE): Result<File> =
-        ViewerFiles.stage(application.cacheDir, graph.providers.provider(entry.ref), entry, limit, tooLarge)
+    internal suspend fun requireTemporaryCopy(purpose: String) = graph.temporaryCopies.requireCopy(purpose)
 
-    internal suspend fun stagePhotoForEditor(entry: Entry): Result<File> {
-        val limit = 1024L * 1024 * 1024
+    internal suspend fun viewerInput(entry: Entry, limit: Long,
+        tooLarge: String = ViewerFiles.TOO_LARGE): Result<ViewerInput> {
+        val provider = graph.providers.provider(entry.ref)
+        val direct = withContext(Dispatchers.IO) { ViewerInput.direct(provider, entry, limit, tooLarge) }
+        if (direct != null) return Result.success(direct)
+        return stageForViewer(entry, limit, tooLarge).map(ViewerInput::owned)
+    }
+
+    suspend fun stageForViewer(entry: Entry, limit: Long, tooLarge: String = ViewerFiles.TOO_LARGE): Result<File> {
         val context = currentCoroutineContext()
         val budget = if (graph.thumbnails.networkOf(entry.ref) != null) ReadBudget(limit + 1) { context.ensureActive() } else null
-        return ViewerFiles.stage(application.cacheDir, graph.providers.provider(entry.ref), entry, limit,
-            "This photo is too large to open", budget)
+        return ViewerFiles.stage(application.cacheDir, graph.providers.provider(entry.ref), entry, limit, tooLarge, budget) {
+            requireTemporaryCopy("The viewer needs a local copy until you close the file.")
+        }
     }
+
+    internal suspend fun photoInput(entry: Entry): ViewerInput =
+        viewerInput(entry, 1024L * 1024 * 1024, "This photo is too large to open").getOrThrow()
 
     internal suspend fun withPsdDocument(entry: Entry,
         use: suspend (PsdDocument, prepareComposite: suspend () -> Unit, verifyUnchanged: suspend () -> Unit,
@@ -1038,7 +1109,9 @@ class BrowserFiles internal constructor(
                     }
                 }
                 if (channel == null && !vault) {
-                    val copy = ViewerFiles.stage(application.cacheDir, provider, entry, limit, tooLarge, budget).getOrThrow()
+                    val copy = ViewerFiles.stage(application.cacheDir, provider, entry, limit, tooLarge, budget) {
+                        requireTemporaryCopy("The layer viewer needs a working copy until you close this document.")
+                    }.getOrThrow()
                     staged = copy
                     verifyUnchanged()
                     openedEntry = null
@@ -1074,7 +1147,7 @@ class BrowserFiles internal constructor(
                     PsdDocument.read(bytes, checkCancelled)
                 }
             }
-            if (!entry.ref.isVaultEntry) {
+            if (!entry.ref.isVaultEntry && graph.temporaryCopies.allowsOptionalCopy()) {
                 preparation = async(Dispatchers.IO, start = CoroutineStart.LAZY) {
                     var scratch: File? = null
                     var candidate: SeekableByteChannel? = null
@@ -1129,7 +1202,7 @@ class BrowserFiles internal constructor(
     }
 
     /** Null where this storage only streams [entry]. The caller closes the channel. */
-    suspend fun openChannel(entry: Entry): SeekableByteChannel? = graph.providers.provider(entry.ref).openChannel(entry.ref)
+    suspend fun openChannel(entry: Entry): SeekableByteChannel? = graph.providers.provider(entry.ref).openViewerChannel(entry.ref)
 
     internal suspend fun vaultPdf(entry: Entry) = ViewerFiles.vaultPdf(graph.providers.provider(entry.ref), entry)
 
@@ -1156,6 +1229,7 @@ class BrowserFiles internal constructor(
                 val limit = if (entry.ref.isVaultEntry) PDF_EDIT_MEMORY_LIMIT else PDF_EDIT_FILE_LIMIT
                 val cancel = currentCoroutineContext()::ensureActive
                 val budget = if (graph.thumbnails.networkOf(entry.ref) != null) ReadBudget(limit + 1, cancel) else null
+                if (!entry.ref.isVaultEntry) requireTemporaryCopy("The PDF editor needs a working copy while editing.")
                 PdfEditSource.stage(application.cacheDir, graph.providers.provider(entry.ref), entry.ref, budget).also { staged = it }
             }
             return use(ready)
@@ -1413,7 +1487,9 @@ class BrowserFiles internal constructor(
 
 internal data class JsonEditTarget(val entry: Entry, val destination: NodeRef, val revision: ExpectedReplacement)
 
+private const val PREVIEW_MEMORY_BYTES = 8 * 1024 * 1024
 private const val VAULT_MEDIA_BYTES = 64 * 1024 * 1024
+private const val MEDIA_MEMORY_BYTES = 16L * 1024 * 1024
 private const val MEDIA_STAGE_BYTES = 16L * 1024 * 1024 * 1024
 private const val TABLE_CONVERSION_BYTES = 256L * 1024 * 1024
 private const val AUDIO_CONVERSION_BYTES = 4L * 1024 * 1024 * 1024

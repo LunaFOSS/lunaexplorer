@@ -310,6 +310,7 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
         scope.launch {
             var cached: File? = null
             try {
+                viewModel.files.requireTemporaryCopy("The player keeps a local copy of this subtitle file during playback.")
                 withContext(Dispatchers.IO) { cached = read(current.subtitleDirectory) }
                 if (current !== playback) return@launch
                 check(current.addSubtitle(requireNotNull(cached), name)) { "This subtitle file could not be loaded" }
@@ -800,7 +801,8 @@ internal fun RichMediaViewer(entry: Entry, viewModel: BrowserViewModel, onDismis
                             Text("Subtitle files in this folder", Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleSmall)
                             nearby.forEach { subtitle ->
                                 TextButton(onClick = {
-                                    if (subtitle.ref.isVaultEntry) {
+                                    if (subtitle.ref.isVaultEntry || (subtitle.ref.provider == entry.ref.provider &&
+                                            (subtitle.size ?: -1L) in 1..MAX_SUBTITLE_BYTES)) {
                                         trackMessage = if (player.addSubtitle(subtitle)) "Loaded ${subtitle.name}" else "This subtitle file could not be loaded"
                                     } else loadSubtitle(subtitle.name) { directory ->
                                         viewModel.files.readBytes(subtitle, MAX_SUBTITLE_BYTES).getOrThrow().inputStream()

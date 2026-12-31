@@ -87,6 +87,7 @@ internal class PhotoSource internal constructor(
     private val originalRegion: ((PhotoEdits, Rect, Int, () -> Unit) -> Bitmap?)? = null,
     private val releaseRegions: (() -> Unit)? = null,
     val holdsEncodedBytes: Boolean = false,
+    private val retainOriginal: (() -> Unit)? = null,
 ) : Closeable {
     val reduced: Boolean get() = preview.width != size.width || preview.height != size.height
 
@@ -122,6 +123,8 @@ internal class PhotoSource internal constructor(
     }
 
     override fun close() { releaseRegions?.invoke() }
+
+    fun prepareOverwrite() { retainOriginal?.invoke() }
 
     fun exportSize(edits: PhotoEdits, format: PhotoFormat): Size {
         val source = if (streamsFullResolution(format)) size else Size(preview.width, preview.height)
@@ -212,10 +215,9 @@ private fun openPhotoSource(maxPixels: Long, file: File? = null, bytes: ByteArra
     val detail = if (canReadRegions && (file != null || retained != null)) {
         PhotoRegionDetail(file, retained, rawSize, orientation)
     } else null
-    val writePng: ((PhotoEdits, OutputStream, () -> Unit) -> Unit)? = if (file != null && jpegOrNonInterlacedPng) {
-        { edits, output, checkCancelled -> writeRegionPhoto(file, rawSize, orientation, edits, output, checkCancelled) }
-    } else null
-    return PhotoSource(preview, size, writePng, detail?.let { it::read }, detail?.let { it::close }, retained != null)
+    val fullPng = detail?.takeIf { file != null && jpegOrNonInterlacedPng }
+    return PhotoSource(preview, size, fullPng?.let { it::writePng }, detail?.let { it::read },
+        detail?.let { it::close }, retained != null, detail?.takeIf { file != null }?.let { it::retainOriginal })
 }
 
 private val otherRegionFormats = setOf("image/webp", "image/heic", "image/heif", "image/avif")
@@ -302,7 +304,24 @@ internal fun photoDrawingTransform(size: Size, edits: PhotoEdits): Matrix {
 private class PhotoRegionDetail(private val file: File?, private val bytes: ByteArray?, private val rawSize: Size,
     private val orientation: PhotoOrientation) : Closeable {
     private var opened: OpenPhotoRegions? = null
+    private var retained = false
     private var unavailable = false
+    private var closed = false
+
+    // After publication the path names the edited image, but undo and export still use the old pixels.
+    @Synchronized
+    fun retainOriginal() {
+        check(!closed)
+        if (opened == null) opened = openPhotoRegions(rawSize, file, bytes)
+        retained = true
+    }
+
+    @Synchronized
+    fun writePng(edits: PhotoEdits, output: OutputStream, checkCancelled: () -> Unit) {
+        check(!closed)
+        if (retained) writeRegionPhoto(checkNotNull(opened), rawSize, orientation, edits, output, checkCancelled)
+        else openPhotoRegions(rawSize, file).use { writeRegionPhoto(it, rawSize, orientation, edits, output, checkCancelled) }
+    }
 
     @Synchronized
     fun read(edits: PhotoEdits, region: Rect, sample: Int, checkCancelled: () -> Unit): Bitmap? {
@@ -315,8 +334,10 @@ private class PhotoRegionDetail(private val file: File?, private val bytes: Byte
             current.render(matrix, region, sample, edits.paint())
         } catch (_: IOException) {
             checkCancelled()
-            opened?.close()
-            opened = null
+            if (!retained) {
+                opened?.close()
+                opened = null
+            }
             unavailable = true
             null
         }
@@ -324,6 +345,7 @@ private class PhotoRegionDetail(private val file: File?, private val bytes: Byte
 
     @Synchronized
     override fun close() {
+        closed = true
         unavailable = true
         try { opened?.close() } finally {
             opened = null
@@ -404,8 +426,8 @@ private fun drawPhotoWindow(bitmap: Bitmap, transform: Matrix, region: Rect, pix
     }
 }
 
-private fun writeRegionPhoto(file: File, rawSize: Size, orientation: PhotoOrientation, edits: PhotoEdits,
-    output: OutputStream, checkCancelled: () -> Unit) = openPhotoRegions(rawSize, file).use { decoder ->
+private fun writeRegionPhoto(decoder: OpenPhotoRegions, rawSize: Size, orientation: PhotoOrientation, edits: PhotoEdits,
+    output: OutputStream, checkCancelled: () -> Unit) {
     val editedSize = editSize(rawSize, orientation.turns + edits.turns)
     val orientedSource = editSize(rawSize, orientation.turns)
     val bounds = edits.crop.bounds(editedSize)

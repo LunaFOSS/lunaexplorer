@@ -31,6 +31,7 @@ import com.lunaexplorer.app.model.PdfDirection
 import com.lunaexplorer.app.model.PdfPageLayout
 import com.lunaexplorer.app.storage.DocumentResourceResult
 import com.lunaexplorer.app.storage.ReadingDocument
+import com.lunaexplorer.app.storage.ReadingPackage
 import com.lunaexplorer.core.RichTextFormat
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -228,24 +229,22 @@ class ReadingLayoutInstrumentedTest {
         }
     }
 
-    @Test fun wordShowsItsTableTextAndEmbeddedImageAndDeletesItsReadingPackage() {
+    @Test fun wordShowsItsTableTextAndEmbeddedImageFromMemory() {
         val word = """<w:document xmlns:w="urn:w" xmlns:a="urn:a" xmlns:r="urn:r"><w:body>
             <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell text</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
             <w:p><w:r><w:drawing><a:blip r:embed="pic"/></w:drawing></w:r></w:p></w:body></w:document>"""
-        var generated: File? = null
         archive("docx", mapOf(
             "word/document.xml" to word.toByteArray(),
             "word/_rels/document.xml.rels" to """<Relationships><Relationship Id="pic" Target="media/picture.png"/></Relationships>""".toByteArray(),
             "word/media/picture.png" to picture(),
         )) { book ->
-            generated = book.readingPackage {}
+            assertTrue(book.readingPackage {} is ReadingPackage.InMemory)
             ReadingLayout.open(book, 0, 360, 640, 100) {}.use { layout ->
                 val frame = layout.readPage(0, 360)
                 assertTrue(frame.text.contains("Cell text"))
                 assertTrue(frame.bitmap.containsColor(0xfff80c14.toInt()))
             }
         }
-        assertFalse(generated!!.exists())
     }
 
     @Test fun scrollAndDragSelectTextAcrossTwoRenderedPages() {

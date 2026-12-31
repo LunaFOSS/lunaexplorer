@@ -11,6 +11,8 @@ import androidx.media3.common.text.Cue
 import androidx.media3.common.util.Size
 import androidx.media3.datasource.ByteArrayDataSource
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.FileDataSource
 import androidx.media3.extractor.text.CuesWithTiming
 import com.lunaexplorer.app.model.SubtitleAppearance
 import com.lunaexplorer.app.model.SubtitlePosition
@@ -78,6 +80,25 @@ class VideoClipSubtitlesTest {
         assertEquals("Caption", text.toString())
         assertTrue(text is android.text.Spanned)
         assertTrue(subtitles.cuesAt(2_500_000).isEmpty())
+    }
+
+    @Test fun `direct neighboring subtitles burn in without opening the video or a local copy`() = runBlocking {
+        val uri = Uri.parse("luna-subtitle://playback/opaque-id")
+        val data = "1\n00:00:01,000 --> 00:00:03,000\nDirect\n\n".encodeToByteArray()
+        val source = PlaybackSource(Uri.parse("luna-media://playback/video.mp4"), DataSource.Factory {
+            val stream = ByteArrayDataSource(data)
+            object : DataSource by stream {
+                override fun open(dataSpec: DataSpec): Long {
+                    assertEquals(uri, dataSpec.uri)
+                    return stream.open(dataSpec)
+                }
+            }
+        })
+        val subtitle = VideoClipSubtitle(identity("opaque-id"), externalUri = uri, externalMimeType = MimeTypes.APPLICATION_SUBRIP)
+        val timeline = readVideoClipSubtitles(source, subtitle, 500, 3500, 250)
+        assertTrue(timeline.cuesAt(749_999).isEmpty())
+        assertEquals("Direct", timeline.cuesAt(750_000).single().text.toString())
+        assertTrue(timeline.cuesAt(2_750_000).isEmpty())
     }
 
     @Test fun `embedded export uses only the selected track and shifts its timestamps`() = runBlocking {
@@ -279,8 +300,7 @@ class VideoClipSubtitlesTest {
         CuesWithTiming(listOf(Cue.Builder().setText(text).build()), startUs, durationUs)
 
     private fun identity(id: String) = MediaTrackIdentity(id, null, null, null, 0)
-    private fun unusedSource() = PlaybackSource(Uri.parse("luna-media://playback/unused"),
-        DataSource.Factory { error("External subtitles must not read the video") })
+    private fun unusedSource() = PlaybackSource(Uri.parse("luna-media://playback/unused"), FileDataSource.Factory())
     private fun pixels(bitmap: Bitmap) = IntArray(bitmap.width * bitmap.height).also {
         bitmap.getPixels(it, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
     }

@@ -352,6 +352,7 @@ open class MainActivity : FragmentActivity() {
     private fun shareReport(id: String, vm: BrowserViewModel) {
         lifecycleScope.launch {
             try {
+                graph.temporaryCopies.requireCopy("Luna needs a local copy of the report to share with another app.")
                 val report = withContext(Dispatchers.IO) {
                     val directory = File(cacheDir, "reports").apply { mkdirs() }
                     directory.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 86_400_000L }?.forEach { it.delete() }
