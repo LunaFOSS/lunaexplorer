@@ -129,7 +129,7 @@ dependencies {
     implementation("androidx.media3:media3-session:1.11.2")
     implementation("androidx.media3:media3-transformer:1.11.2")
     implementation("androidx.media3:media3-effect:1.11.2")
-    implementation("dev.snipme:highlights:1.1.0")
+    implementation("dev.snipme:highlights:1.2.0")
     testImplementation("junit:junit:4.13.2")
     // Archive fixtures with non-UTF-8 filename encodings and Unicode extra fields.
     testImplementation("org.apache.commons:commons-compress:1.28.0")
