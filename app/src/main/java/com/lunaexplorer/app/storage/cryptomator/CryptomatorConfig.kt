@@ -3,6 +3,7 @@ package com.lunaexplorer.app.storage.cryptomator
 import com.lunaexplorer.core.StorageError
 import com.lunaexplorer.core.StorageException
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -22,8 +23,8 @@ import org.cryptomator.cryptolib.api.Cryptor
 import org.cryptomator.cryptolib.api.CryptorProvider
 import org.cryptomator.cryptolib.api.InvalidPassphraseException
 import org.cryptomator.cryptolib.api.Masterkey
-import org.cryptomator.cryptolib.common.MasterkeyFile
 import org.cryptomator.cryptolib.common.MasterkeyFileAccess
+import org.cryptomator.cryptolib.common.MasterkeyFileValidator
 
 internal const val VAULT_FILE = "vault.cryptomator"
 internal const val KEY_FILE = "masterkey.cryptomator"
@@ -90,12 +91,14 @@ internal class CryptomatorConfig(
                 }
                 val token = store.metadata(VAULT_FILE, CONFIG_LIMIT)
                 val wrapped = store.metadata(KEY_FILE, CONFIG_LIMIT)
-                val parameters = wrapped.inputStream().reader(Charsets.UTF_8).use(MasterkeyFile::read)
-                val cost = parameters.scryptCostParam
-                val r = parameters.scryptBlockSize
-                // The unauthenticated key file chooses scrypt's memory allocation.
-                if (cost < 2 || (cost and (cost - 1)) != 0 || r <= 0 || cost.toLong() * r > 1_048_576) unsupportedVault()
-                return keyfile.load(wrapped.inputStream(), passphrase).use { verified(it, token, wrapped, rng) }
+                return keyfile.load(wrapped.inputStream(), passphrase) { parameters ->
+                    val cost = parameters.scryptCostParam
+                    // The unauthenticated key file chooses scrypt's memory allocation.
+                    val r = parameters.scryptBlockSize
+                    if (cost < 2 || (cost and (cost - 1)) != 0 || r <= 0 || cost.toLong() * r > 1_048_576) unsupportedVault()
+                    try { MasterkeyFileValidator.DEFAULT.validate(parameters) }
+                    catch (_: IOException) { unsupportedVault() }
+                }.use { verified(it, token, wrapped, rng) }
             } catch (_: InvalidPassphraseException) {
                 throw StorageException(StorageError.AUTH, "Cannot unlock vault")
             } catch (_: IllegalArgumentException) {

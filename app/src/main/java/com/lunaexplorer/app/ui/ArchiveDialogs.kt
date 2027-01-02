@@ -12,6 +12,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -25,6 +27,8 @@ import com.lunaexplorer.core.ArchiveFormat
 import com.lunaexplorer.core.archiveFormatOf
 import com.lunaexplorer.core.ArchiveOptions
 import com.lunaexplorer.core.CompressionPreset
+import com.lunaexplorer.core.compressionLevel
+import kotlin.math.roundToInt
 import com.lunaexplorer.core.Capability
 import com.lunaexplorer.core.Entry
 import com.lunaexplorer.core.isVaultEntry
@@ -42,7 +46,9 @@ fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, verifyByDefault: 
     }
     var name by rememberSaveable(suggested) { mutableStateOf(suggested) }
     var format by rememberSaveable { mutableStateOf(ArchiveFormat.ZIP) }
-    var level by rememberSaveable { mutableIntStateOf(CompressionPreset.NORMAL.level) }
+    var requestedLevel by rememberSaveable { mutableIntStateOf(CompressionPreset.NORMAL.level) }
+    val level = format.compressionLevel(requestedLevel)
+    val levels = remember(format) { (0..9).map(format::compressionLevel).distinct() }
     var comment by rememberSaveable { mutableStateOf("") }
     var encryption by rememberSaveable { mutableStateOf(ZipEncryption.NONE) }
     var password by remember { mutableStateOf("") }
@@ -88,16 +94,16 @@ fun ArchiveDialog(entries: List<Entry>, onDismiss: () -> Unit, verifyByDefault: 
                         color = MaterialTheme.colorScheme.primary)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CompressionPreset.entries.forEach { option ->
-                            FilterChip(selected = level == option.level, onClick = { level = option.level },
+                            FilterChip(selected = level == format.compressionLevel(option.level), onClick = { requestedLevel = option.level },
                                 label = { Text(option.label) })
                         }
                     }
                     Slider(
-                        value = level.toFloat(),
-                        onValueChange = { level = it.toInt() },
-                        valueRange = 0f..9f,
-                        steps = 8,
-                        modifier = Modifier.fillMaxWidth(),
+                        value = levels.indexOf(level).toFloat(),
+                        onValueChange = { requestedLevel = levels[it.roundToInt()] },
+                        valueRange = 0f..levels.lastIndex.toFloat(),
+                        steps = levels.size - 2,
+                        modifier = Modifier.fillMaxWidth().semantics { stateDescription = level.toString() },
                     )
                 }
 

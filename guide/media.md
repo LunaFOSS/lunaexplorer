@@ -145,6 +145,7 @@ Use Home or switch apps to continue playback outside Luna. Back or **Close** exi
 
 - For audio, **Background play** starts enabled. Change it in the player or **Settings → Audio player**.
 - For video, **Settings → Video player → Default exit behavior** offers **Picture in picture** (the default), **Background play** for just the sound or **Off**. The player also has separate picture-in-picture and headphone buttons for the current session.
+- On Android 17 and later, enabling background playback can show the playback notification while the viewer is still open.
 - Under **Settings → Advanced → Playback**, you can allow background playback and picture in picture independently while [app lock](settings.md#app-lock) is active. Both start enabled. Picture in picture also requires Android support and permission. It is unavailable for videos in vaults. Locking a vault stops its playback.
 
 ### Subtitles

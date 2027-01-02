@@ -528,14 +528,18 @@ class LunaDatabase(private val context: Context, databaseName: String = "luna.db
             buildSet { while (cursor.moveToNext()) decodeRequest(cursor.getString(0), cursor.getString(1))?.let { addAll(it.sources) } }
         }
     }
-    /** Call only while holding the queue's execution mutex: every RUNNING row is then stale. */
-    suspend fun recoverInterrupted() = io {
-        val interrupted = readableDatabase.rawQuery("SELECT id,payload FROM operations WHERE status='RUNNING'", null).use { cursor ->
+    // Under the execution lock, only the live Android transfer job can own a running row.
+    suspend fun recoverInterrupted(activeTransfer: String? = null) = io {
+        val stale = "status='RUNNING'" + if (activeTransfer == null) "" else " AND id<>?"
+        val excluding = listOfNotNull(activeTransfer).toTypedArray()
+        val interrupted = readableDatabase.rawQuery("SELECT id,payload FROM operations WHERE $stale", excluding).use { cursor ->
             buildList { while (cursor.moveToNext()) decodeRequest(cursor.getString(0), cursor.getString(1))?.let { add(it) } }
         }
         interruptMissingVaultRequests()
-        writableDatabase.execSQL("UPDATE operations SET status='INTERRUPTED',detail=? WHERE status='RUNNING' AND (payload LIKE ? OR payload LIKE ?)", arrayOf(INTERRUPTED_OVERWRITE, "${VAULT_JOB}overwrite/%", "%\"overwriteSource\":true%"))
-        writableDatabase.execSQL("UPDATE operations SET status='INTERRUPTED',detail=? WHERE status='RUNNING'", arrayOf(INTERRUPTED_RUNNING))
+        writableDatabase.execSQL("UPDATE operations SET status='INTERRUPTED',detail=? WHERE $stale AND (payload LIKE ? OR payload LIKE ?)",
+            arrayOf(INTERRUPTED_OVERWRITE, *excluding, "${VAULT_JOB}overwrite/%", "%\"overwriteSource\":true%"))
+        writableDatabase.execSQL("UPDATE operations SET status='INTERRUPTED',detail=? WHERE $stale",
+            arrayOf(INTERRUPTED_RUNNING, *excluding))
         publish()
         interrupted
     }

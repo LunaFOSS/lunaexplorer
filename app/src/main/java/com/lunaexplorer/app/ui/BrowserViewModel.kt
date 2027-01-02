@@ -150,7 +150,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
         val entry = version.entry
         val request = OperationRequest(type = OperationType.COPY, sources = listOf(entry.ref), destination = destination,
             name = name, expectedSources = listOf(ExpectedOperationSource(entry)), vaultConfirmed = confirmed)
-        graph.queue.enqueue(request, "Download $name")
+        graph.queue.enqueue(request, "Download $name", userInitiated = true)
         return request.id
     }
 
@@ -2016,7 +2016,7 @@ class BrowserViewModel(application: Application, private val graph: AppGraph,
             check(drop == null || incomingDrop === drop) { "Drop cancelled" }
             check(vault == null || graph.fileVaults.allowsAccess(vault)) { "Vault locked" }
             try {
-                graph.queue.enqueue(request.copy(sources = staged.map { it.ref }, expectedSources = staged), title)
+                graph.queue.enqueue(request.copy(sources = staged.map { it.ref }, expectedSources = staged), title, userInitiated = true)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {

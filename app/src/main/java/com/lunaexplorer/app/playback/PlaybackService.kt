@@ -8,7 +8,6 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.lunaexplorer.app.R
 
-// The viewer owns the session; this service only exposes it while Luna is off screen.
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class PlaybackService : MediaSessionService() {
 

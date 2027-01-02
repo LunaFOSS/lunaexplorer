@@ -7,9 +7,13 @@ import android.content.ComponentName
 import com.lunaexplorer.app.storage.OpenCandidate
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import com.lunaexplorer.app.storage.Shortcuts
@@ -87,6 +91,22 @@ open class MainActivity : FragmentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         vaultOverview.windowFocusChanged(hasFocus)
+        if (hasFocus) window.decorView.requestApplyInsets()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        window.decorView.requestApplyInsets()
+    }
+
+    @androidx.annotation.RequiresApi(30)
+    private fun useSettledBrowserInsets() {
+        // Rotation can interrupt bar animations and leave Compose waiting for onEnd before applying new insets.
+        findViewById<View>(android.R.id.content).setWindowInsetsAnimationCallback(
+            object : WindowInsetsAnimation.Callback(DISPATCH_MODE_STOP) {
+                override fun onProgress(insets: WindowInsets, runningAnimations: List<WindowInsetsAnimation>) = insets
+            }
+        )
     }
 
     override fun onUserLeaveHint() {
@@ -177,6 +197,7 @@ open class MainActivity : FragmentActivity() {
             }.filterNotNull().collect(screenLock::configure)
         }
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= 30) useSettledBrowserInsets()
         setContent {
             val state by vm.state.collectAsStateWithLifecycle()
             val canAccess = screenLock.canAccess

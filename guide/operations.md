@@ -83,6 +83,8 @@ Even with verification off, Luna compares known sizes with byte counts, checks f
 
 Tap the progress strip, the **Operations** shortcut in the sidebar or a file operation notification. Expand a job to see its progress and details. Watch the batch count as well as the current file. Transfer speed and time remaining describe the current phase. An archive can finish reading files and still need time to write the result.
 
+On Android 14 and later, Luna can start a large network copy or move as a user-initiated transfer. Android can show a separate notification for it. Use **Operations** to cancel just that transfer. Stopping Luna in Android’s task manager can interrupt every operation.
+
 - **Copying folders** counts files as Luna goes. There’s no separate scan just to get a total.
 - **Deleting folders** first counts the items found during a safety scan, then shows the number removed. Each file and folder counts once, including the selected folder. When you delete several folders, the percentage applies to the current one.
 - **Waiting** can mean another operation needs the same location. If you move a folder, a later edit inside it waits. An unrelated transfer can still start. Open the queue to see the reason.
@@ -242,7 +244,7 @@ Use **Extract here** to unpack alongside the archive. For a different location, 
 
 1. In a writable folder, select one or more files or folders. Choose **More → Add to archive**. From a virtual folder, choose a real destination first.
 2. Enter the base name and check the complete filename under it. Luna adds the format extension. Use **Zip** for a collection of files, **Tar** to bundle without compression, or **Tar + gzip** or **Tar + xz** to compress the bundle. Choose **Gzip** or **Xz** by itself for a single file.
-3. For compression, choose **Store**, **Fast**, **Normal** or **Best**, or adjust the level from 0 to 9. Already compressed videos and photos may shrink very little.
+3. For compression, choose **Store**, **Fast**, **Normal** or **Best**, or adjust the level on the slider. ZIP offers 0, 1, 3, 5 and 9. Gzip and xz offer every level from 0 to 9. Already compressed videos and photos may shrink very little.
 4. For ZIP, you can add a comment and choose **None**, **ZipCrypto** or **AES-256** under **Encryption**. For an encrypted ZIP, enter and confirm a password. Check that the receiving app can open the method you chose. ZIP filenames can remain visible without the password.
 5. Review **Verify (SHA-256)** and **Delete files after archiving**, then tap **Create**. To check the result yourself, keep the sources and open the archive before deleting anything.
 

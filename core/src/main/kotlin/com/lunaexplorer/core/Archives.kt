@@ -124,6 +124,12 @@ enum class CompressionPreset(val label: String, val level: Int) {
     BEST("Best", 9),
 }
 
+private fun zipLevel(requested: Int): CompressionLevel =
+    CompressionLevel.entries.minBy { kotlin.math.abs(it.level - requested.coerceIn(1, 9)) }
+
+fun ArchiveFormat.compressionLevel(requested: Int): Int =
+    if (this == ArchiveFormat.ZIP && requested > 0) zipLevel(requested).level else requested.coerceIn(0, 9)
+
 data class ArchiveOptions(
     val format: ArchiveFormat = ArchiveFormat.ZIP,
     /** 0 stores, 1 is fastest, 9 is smallest. */
@@ -520,6 +526,7 @@ class ArchiveEngine(
         val zip = if (encrypting) ZipOutputStream(shielded, options.password.toCharArray())
         else ZipOutputStream(shielded)
         if (options.comment.isNotBlank()) zip.setComment(options.comment)
+        val deflateLevel = zipLevel(options.level)
 
         for (planned in plan) {
             ensureOperationActive()
@@ -529,7 +536,7 @@ class ArchiveEngine(
             val parameters = ZipParameters().apply {
                 fileNameInZip = if (directory) "${planned.path}/" else planned.path
                 compressionMethod = if (options.stored) CompressionMethod.STORE else CompressionMethod.DEFLATE
-                compressionLevel = zipLevel(options.level)
+                compressionLevel = deflateLevel
                 planned.entry.modified?.let { lastModifiedFileTime = it }
                 if (encrypting && !directory) {
                     isEncryptFiles = true
@@ -551,11 +558,6 @@ class ArchiveEngine(
             progress.finished(planned.path, written)
         }
         zip.close()
-    }
-
-    private fun zipLevel(level: Int): CompressionLevel {
-        val levels = CompressionLevel.entries
-        return levels.firstOrNull { it.level == level.coerceIn(0, 9) } ?: levels.first { it.level == 6 }
     }
 
     private suspend fun writeTar(

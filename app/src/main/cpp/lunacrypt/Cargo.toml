@@ -11,19 +11,19 @@ crate-type = ["staticlib"]
 
 [dependencies]
 focaccia = "=2.0.0"
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 libc = "0.2.192"
-lunacrypt = { git = "https://github.com/LunaFOSS/lunacrypt", rev = "1fa2498498b312a60faa4865b3aeccf0e93ea1c4", default-features = false }
+lunacrypt = { git = "https://github.com/LunaFOSS/lunacrypt", rev = "dc87cc9b25ea76b3355afb281ecc455efdc1c2f0", default-features = false }
 lunalockbox = { git = "https://github.com/LunaFOSS/lunalockbox", rev = "7ddc5b1051da0f2e0cf73890d09b345cb515c3a6", default-features = false, features = ["local"] }
 rustix = { version = "1.1.7", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.11.0"
+sha2 = "0.11.3"
 unicode-normalization = "=0.1.24"
 zeroize = { version = "1.9.2", features = ["derive"] }
 
 [target.'cfg(all(target_os = "android", target_pointer_width = "64"))'.dependencies]
-nix = { version = "0.31.4", default-features = false, features = ["fs"] }
+nix = { version = "0.32.0", default-features = false, features = ["fs"] }
 
 [profile.release]
 overflow-checks = true

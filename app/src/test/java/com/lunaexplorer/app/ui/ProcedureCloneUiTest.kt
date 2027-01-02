@@ -41,7 +41,7 @@ class ProcedureCloneUiTest : RobolectricBrowserUiTest() {
         openSettingsPage("Stored procedures")
         clickDescription("Edit Clone actions")
         clickDescription("Clone step 2")
-        compose.onNodeWithText("Step 3").assertExists()
+        awaitText("Step 3")
         val replacement = File(fixture.directory, "gamma.txt")
         replace("Source 2", replacement.absolutePath)
         click("Step options")

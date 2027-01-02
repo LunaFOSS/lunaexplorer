@@ -7,7 +7,9 @@ import com.lunaexplorer.core.StorageException
 import com.lunaexplorer.core.StorageFailureDetail.Delete
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.channels.Channels
 import java.util.zip.ZipInputStream
+import org.cryptomator.cryptolib.common.DecryptingReadableByteChannel
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -131,7 +133,7 @@ class CryptomatorVolumeTest {
         readFixture("cryptofs-2.8.0-ctrmac.zip")
     }
 
-    private fun readFixture(resource: String) {
+    private fun unpackFixture(resource: String): File {
         val folder = temp.newFolder()
         ZipInputStream(requireNotNull(javaClass.getResourceAsStream("/cryptomator/$resource"))).use { zip ->
             while (true) {
@@ -142,7 +144,11 @@ class CryptomatorVolumeTest {
                 file.outputStream().use { zip.copyTo(it) }
             }
         }
-        open(folder, password = "interop").use { vault ->
+        return folder
+    }
+
+    private fun readFixture(resource: String) {
+        open(unpackFixture(resource), password = "interop").use { vault ->
             val dir = vault.list(vault.root).single()
             assertEquals("Folder", dir.name)
             val files = vault.list(dir).associate { item ->
@@ -150,6 +156,36 @@ class CryptomatorVolumeTest {
             }
             assertEquals(mapOf("message.txt" to "Hello from Cryptomator.\n",
                 "x".repeat(200) + ".txt" to "Long filename\n"), files)
+        }
+    }
+
+    @Test fun `CryptoFS vaults accept new empty and exact chunk files readable by cryptolib`() {
+        for (resource in listOf("cryptofs-2.8.0.zip", "cryptofs-2.8.0-ctrmac.zip")) {
+            val folder = unpackFixture(resource)
+            val sizes = listOf(0, 32_768, 65_536)
+            fun payload(size: Int) = ByteArray(size) { (it * 31).toByte() }
+            val files = open(folder, password = "interop").use { vault ->
+                sizes.associateWith { size ->
+                    val file = vault.create(vault.root, "new-$size", false).node
+                    vault.write(file).use { it.write(payload(size)) }
+                    File(folder, file.payload)
+                }
+            }
+            LocalCryptomatorStore(folder).use { store ->
+                CryptomatorConfig.load(store, "interop".encodeToByteArray(), false).cryptor.use { cryptor ->
+                    for ((size, file) in files) {
+                        val channel = DecryptingReadableByteChannel(file.inputStream().channel, cryptor, true)
+                        assertArrayEquals(payload(size), Channels.newInputStream(channel).use { it.readBytes() })
+                    }
+                }
+            }
+            open(folder, password = "interop").use { vault ->
+                for (size in sizes) {
+                    val file = requireNotNull(vault.child(vault.root, "new-$size"))
+                    assertEquals(size.toLong(), file.size)
+                    assertArrayEquals(payload(size), vault.read(file).use { it.readBytes() })
+                }
+            }
         }
     }
 
@@ -205,7 +241,12 @@ class CryptomatorVolumeTest {
         assertThrows(StorageException::class.java) { open(folder) }
         jwt.writeText(token)
         val key = File(folder, KEY_FILE)
-        key.writeText(key.readText().replace("32768", "1073741824"))
+        val original = key.readText()
+        for (cost in listOf("262144", "1073741824")) {
+            key.writeText(original.replace("32768", cost))
+            assertEquals(StorageError.UNSUPPORTED, assertThrows(StorageException::class.java) { open(folder) }.reason)
+        }
+        key.writeText(original.replace("32768", "4096").replace("\"scryptBlockSize\": 8", "\"scryptBlockSize\": 128"))
         assertEquals(StorageError.UNSUPPORTED, assertThrows(StorageException::class.java) { open(folder) }.reason)
     }
 

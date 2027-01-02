@@ -32,7 +32,7 @@ import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowContentResolver
 
 @RunWith(RobolectricTestRunner::class)
-@Config(application = LunaApplication::class, sdk = [35])
+@Config(application = LunaApplication::class, sdk = [28, 35])
 class EmojiFontStartupTest {
     @get:Rule val harness = BrowserViewModelHarness().startingWith {
         // Robolectric does not start the manifest provider that owns the process lifecycle.

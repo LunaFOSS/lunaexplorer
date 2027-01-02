@@ -3,6 +3,7 @@ package com.lunaexplorer.app.ui
 import android.content.Context
 import android.graphics.Rect
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.TextureView
@@ -224,6 +225,7 @@ internal class MediaPlayback(
             if (showAlbumArt && events.containsAny(Player.EVENT_MEDIA_METADATA_CHANGED, Player.EVENT_TRACKS_CHANGED)) {
                 artworkData = player.mediaMetadata.artworkData ?: trackArtwork(player.currentTracks)
             }
+            val wasPlaying = playing
             playing = player.playingOrBuffering()
             buffering = player.playbackState == Player.STATE_BUFFERING
             // A remote play re-prepares an errored player, so the viewer must stop showing the error.
@@ -233,7 +235,10 @@ internal class MediaPlayback(
             if (events.contains(Player.EVENT_TRACKS_CHANGED) || events.contains(Player.EVENT_TRACK_SELECTION_PARAMETERS_CHANGED)) {
                 refreshTracks()
             }
-            if (events.contains(Player.EVENT_PLAY_WHEN_READY_CHANGED)) { applyPicture(); applyService() }
+            if (events.contains(Player.EVENT_PLAY_WHEN_READY_CHANGED)) applyPicture()
+            if (wasPlaying != playing || events.containsAny(Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_PLAYER_ERROR)) {
+                applyService()
+            }
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -425,7 +430,7 @@ internal class MediaPlayback(
         val on = wantsBackground && allowed
         if (on == background) return
         if (on) {
-            session = PlaybackSession(appContext, player, subtitleDirectory.name, privateSession, ::canPlay) { pause() }
+            session = PlaybackSession(appContext, player, subtitleDirectory.name, privateSession, ::canPlay) { if (!onScreen) pause() }
                 .also { it.open() }
             player.setWakeMode(C.WAKE_MODE_NETWORK)
         } else {
@@ -444,7 +449,7 @@ internal class MediaPlayback(
         onScreen = visible
         assOverlay.active = visible && subtitlesVisible
         applyPicture()
-        applyService()
+        applyService(visibilityChanged = true)
     }
 
     private fun applyPicture() {
@@ -456,10 +461,11 @@ internal class MediaPlayback(
             .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, !decode).build()
     }
 
-    private fun applyService() {
+    private fun applyService(visibilityChanged: Boolean = false) {
         val open = session ?: return
-        when (serviceAction(open.published, onScreen, player.playWhenReady, failure != null)) {
-            ServiceAction.START -> if (!open.start()) pause()
+        when (serviceAction(open.published, onScreen, player.playingOrBuffering(), Build.VERSION.SDK_INT,
+            continuing = visibilityChanged && open.started)) {
+            ServiceAction.START -> if (!open.start() && !onScreen) pause()
             ServiceAction.STOP -> open.stop()
             ServiceAction.LEAVE -> Unit
         }

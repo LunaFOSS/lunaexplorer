@@ -248,7 +248,9 @@ private fun ColorSlider(label: String, value: Float, colors: List<Color>, maximu
         val number = if (maximum == 360f) "${round(value).toInt()}°" else "${round(value * 100).toInt()}%"
         Text(number, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    Slider(value, onChange, Modifier.semantics { contentDescription = label }, valueRange = 0f..maximum,
+    val slider = remember(maximum) { SliderState(value, trackRange = 0f..maximum) }
+    slider.value = value
+    Slider(slider, onChange, Modifier.semantics { contentDescription = label },
         track = {
             val stops = if (LocalLayoutDirection.current == LayoutDirection.Rtl) colors.asReversed() else colors
             Box(Modifier.fillMaxWidth().height(16.dp)
@@ -288,12 +290,15 @@ private fun ThumbnailSlider(context: ThumbnailContext, value: Int, onChange: (In
             Text(context.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
             Text("$percent%", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleMedium)
         }
+        val slider = remember {
+            SliderState(percent.toFloat(), THUMBNAIL_PERCENT.last - THUMBNAIL_PERCENT.first - 1,
+                THUMBNAIL_PERCENT.first.toFloat()..THUMBNAIL_PERCENT.last.toFloat())
+        }
+        slider.value = percent.toFloat()
         Slider(
-            value = percent.toFloat(),
+            state = slider,
             onValueChange = { percent = it.roundToInt() },
             onValueChangeFinished = { if (percent != value) onChange(percent) },
-            valueRange = THUMBNAIL_PERCENT.first.toFloat()..THUMBNAIL_PERCENT.last.toFloat(),
-            steps = THUMBNAIL_PERCENT.last - THUMBNAIL_PERCENT.first - 1,
             track = { SliderDefaults.Track(sliderState = it, drawTick = { _, _ -> }) },
             modifier = Modifier.fillMaxWidth().semantics {
                 contentDescription = context.label

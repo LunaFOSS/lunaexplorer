@@ -95,6 +95,8 @@ class SmbjConnector : SmbConnector {
         .withEncryptData(options.encrypt || options.requireEncryption)
         .withSigningRequired(options.requireSigning)
         .withDfsEnabled(options.dfs)
+        // SMBJ 0.15 can keep stale listings during concurrent writes (smbj#914).
+        .withDirectoryLeasingEnabled(false)
         .withTimeout(options.timeoutSeconds.toLong(), TimeUnit.SECONDS)
         // No socket read timeout: smbj's reader blocks on the socket even when idle, so one would
         // close idle connections. Requests (withTimeout) and the TCP connect (ProxySocketFactory)

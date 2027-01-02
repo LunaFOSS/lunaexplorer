@@ -39,6 +39,20 @@ class ArchiveEngineTest {
     @Test fun `a gzipped tar round trip preserves a nested tree`() = roundTrip(ArchiveFormat.TAR_GZ)
     @Test fun `a tar xz round trip preserves a nested tree`() = roundTrip(ArchiveFormat.TAR_XZ)
 
+    @Test fun `each ZIP compression slider level produces a readable archive`() = runBlocking {
+        val text = "compress me ".repeat(1000)
+        val item = storage.file(source, "one.txt", text)
+        for (level in 0..9) {
+            val archive = engine.create(listOf(item), destination, "level-$level.zip", ArchiveOptions(level = level))
+                .last().produced!!
+            val into = storage.folder(storage.root, "out-$level")
+            engine.extract(archive, into, null).last()
+            assertEquals(text, storage.text(storage.childRef(into, "one.txt")!!))
+            if (level == 0) assertTrue(storage.stat(archive).size!! >= text.length)
+            else assertTrue(storage.stat(archive).size!! < text.length)
+        }
+    }
+
     @Test fun `an xz single file round trips`() = runBlocking {
         val item = storage.file(source, "one.txt", "compress me ".repeat(200))
         engine.create(listOf(item), destination, "one.xz", ArchiveOptions(ArchiveFormat.XZ)).last()

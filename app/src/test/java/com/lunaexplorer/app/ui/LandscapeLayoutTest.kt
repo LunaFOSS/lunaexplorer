@@ -5,8 +5,10 @@ import android.view.DisplayCutout
 import android.view.View
 import android.view.Window
 import android.view.WindowInsets
+import android.view.WindowInsetsAnimation
 import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
+import androidx.core.view.updateLayoutParams
 import androidx.lifecycle.ViewModelProvider
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.model.Screen
@@ -38,6 +40,121 @@ class LandscapeLayoutTest : RobolectricBrowserUiTest() {
         compose.waitForIdle()
     }
 
+    private fun applyPortraitInsets(sideCutout: Boolean = false) {
+        compose.runOnUiThread {
+            val top = with(compose.density) { 66.dp.roundToPx() }
+            val bottom = with(compose.density) { 48.dp.roundToPx() }
+            val cutout = if (sideCutout) Insets.of(0, 0, top, 0) else Insets.of(0, top, 0, 0)
+            val insets = WindowInsets.Builder()
+                .setDisplayCutout(DisplayCutout.Builder().setSafeInsets(cutout).build())
+                .setInsets(WindowInsets.Type.statusBars(), Insets.of(0, top, 0, 0))
+                .setInsets(WindowInsets.Type.navigationBars(), Insets.of(0, 0, 0, bottom))
+                .build()
+            compose.activity.findViewById<View>(android.R.id.content).dispatchApplyWindowInsets(insets)
+        }
+        compose.waitForIdle()
+    }
+
+    private fun interruptBarChange(started: Boolean) {
+        compose.runOnUiThread {
+            val content = compose.activity.findViewById<View>(android.R.id.content)
+            val animation = WindowInsetsAnimation(WindowInsets.Type.systemBars(), null, 250L)
+            // Rotation can interrupt the animation either before or after onStart, without an onEnd.
+            content.dispatchWindowInsetsAnimationPrepare(animation)
+            if (started) {
+                val bars = with(compose.density) { Insets.of(48.dp.roundToPx(), 24.dp.roundToPx(), 0, 0) }
+                content.dispatchWindowInsetsAnimationStart(animation, WindowInsetsAnimation.Bounds(Insets.NONE, bars))
+            }
+        }
+    }
+
+    @Test @Config(sdk = [35, 37], qualifiers = "w443dp-h986dp-port-xhdpi")
+    fun returningFromLandscapeDuringBarAnimationRestoresAllPortraitEdges() {
+        awaitListing()
+        val window = compose.onRoot().getBoundsInRoot()
+        applyInsets(compose.activity.window, reversed = true)
+        assertTrue(fileList().getBoundsInRoot().left > window.left)
+        interruptBarChange(started = true)
+        applyPortraitInsets()
+        val files = fileList().getBoundsInRoot()
+        assertEquals(window.left, files.left)
+        assertEquals(window.right, files.right)
+        assertEquals(window.bottom - 48.dp, files.bottom)
+        assertTrue(compose.onNodeWithContentDescription("Locations").getBoundsInRoot().top >= 66.dp)
+        assertEquals(files.right, openStorage().right)
+    }
+
+    private fun useSmallGrid() {
+        compose.runOnUiThread {
+            val model = ViewModelProvider(compose.activity)[BrowserViewModel::class.java]
+            model.setPreferences(model.state.value.preferences.copy(view = ViewMode.GRID_SMALL))
+        }
+        compose.onNodeWithContentDescription("Select alpha").assertDoesNotExist()
+    }
+
+    @Test @Config(sdk = [35, 37], qualifiers = "w986dp-h986dp-port-xhdpi")
+    fun turningBackBeforeDismissalRestoresGridAndAllowsFurtherRotation() {
+        fun resizeBrowser(landscape: Boolean) {
+            compose.runOnUiThread {
+                compose.activity.findViewById<View>(android.R.id.content).updateLayoutParams {
+                    with(compose.density) {
+                        width = (if (landscape) 986.dp else 443.dp).roundToPx()
+                        height = (if (landscape) 443.dp else 986.dp).roundToPx()
+                    }
+                }
+            }
+            compose.waitForIdle()
+        }
+
+        awaitListing()
+        resizeBrowser(landscape = false)
+        useSmallGrid()
+        repeat(10) { fixture.directory.resolve("video-$it.txt").createNewFile() }
+        compose.runOnUiThread { ViewModelProvider(compose.activity)[BrowserViewModel::class.java].refresh() }
+        awaitText("video-9.txt")
+        applyPortraitInsets()
+        val portrait = fileList().getBoundsInRoot()
+        assertEquals(986.dp - 48.dp, portrait.bottom)
+        val firstTile = compose.onNodeWithText("alpha")
+        val original = firstTile.getUnclippedBoundsInRoot()
+        assertEquals(portrait.top + 8.dp, original.top)
+        resizeBrowser(landscape = true)
+        applyInsets(compose.activity.window, reversed = true)
+        compose.onNodeWithContentDescription("Locations").assertDoesNotExist()
+        resizeBrowser(landscape = false)
+        applyPortraitInsets(sideCutout = true)
+        assertEquals(portrait.copy(right = portrait.right - 66.dp), fileList().getBoundsInRoot())
+        interruptBarChange(started = false)
+        applyPortraitInsets()
+        assertEquals(portrait, fileList().getBoundsInRoot())
+        assertEquals(original, firstTile.getUnclippedBoundsInRoot())
+        resizeBrowser(landscape = true)
+        applyInsets(compose.activity.window)
+        assertEquals(986.dp - 48.dp, fileList().getBoundsInRoot().right)
+        resizeBrowser(landscape = false)
+        applyPortraitInsets()
+        assertEquals(original, firstTile.getUnclippedBoundsInRoot())
+        compose.onNodeWithContentDescription("Locations").performClick()
+        compose.onNode(hasText("Home") and hasClickAction()).assertIsDisplayed()
+    }
+
+    @Test @Config(qualifiers = "w443dp-h986dp-port-xhdpi")
+    fun browserKeepsClearOfCutoutsWhileSystemBarsAreHidden() {
+        awaitListing()
+        val window = compose.onRoot().getBoundsInRoot()
+        compose.runOnUiThread {
+            val top = with(compose.density) { 66.dp.roundToPx() }
+            val bottom = with(compose.density) { 24.dp.roundToPx() }
+            val insets = WindowInsets.Builder()
+                .setDisplayCutout(DisplayCutout.Builder().setSafeInsets(Insets.of(0, top, 0, bottom)).build())
+                .setInsets(WindowInsets.Type.systemBars(), Insets.NONE)
+                .build()
+            compose.activity.findViewById<View>(android.R.id.content).dispatchApplyWindowInsets(insets)
+        }
+        assertTrue(compose.onNodeWithContentDescription("Locations").getBoundsInRoot().top >= 66.dp)
+        assertEquals(window.bottom - 24.dp, fileList().getBoundsInRoot().bottom)
+    }
+
     private fun openStorage() = compose.run {
         runOnUiThread { ViewModelProvider(activity)[BrowserViewModel::class.java].showScreen(Screen.STORAGE) }
         onNode(hasScrollAction() and hasAnyDescendant(hasText("Duplicate files"))).getBoundsInRoot()
@@ -55,12 +172,9 @@ class LandscapeLayoutTest : RobolectricBrowserUiTest() {
         assertTrue(home.getBoundsInRoot().left >= 66.dp)
         assertTrue(actions.getBoundsInRoot().right <= width - 48.dp)
         assertTrue(fileList().getBoundsInRoot().left <= back.getBoundsInRoot().left)
-        compose.runOnUiThread {
-            val model = ViewModelProvider(compose.activity)[BrowserViewModel::class.java]
-            model.setPreferences(model.state.value.preferences.copy(view = ViewMode.GRID_SMALL))
-        }
-        compose.onNodeWithContentDescription("Select alpha").assertDoesNotExist()
+        useSmallGrid()
         assertEquals(start.value, fileList().getBoundsInRoot().left.value, 1f)
+        interruptBarChange(started = true)
         applyInsets(compose.activity.window, reversed = true)
         assertTrue(home.getBoundsInRoot().left >= 48.dp)
         assertTrue(actions.getBoundsInRoot().right <= width - 66.dp)

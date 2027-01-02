@@ -301,7 +301,7 @@ class LunaDatabaseTest {
         try {
             repeat(100) { index ->
                 db.execSQL("INSERT INTO operations(id,created,payload,title,status) VALUES(?,?,'','Later','SUCCEEDED')",
-                    arrayOf("later-$index", System.currentTimeMillis() + 10_000L + index))
+                    arrayOf<Any>("later-$index", System.currentTimeMillis() + 10_000L + index))
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }

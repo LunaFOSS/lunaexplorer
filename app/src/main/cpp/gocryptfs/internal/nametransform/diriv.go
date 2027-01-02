@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 
+	"golang.org/x/sys/unix"
+
 	"libgocryptfs/v2/internal/cryptocore"
 	"libgocryptfs/v2/internal/syscallcompat"
 )
@@ -45,22 +47,32 @@ var allZeroDirIV = make([]byte, DirIVLen)
 // This function is exported because it is used from fusefrontend, main,
 // and also the automated tests.
 func WriteDirIVAt(dirfd int) error {
-	return WriteExistingDirIVAt(dirfd, DirIVFilename, cryptocore.RandBytes(DirIVLen))
+	return writeMetadataAt(dirfd, DirIVFilename, cryptocore.RandBytes(DirIVLen), dirivPerms, true)
 }
 
 func WriteExistingDirIVAt(dirfd int, name string, iv []byte) error {
-	fd, err := syscallcompat.Openat(dirfd, name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, dirivPerms)
+	// Preserve recovery metadata on a failed rmdir or restoration.
+	return writeMetadataAt(dirfd, name, iv, dirivPerms, false)
+}
+
+func writeMetadataAt(dirfd int, name string, data []byte, mode uint32, cleanup bool) error {
+	fd, err := syscallcompat.Openat(dirfd, name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}
 	f := os.NewFile(uintptr(fd), "")
-	_, err = f.Write(iv)
+	_, err = f.Write(data)
 	if err == nil {
 		err = f.Sync()
 	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
+	var created, current unix.Stat_t
+	identified := cleanup && unix.Fstat(fd, &created) == nil
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
 	}
-	return closeErr
+	if err != nil && identified && syscallcompat.Fstatat(dirfd, name, &current, unix.AT_SYMLINK_NOFOLLOW) == nil &&
+		current.Dev == created.Dev && current.Ino == created.Ino {
+		syscallcompat.Unlinkat(dirfd, name, 0)
+	}
+	return err
 }

@@ -138,9 +138,9 @@ I'm primarily a Python and Rust developer. I'm very new to Kotlin. I'm learning,
 
 ## Build
 
-Use Android Studio compatible with Android Gradle Plugin 9.4.0 or the Android command-line tools. You’ll need the following tools to build the APK.
+Use Android Studio compatible with Android Gradle Plugin 9.5.3 or the Android command-line tools. You’ll need the following tools to build the APK.
 
-- JDK 21 or 25, Android SDK Platform 37.0 (`platforms;android-37.0`) and Build Tools 36.0.0
+- JDK 21 or 25, Android SDK Platform 37.1 (`platforms;android-37.1`) and Build Tools 36.0.0
 - Android NDK 30.0.16248370, CMake 3.22.1 and Go 1.26.0 or newer
 - Rust 1.89 or newer with the four Android targets below
 - GNU Make and a POSIX shell for the audio converter

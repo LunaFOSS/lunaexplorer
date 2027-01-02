@@ -85,6 +85,27 @@ class QueueReconnectTest {
         } finally { database.close(); context.deleteDatabase(name) }
     }
 
+    @Test fun transferRecoveryPreservesOnlyTheLiveClaim() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "recovery-${UUID.randomUUID()}.db"
+        val database = LunaDatabase(context, name)
+        try {
+            val transfer = OperationRequest(type = OperationType.COPY, sources = listOf(NodeRef("test", "source")))
+            val abandoned = transfer.copy(id = "abandoned", type = OperationType.DELETE, overwriteSource = true)
+            for (request in listOf(transfer, abandoned)) {
+                database.enqueue(request, "Copy")
+                assertNotNull(database.claimNext(request.id))
+            }
+            assertEquals(listOf(abandoned.id), database.recoverInterrupted(transfer.id).map { it.id })
+            val rows = database.queue.value.associateBy { it.id }
+            assertEquals("RUNNING", rows.getValue(transfer.id).status)
+            assertEquals("INTERRUPTED", rows.getValue(abandoned.id).status)
+            assertTrue(rows.getValue(abandoned.id).detail.contains("overwrite", ignoreCase = true))
+            assertEquals(listOf(transfer.id), database.recoverInterrupted().map { it.id })
+            assertNull(database.claimNext(transfer.id))
+        } finally { database.close(); context.deleteDatabase(name) }
+    }
+
     @Test fun reopeningActivityPreservesLiveWorkButRecoversAbandonedWork() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val name = "reconnect-${UUID.randomUUID()}.db"

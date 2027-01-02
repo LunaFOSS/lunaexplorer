@@ -7,6 +7,16 @@
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 
+-keep class okhttp3.internal.platform.PlatformInitializer { public <init>(); }
+# LunaApplication silences the Android loggers registered under these class names.
+-keepnames class okhttp3.OkHttpClient
+-keepnames class okhttp3.internal.http2.Http2
+-keepnames class okhttp3.internal.concurrent.TaskRunner
+# Platform diagnostics bypass OkHttp's configured loggers.
+-assumenosideeffects class okhttp3.internal.platform.*Platform {
+    public void log(java.lang.String, int, java.lang.Throwable);
+}
+-keep class com.lunaexplorer.app.work.TransferJobService { public <init>(); }
 -keep class com.lunaexplorer.app.terminal.TerminalService { public <init>(); }
 -keep class com.lunaexplorer.app.RingtonePickerActivity { public <init>(); }
 -keep class com.lunaexplorer.app.work.VaultTimeoutReceiver { public <init>(); }
@@ -74,9 +84,6 @@
 -keep class com.backblaze.b2.client.structures.** { *; }
 -keep class com.backblaze.b2.json.B2Json$* { *; }
 -keepclassmembers enum com.backblaze.b2.** { *; }
-# The body of b2_authorize_account, the one B2Json class outside structures. Without it no
-# account can be authorized.
--keep class com.backblaze.b2.client.B2StorageClientWebifierImpl$Empty { *; }
 
 # Gson reads and writes the Cryptomator key file through its annotated fields.
 -keep class org.cryptomator.cryptolib.common.MasterkeyFile {

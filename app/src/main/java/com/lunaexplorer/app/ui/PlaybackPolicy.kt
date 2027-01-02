@@ -49,19 +49,14 @@ internal fun pipActions(seekable: Boolean, slots: Int): List<PipAction> = when {
     else -> listOf(PipAction.TOGGLE)
 }
 
-internal fun serviceWanted(published: Boolean, onScreen: Boolean, playWhenReady: Boolean, failed: Boolean): Boolean =
-    published && !onScreen && playWhenReady && !failed
-
 internal enum class ServiceAction { START, STOP, LEAVE }
 
-/**
- * A pause off screen leaves the service alone: media3 keeps its notification up, with a Play that
- * prepares again, and drops the foreground itself after its own timeout.
- */
-internal fun serviceAction(published: Boolean, onScreen: Boolean, playWhenReady: Boolean, failed: Boolean): ServiceAction = when {
-    serviceWanted(published, onScreen, playWhenReady, failed) -> ServiceAction.START
-    onScreen -> ServiceAction.STOP
-    else -> ServiceAction.LEAVE
+// Android 17 needs the playback service running before the activity loses visibility.
+internal fun serviceAction(published: Boolean, onScreen: Boolean, playing: Boolean, sdk: Int,
+    continuing: Boolean = false): ServiceAction = when {
+    !published || (onScreen && (sdk < 37 || !playing)) -> ServiceAction.STOP
+    !playing || continuing -> ServiceAction.LEAVE
+    else -> ServiceAction.START
 }
 
 /** Off screen and about to be paused the tracks are left alone, rather than reselected twice. */

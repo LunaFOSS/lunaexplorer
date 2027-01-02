@@ -68,17 +68,19 @@ class B2SdkConnector(
         val transport = B2HttpTransport(account.options.timeoutSeconds, masterUrl)
         // Built directly: B2StorageClientFactory looks the Apache transport up by reflection.
         val webifier = B2StorageClientWebifierImpl(transport, USER_AGENT, masterUrl ?: MASTER_URL, null)
+        val authorizer = B2V4Authorizer(transport, masterUrl ?: MASTER_URL, account, USER_AGENT)
         // uploadPart stores one part at a time, which the SDK takes for a gap in the numbering.
-        val config = B2ClientConfig.builder(account.keyId, account.applicationKey, USER_AGENT)
+        val config = B2ClientConfig.builder(authorizer, USER_AGENT)
             .setPartNumberGapsAllowed(true).build()
         val client = B2StorageClientImpl(webifier, config, Supplier<B2RetryPolicy> { Repeats(backoffSeconds) })
-        val first = try {
+        try {
             client.accountAuthorization
         } catch (error: Exception) {
             runCatching { client.close() }
+            if (error is CancellationException) throw error
             throw failure("authorize ${account.name}", error).also { report("authorize ${account.name}", it) }
         }
-        return Authorized(client, webifier, transport, first, backoffSeconds).also {
+        return Authorized(client, webifier, transport, authorizer.summary, backoffSeconds).also {
             DebugLog.i(TAG) {
                 val reach = it.summary.buckets?.joinToString { bucket -> bucket.name }?.let { names -> "only $names" } ?: "every bucket"
                 "Authorized ${account.name} in ${DebugLog.millisSince(started)} ms · $reach" +
@@ -92,21 +94,10 @@ class B2SdkConnector(
         private val client: B2StorageClientImpl,
         private val webifier: B2StorageClientWebifier,
         private val transport: B2HttpTransport,
-        first: B2AccountAuthorization,
+        override val summary: B2Auth,
         private val backoffSeconds: List<Int>,
     ) : B2Session {
         @Volatile private var spent = false
-
-        override val summary = B2Auth(
-            accountId = first.accountId,
-            // This API version restricts a key to at most one bucket. Its name is null when the
-            // key may not read it.
-            buckets = first.allowed.bucketId?.let { id -> listOfNotNull(first.allowed.bucketName?.let { B2BucketInfo(id, it) }) },
-            namePrefix = first.allowed.namePrefix.orEmpty(),
-            capabilities = first.allowed.capabilities.toSet(),
-            recommendedPartSize = first.recommendedPartSize,
-            minimumPartSize = first.absoluteMinimumPartSize,
-        )
 
         // Asking for every bucket with a restricted key is answered 401.
         override fun buckets(): List<B2BucketInfo> = summary.buckets ?: calling("list buckets") {
@@ -539,6 +530,11 @@ class B2SdkConnector(
             if (from.code == "trouble" && from.message == "interrupted exception") Thread.currentThread().interrupt()
             val said = from.message?.takeIf { it.isNotBlank() } ?: from.code
             return when (from) {
+                is B2LocalException -> when (from.code) {
+                    B2V4Authorizer.SCOPE_CHANGED -> B2Failure(StorageError.AUTH, said, from)
+                    B2V4Authorizer.NO_STORAGE -> B2Failure(StorageError.PERMISSION, said, from)
+                    else -> B2Failure(StorageError.IO, "Could not $what: $said", from)
+                }
                 is B2UnauthorizedException -> when {
                     from.requestCategory == B2UnauthorizedException.RequestCategory.ACCOUNT_AUTHORIZATION ->
                         B2Failure(StorageError.AUTH, "B2 rejected the key ID or the application key", from)

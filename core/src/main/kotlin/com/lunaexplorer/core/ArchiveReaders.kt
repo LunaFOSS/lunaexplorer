@@ -265,6 +265,7 @@ internal fun decryptZipMember(source: InputStream, entry: ZipArchiveEntry?, expe
                 compressedSize = entry.compressedSize
                 uncompressedSize = entry.size
                 isDirectory = entry.isDirectory
+                isEncrypted = entry.isEncryptedMember()
             }
             zip.getNextEntry(header, false) ?: throw IOException("The member's local header could not be read")
         } else {

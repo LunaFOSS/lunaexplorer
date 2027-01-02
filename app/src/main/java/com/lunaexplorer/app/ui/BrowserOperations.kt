@@ -561,7 +561,7 @@ class BrowserOperations internal constructor(
                 val prepared = if (snapshotCopies) asked.copy(sources = withContext(Dispatchers.IO) {
                     asked.sources.map { snapshotOfLiveDatabase(it) ?: it }
                 }) else asked
-                graph.queue.enqueue(prepared, title, secret)
+                graph.queue.enqueue(prepared, title, secret, userInitiated = true)
                 onQueued(prepared)
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: Exception) {

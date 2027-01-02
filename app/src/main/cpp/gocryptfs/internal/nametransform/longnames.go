@@ -2,7 +2,6 @@ package nametransform
 
 import (
 	"crypto/sha256"
-	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -114,29 +113,5 @@ func (n *NameTransform) WriteLongNameAt(dirfd int, hashName string, plainName st
 		return err
 	}
 
-	// Write the encrypted name into hashName.name
-	fdRaw, err := syscallcompat.Openat(dirfd, hashName+LongNameSuffix,
-		syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL, namePerms)
-	if err != nil {
-		return err
-	}
-	fd := os.NewFile(uintptr(fdRaw), hashName+LongNameSuffix)
-	_, err = fd.Write([]byte(cName))
-	if err != nil {
-		fd.Close()
-		// Delete incomplete longname file
-		syscallcompat.Unlinkat(dirfd, hashName+LongNameSuffix, 0)
-		return err
-	}
-	if err := fd.Sync(); err != nil {
-		fd.Close()
-		return syscall.EIO
-	}
-	err = fd.Close()
-	if err != nil {
-		// Delete incomplete longname file
-		syscallcompat.Unlinkat(dirfd, hashName+LongNameSuffix, 0)
-		return err
-	}
-	return nil
+	return writeMetadataAt(dirfd, hashName+LongNameSuffix, []byte(cName), namePerms, true)
 }

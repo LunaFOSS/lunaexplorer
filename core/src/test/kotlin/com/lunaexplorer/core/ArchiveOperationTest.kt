@@ -92,6 +92,9 @@ class ArchiveOperationTest {
                 if (event is OperationEvent.Progress) { writing.complete(Unit); awaitCancellation() }
             }
         }
+        job.invokeOnCompletion { cause ->
+            writing.completeExceptionally(cause ?: AssertionError("Archive creation ended before reporting progress"))
+        }
         writing.await()
         job.cancelAndJoin()
 

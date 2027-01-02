@@ -19,7 +19,7 @@ Instructions for AI coding agents working on Luna Explorer, an Android file mana
 
 ## Build and verify
 
-Needs JDK 21 or 25, Android SDK Platform 37, Build Tools 36.0.0, NDK 30.0.16248370, CMake 3.22.1 and Go 1.26.0 or newer. Use the Gradle wrapper.
+Needs JDK 21 or 25, Android SDK Platform 37.1, Build Tools 36.0.0, NDK 30.0.16248370, CMake 3.22.1 and Go 1.26.0 or newer. Use the Gradle wrapper.
 
 ```sh
 ./gradlew :core:test --tests '*OperationEngineTest'          # one core suite
@@ -45,7 +45,7 @@ Needs JDK 21 or 25, Android SDK Platform 37, Build Tools 36.0.0, NDK 30.0.162483
 | `app/.../storage/` | Local, SAF, SMB, B2 and FTP/SFTP adapters, the Shizuku helper, thumbnails, media index, APK install, stream and documents providers. `CredentialVault` protects secrets. `FileVaults` registers and locks open gocryptfs volumes. |
 | `app/.../data/` | SQLite (`LunaDatabase`: session, operation queue and journal, trash, open-with defaults), `SessionCodec`, settings export/import (`SettingsRegistry`, `SettingsTransfer`). |
 | `app/.../model/` | State types with no Compose dependency: `BrowserState`, `Preferences`, navigation, overlays. |
-| `app/.../work/` | `OperationQueue` persists and schedules requests. `OperationWorker` claims them, records engine events and reports outcomes. `ProcedureScheduleWorker` enqueues due procedures. |
+| `app/.../work/` | `OperationQueue` persists and schedules requests. `OperationWorker` and Android 14+ `TransferJobService` claim work through the same queue. Both use `OperationRunner` for execution, journaling and reporting. `ProcedureScheduleWorker` enqueues due procedures. |
 | `app/.../playback/` | Background play: `BackgroundPlayback` (the published session), `PlaybackSession` (the viewer's half) and `PlaybackService` (`MediaSessionService`, foreground). |
 | `app/.../terminal/` | Local PTY and SSH connections and their foreground service. The activity-scoped `TerminalWorkspaceModel` in `ui/` keeps the session and terminal surface alive while browsing. |
 | `app/src/main/cpp/` | PTY process handling, gocryptfs volume operations in Go, and both JNI bridges. CMake builds the Android libraries and the Linux host targets. |
@@ -97,7 +97,7 @@ Needs JDK 21 or 25, Android SDK Platform 37, Build Tools 36.0.0, NDK 30.0.162483
 - A locked vault's key answers only for a short while after the user authenticates, even while the vault is open. Anything that writes a secret goes through `withVault`, which asks again when `VaultAccess.usable()` says the key has stopped answering.
 - `FileHelperService` runs in a process Shizuku starts as the shell user, from Luna's APK but with no `LunaApplication`, graph, database or log. Keep it to `LocalStorageProvider`, `java.nio` and `android.system.Os`. Raise `Wire.PROTOCOL` with any change to `IFileHelper` or to what its strings carry, and only ever append transaction codes. All of it is for Android 11 and later, where the setting's switch is; nothing may turn the setting on below that. A screen that explains a closed folder goes by `View.Folder.closedToApps`, which the provider decides, not by the look of the path.
 - SMB passwords and B2 application keys live only in `CredentialVault`. They are never serialised with accounts and are exported only after authentication. No token, upload URL or key goes into a log line or an exception message.
-- The player belongs to the media viewer's composition. `PlaybackService` only shows the session `BackgroundPlayback` holds; it never builds a player and stops itself without one. Closing the viewer withdraws and releases the session, then releases the player. The service runs only while Luna is off screen, which `serviceWanted` alone decides.
+- The player belongs to the media viewer's composition. `PlaybackService` only shows the session `BackgroundPlayback` holds; it never builds a player and stops itself without one. Closing the viewer withdraws and releases the session, then releases the player. Use `serviceAction` to start the service for background playback. On Android 17 and later start it while the viewer is visible. On older versions wait until Luna is off screen.
 - Only the media viewer arms picture in picture, through `LocalPictureInPicture`, and it disarms when it leaves. `MainActivity.startActivityForResult` disarms auto-enter for anything Luna launches itself.
 
 ## Compose conventions

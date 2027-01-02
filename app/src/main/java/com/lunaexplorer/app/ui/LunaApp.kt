@@ -191,7 +191,6 @@ private fun LunaScaffold(
             else -> mapOf(entry.ref to entry)
         }
     }
-    val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val snackbars = remember { SnackbarHostState() }
     var filtering by rememberSaveable { mutableStateOf(false) }
@@ -273,6 +272,7 @@ private fun LunaScaffold(
         BoxWithConstraints(Modifier.fillMaxSize()) {
             // maxWidth is in zoomed dp; scale it back to physical dp for the tablet breakpoint.
             val wide = maxWidth * state.preferences.uiScale >= 840.dp
+            val drawerState = key(wide) { rememberDrawerState(DrawerValue.Closed) }
             val locationsScroll = rememberLazyListState()
             LaunchedEffect(drawerState.currentValue) {
                 if (drawerState.currentValue == DrawerValue.Closed) locationsScroll.scrollToItem(0)
@@ -364,7 +364,8 @@ private fun LunaScaffold(
                         }
                     },
                     bottomBar = {
-                        Column(Modifier.navigationBarsPadding()) {
+                        val bottom = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+                        Column(Modifier.windowInsetsPadding(bottom.only(WindowInsetsSides.Bottom))) {
                             if (picker != null) {
                                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                                     verticalAlignment = Alignment.CenterVertically) {
@@ -425,19 +426,25 @@ private fun LunaScaffold(
                     }
                 }
             }
-            if (wide) {
-                Row(Modifier.fillMaxSize()) {
-                    Surface(Modifier.width(264.dp).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainerLow) { locations() }
-                    VerticalDivider()
-                    // The sidebar already occupies the window's start edge.
-                    Box(Modifier.weight(1f).consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start))) {
-                        browser()
+            // Replacing the browser's parent on rotation can leave its layout using the previous window's insets.
+            ModalNavigationDrawer(
+                drawerState = drawerState,
+                gesturesEnabled = !wide,
+                drawerContent = {
+                    // Material measures the drawer width to distinguish its open and closed positions.
+                    Box(Modifier.width(300.dp)) {
+                        if (!wide) ModalDrawerSheet(Modifier.fillMaxWidth()) { locations() }
                     }
+                },
+            ) {
+                Row(Modifier.fillMaxSize()) {
+                    if (wide) {
+                        Surface(Modifier.width(264.dp).fillMaxHeight(), color = MaterialTheme.colorScheme.surfaceContainerLow) { locations() }
+                        VerticalDivider()
+                    }
+                    val side = if (wide) Modifier.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Start)) else Modifier
+                    Box(Modifier.weight(1f).then(side)) { browser() }
                 }
-            } else {
-                ModalNavigationDrawer(drawerState = drawerState, drawerContent = {
-                    ModalDrawerSheet(Modifier.width(300.dp)) { locations() }
-                }, content = browser)
             }
         }
     }

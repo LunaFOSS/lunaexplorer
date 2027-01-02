@@ -1,5 +1,6 @@
 package com.lunaexplorer.app.storage
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -304,6 +305,23 @@ class ApkInstaller(context: Context, private val registry: ProviderRegistry) {
         return PendingIntent.getBroadcast(context, sessionId, intent, flags).intentSender
     }
 
+    // These constants are inlined. Only interpret the extra if the system supplied it.
+    @SuppressLint("InlinedApi")
+    private fun installFailure(intent: Intent, status: Int): String {
+        if (status == PackageInstaller.STATUS_FAILURE_ABORTED &&
+            intent.hasExtra(PackageInstaller.EXTRA_DEVELOPER_VERIFICATION_FAILURE_REASON)) {
+            return when (intent.getIntExtra(PackageInstaller.EXTRA_DEVELOPER_VERIFICATION_FAILURE_REASON,
+                PackageInstaller.DEVELOPER_VERIFICATION_FAILED_REASON_UNKNOWN)) {
+                PackageInstaller.DEVELOPER_VERIFICATION_FAILED_REASON_NETWORK_UNAVAILABLE ->
+                    "Developer verification failed. Check your network connection and try again."
+                PackageInstaller.DEVELOPER_VERIFICATION_FAILED_REASON_DEVELOPER_BLOCKED ->
+                    "Android blocked installation because the developer could not be verified"
+                else -> "Android could not complete developer verification"
+            }
+        }
+        return intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE) ?: "Installation failed ($status)"
+    }
+
     fun observe(onPrompt: (Intent) -> Unit, onFinished: (Boolean, String) -> Unit): BroadcastReceiver {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -315,8 +333,7 @@ class ApkInstaller(context: Context, private val registry: ProviderRegistry) {
                         else onFinished(false, "Android did not offer the confirmation step")
                     }
                     PackageInstaller.STATUS_SUCCESS -> onFinished(true, "Installed")
-                    else -> onFinished(false, intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
-                        ?: "Installation failed ($status)")
+                    else -> onFinished(false, installFailure(intent, status))
                 }
             }
         }

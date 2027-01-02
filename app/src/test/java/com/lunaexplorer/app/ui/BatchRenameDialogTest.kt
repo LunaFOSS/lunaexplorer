@@ -4,6 +4,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasScrollToIndexAction
@@ -81,9 +82,9 @@ class BatchRenameDialogTest {
 
         compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("sample-79.txt"))
         compose.onNodeWithText("sample-79.txt").assertIsDisplayed()
-        compose.onNode(start).assertDoesNotExist()
+        compose.onNode(start).assertIsNotDisplayed()
         compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Start"))
 
-        compose.onNode(start).assertTextContains("-")
+        compose.onNode(start).assertIsDisplayed().assertTextContains("-")
     }
 }

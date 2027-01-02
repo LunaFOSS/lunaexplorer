@@ -92,6 +92,21 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
         return try { headersOf(connection) } finally { finish(connection) }
     }
 
+    fun authorization(url: String, headers: B2Headers): String {
+        val connection = exchange("GET", url, headers, null, 0, null, authorizing = true)
+        try {
+            val body = readBounded(connection.inputStream, MAX_AUTH_BYTES)
+                ?: throw B2LocalException("parsing_failed", "B2 authorization response too large")
+            finish(connection)
+            return body
+        } catch (error: Exception) {
+            drop(connection)
+            transfer.get().checkTransfer()
+            if (error is IOException) throw broken(error, url)
+            throw error
+        }
+    }
+
     fun get(url: String, headers: B2Headers?): Reply {
         val control = transfer.get() ?: OperationControl.current
         val connection = exchange("GET", url, headers, null, 0, null)
@@ -136,6 +151,7 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
     /** Returns a connection holding a 2xx response, still registered in [live]. */
     private fun exchange(
         method: String, url: String, headers: B2Headers?, body: InputStream?, length: Long, type: String?,
+        authorizing: Boolean = false,
     ): HttpURLConnection {
         if (closed) throw B2LocalException("closed", "The connection to B2 was closed")
         val target = checked(url)
@@ -144,7 +160,7 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
         } catch (error: IOException) {
             throw neverSent(error, url)
         }
-        val control = transfer.get() ?: OperationControl.current?.takeIf { method == "GET" }
+        val control = transfer.get() ?: OperationControl.current?.takeIf { method == "GET" && !authorizing }
         val registration = control?.onCancelIo { drop(connection) }
         live[connection] = Active(Thread.currentThread(), registration)
         try {
@@ -184,7 +200,7 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
                 throw broken(error, url)
             }
             if (status in 200..299) return connection
-            throw refusal(connection, status)
+            throw refusal(connection, status, authorizing)
         } catch (error: Exception) {
             drop(connection)
             control.checkTransfer()
@@ -206,25 +222,31 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
         try { out.close() } catch (error: IOException) { throw broken(error, url) }
     }
 
-    private fun refusal(connection: HttpURLConnection, status: Int): B2Exception {
+    private fun readBounded(input: InputStream, limit: Int): String? {
+        val kept = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val got = input.read(buffer)
+            if (got < 0) return kept.toByteArray().toString(Charsets.UTF_8)
+            if (kept.size() + got > limit) return null
+            kept.write(buffer, 0, got)
+        }
+    }
+
+    private fun refusal(connection: HttpURLConnection, status: Int, authorizing: Boolean): B2Exception {
         val retryAfter = connection.getHeaderField(B2Headers.RETRY_AFTER)?.trim()?.toIntOrNull()
         val text = try {
-            connection.errorStream?.use { stream ->
-                val kept = ByteArrayOutputStream()
-                val buffer = ByteArray(8 * 1024)
-                while (kept.size() < ERROR_BYTES_KEPT) {
-                    val got = stream.read(buffer)
-                    if (got < 0) break
-                    kept.write(buffer, 0, got)
-                }
-                kept.toByteArray().toString(Charsets.UTF_8)
-            }
+            connection.errorStream?.use { readBounded(it, ERROR_BYTES_KEPT) }
         } catch (_: IOException) { null }
         // A null code would become the status's default one, and a bare 401 would read as "unauthorized".
         if (text.isNullOrBlank()) return B2Exception.create(NO_CODE, status, retryAfter, "HTTP $status")
         return try {
             val error = B2Json.get().fromJson(text, B2ErrorStructure::class.java, B2JsonOptions.DEFAULT_AND_ALLOW_EXTRA_FIELDS)
-            B2Exception.create(error.code, error.status, retryAfter, error.message)
+            if (authorizing) {
+                // Never echo arbitrary text from a credential-bearing request.
+                val code = if (status == 403 && error.code == "transaction_cap_exceeded") error.code else NO_CODE
+                B2Exception.create(code, status, retryAfter, "HTTP $status")
+            } else B2Exception.create(error.code, error.status, retryAfter, error.message)
         } catch (_: Exception) {
             // An intermediary's HTML, not B2's JSON.
             B2Exception.create(NO_CODE, status, retryAfter, "HTTP $status")
@@ -330,6 +352,7 @@ internal class B2HttpTransport(timeoutSeconds: Int, masterUrl: String? = null) :
         const val INSECURE = "ssl"
         /** The response had no body to take B2's code from. */
         const val NO_CODE = "unknown"
+        private const val MAX_AUTH_BYTES = 256 * 1024
         private const val ERROR_BYTES_KEPT = 64 * 1024
         private val LOOPBACK = setOf("127.0.0.1", "localhost", "[::1]")
     }

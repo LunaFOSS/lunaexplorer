@@ -7,10 +7,22 @@ import android.os.Build
 import android.os.Process
 import android.webkit.WebView
 import androidx.annotation.MainThread
+import androidx.emoji2.text.DefaultEmojiCompatConfig
+import androidx.emoji2.text.EmojiCompat
 import androidx.emoji2.text.EmojiCompatInitializer
+import androidx.lifecycle.ProcessLifecycleOwner
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import androidx.media3.common.util.Log as MediaLog
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.playback.PLAYBACK_NOTIFICATION_ID
+import java.util.logging.Level
+import java.util.logging.LogManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class LunaApplication : Application() {
     private val appGraph = lazy { AppGraph(this) }
@@ -21,7 +33,25 @@ class LunaApplication : Application() {
     internal fun configureStartupEmojiFont(enabled: Boolean) {
         if (emojiStartupChecked) return
         emojiStartupChecked = true
-        if (enabled) EmojiCompatInitializer().create(this)
+        if (!enabled) return
+        if (Build.VERSION.SDK_INT < 35) {
+            EmojiCompatInitializer().create(this)
+            return
+        }
+        // Emoji2 skips font requests on Android 15+ unless explicitly enabled.
+        val process = ProcessLifecycleOwner.get()
+        process.lifecycleScope.launch {
+            process.lifecycle.withResumed { }
+            delay(500)
+            withContext(Dispatchers.IO) {
+                try {
+                    val config = DefaultEmojiCompatConfig.create(this@LunaApplication) ?: return@withContext
+                    EmojiCompat.init(config.setUseAfterUpdatableSystemFonts(true))
+                } catch (_: RuntimeException) {
+                    ensureActive()
+                }
+            }
+        }
     }
 
     override fun attachBaseContext(base: Context) {
@@ -50,6 +80,11 @@ class LunaApplication : Application() {
         super.onCreate()
         if (if (Build.VERSION.SDK_INT >= 28) Process.isIsolated() else Process.myUid() != applicationInfo.uid) return
         MediaLog.setLogLevel(MediaLog.LOG_LEVEL_OFF)
+        // OkHttp's startup provider registers its own Android log handlers before Application.onCreate.
+        val logs = LogManager.getLogManager()
+        for (name in logs.loggerNames) {
+            if (name == "okhttp3" || name.startsWith("okhttp3.")) logs.getLogger(name)?.level = Level.OFF
+        }
         // Install logging before creating providers or their libraries.
         DebugLog.install(this)
         // No player survives the process, so a playback notification still showing is stale.

@@ -78,7 +78,7 @@ class CustomSoundsTest {
         override fun getType(uri: Uri) = mime
         override fun query(uri: Uri, projection: Array<String>?, selection: String?, selectionArgs: Array<String>?,
             sortOrder: String?): Cursor = MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)).apply {
-            addRow(arrayOf("picked.mp3", reportedSize))
+            addRow(arrayOf<Any>("picked.mp3", reportedSize))
         }
         override fun insert(uri: Uri, values: ContentValues?): Uri? = null
         override fun delete(uri: Uri, selection: String?, selectionArgs: Array<String>?) = 0

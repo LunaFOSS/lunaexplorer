@@ -98,23 +98,28 @@ class PlaybackPolicyTest {
         assertEquals("A window that takes none is given none", emptyList<PipAction>(), pipActions(seekable = true, slots = 0))
     }
 
-    @Test fun `a pause off screen keeps the service, and coming back stops it`() {
-        assertEquals(ServiceAction.START, serviceAction(published = true, onScreen = false, playWhenReady = true, failed = false))
-        assertEquals("The notification must outlive a pause, with a Play that works",
-            ServiceAction.LEAVE, serviceAction(published = true, onScreen = false, playWhenReady = false, failed = false))
-        assertEquals("Nor does a play on a player that is still failed take it down",
-            ServiceAction.LEAVE, serviceAction(published = true, onScreen = false, playWhenReady = true, failed = true))
-        assertEquals(ServiceAction.STOP, serviceAction(published = true, onScreen = true, playWhenReady = false, failed = false))
-        assertEquals("Back on screen, whatever the player is doing",
-            ServiceAction.STOP, serviceAction(published = true, onScreen = true, playWhenReady = true, failed = false))
+    @Test fun `before Android 17 a pause off screen keeps the service and coming back stops it`() {
+        assertEquals(ServiceAction.START, serviceAction(published = true, onScreen = false, playing = true, sdk = 36))
+        assertEquals(ServiceAction.LEAVE, serviceAction(published = true, onScreen = false, playing = false, sdk = 36))
+        assertEquals(ServiceAction.STOP, serviceAction(published = true, onScreen = true, playing = false, sdk = 36))
+        assertEquals(ServiceAction.STOP, serviceAction(published = true, onScreen = true, playing = true, sdk = 36))
     }
 
-    @Test fun `the service is wanted only off screen with a session and playback asked for`() {
-        assertTrue(serviceWanted(published = true, onScreen = false, playWhenReady = true, failed = false))
-        assertFalse(serviceWanted(published = false, onScreen = false, playWhenReady = true, failed = false))
-        assertFalse(serviceWanted(published = true, onScreen = true, playWhenReady = true, failed = false))
-        assertFalse(serviceWanted(published = true, onScreen = false, playWhenReady = false, failed = false))
-        assertFalse(serviceWanted(published = true, onScreen = false, playWhenReady = true, failed = true))
+    @Test fun `Android 17 starts while visible and keeps the same service through background and return`() {
+        assertEquals(ServiceAction.START, serviceAction(published = true, onScreen = true, playing = true, sdk = 37))
+        for (visible in listOf(false, true)) {
+            assertEquals(ServiceAction.LEAVE, serviceAction(published = true, onScreen = visible,
+                playing = true, sdk = 37, continuing = true))
+        }
+        assertEquals(ServiceAction.STOP, serviceAction(published = true, onScreen = true, playing = false, sdk = 37))
+        assertEquals(ServiceAction.LEAVE, serviceAction(published = true, onScreen = false, playing = false, sdk = 37))
+        assertEquals(ServiceAction.START, serviceAction(published = true, onScreen = false, playing = true, sdk = 37))
+    }
+
+    @Test fun `a viewer without background playback never starts a service`() {
+        for (sdk in listOf(36, 37)) for (visible in listOf(false, true)) {
+            assertEquals(ServiceAction.STOP, serviceAction(published = false, onScreen = visible, playing = true, sdk = sdk))
+        }
     }
 
     @Test fun `the picture is decoded on screen and not while carrying on unseen`() {

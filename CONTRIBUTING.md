@@ -34,6 +34,12 @@ For browser state, the ViewModel harness supplies a graph with test providers. A
 
 When testing cancellation during a blocking open, check who closes the handle if the caller leaves before the dispatcher delivers it. The SMB and B2 tests use fake connectors so the handoff can be exercised independently of Android networking. [Android coroutines](https://developer.android.com/kotlin/coroutines/coroutines-best-practices)
 
+### Android compatibility
+
+The project compiles against Android 37.1 and targets API 36. Before raising the target to 37, add [local network permission](https://developer.android.com/privacy-and-security/local-network-permission) handling at the point of use. Test first connection, denial and revocation with LAN servers, remote vaults, document providers, scheduled procedures and background transfers. Keep public internet connections independent of the LAN grant.
+
+Test large manual network transfers with the app visible and in the background. On Android 14 and later, check both the user-initiated job and the WorkManager fallback. Confirm that cancellation and vault lock stop the transfer, that a stopped move is never replayed and that simultaneous transfers respect the same limits. On Android 17, test playback across screen lock, app lock, picture in picture and fullscreen transitions.
+
 ### Running checks
 
 Run checks for the affected area during development:

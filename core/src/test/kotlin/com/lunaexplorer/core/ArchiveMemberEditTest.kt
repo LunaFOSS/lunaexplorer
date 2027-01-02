@@ -598,8 +598,6 @@ class ArchiveMemberEditTest {
     }
 
     @Test fun `three members can rotate names in one batch`() {
-        // "a" prefixes "abc", so zip4j carries "abc" along when "a" is renamed; later passes must ask
-        // for it under the carried name.
         val root = open("bundle.zip", zip("a" to "AAA", "abc" to "BBB", "c.txt" to "CCC"))
 
         inOneRun {
@@ -613,8 +611,6 @@ class ArchiveMemberEditTest {
     }
 
     @Test fun `a rename can take a name that another selected name merely begins with`() {
-        // "note" prefixes "notes.txt", so zip4j carries it along. Allowed, because "notes.txt" is being
-        // renamed too.
         val root = open("bundle.zip", zip("note" to "NNN", "notes.txt" to "SSS"))
 
         inOneRun {

@@ -67,6 +67,8 @@ class HexRowsTest {
     private fun show(size: Long): HexSession = show(FakeHexChannel(size) { (it % 251).toByte() })
 
     private fun rows(): List<String> = compose.onAllNodesWithTag("hexRow").fetchSemanticsNodes()
+        // LazyColumn can keep off-screen rows in the semantics tree after a resize or scroll.
+        .filterNot { it.boundsInRoot.isEmpty }
         .map { it.config[SemanticsProperties.Text].first().text }
 
     private fun topOffset(): Long = rows().first().substringBefore(' ').toLong(16)

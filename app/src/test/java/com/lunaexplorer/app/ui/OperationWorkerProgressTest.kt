@@ -2,8 +2,15 @@ package com.lunaexplorer.app.ui
 
 import androidx.compose.ui.test.*
 import com.lunaexplorer.app.LunaApplication
+import com.lunaexplorer.app.work.runUserTransfer
+import com.lunaexplorer.app.work.userTransferCandidate
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -103,6 +110,109 @@ class OperationWorkerProgressTest : RobolectricBrowserUiTest() {
         } finally {
             resume.complete(Unit)
             graph.providers.unregister(provider)
+        }
+    }
+
+    @Test fun manualTransferReservesItsPathsAcrossWorkersAndIsNeverReplayed() {
+        awaitListing()
+        val graph = fixture.graph
+        val storage = MemoryStorageProvider("user-transfer")
+        val source = storage.file(storage.root, "source", "contents")
+        val other = storage.file(storage.root, "other", "other")
+        val local = MemoryStorageProvider("user-transfer-target")
+        val target = object : StorageProvider by local {
+            override fun concurrency(ref: NodeRef) = StorageConcurrency("target", StorageKind.LOCAL, listOf("copies"))
+        }
+        val started = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val provider = object : StorageProvider by storage {
+            override val features = storage.features + Feature.NETWORK
+            override fun concurrency(ref: NodeRef) = StorageConcurrency("server", StorageKind.NETWORK,
+                listOf(when (ref) { source -> "source"; else -> "other" }))
+            override suspend fun openRead(ref: NodeRef): InputStream {
+                if (ref == source) {
+                    started.complete(Unit)
+                    resume.await()
+                }
+                return storage.openRead(ref)
+            }
+        }
+        graph.providers.register(provider)
+        graph.providers.register(target)
+        val copy = OperationRequest(type = OperationType.COPY, sources = listOf(source), destination = local.root)
+        val conflict = OperationRequest(type = OperationType.DELETE, sources = listOf(source))
+        val unrelated = OperationRequest(type = OperationType.DELETE, sources = listOf(other))
+        fun status(id: String) = graph.database.queue.value.find { it.id == id }?.status
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<LunaApplication>()
+        try {
+            check(copy.userTransferCandidate(graph.providers))
+            check(!conflict.userTransferCandidate(graph.providers))
+            check(!copy.copy(documentRootId = "background").userTransferCandidate(graph.providers))
+            check(!copy.copy(expectedSources = listOf(ExpectedOperationSource(runBlocking { storage.stat(source) })))
+                .userTransferCandidate(graph.providers))
+            runBlocking { graph.database.enqueue(copy, "Copy") }
+            val task = CoroutineScope(Dispatchers.IO).launch { runUserTransfer(context, graph, copy.id) }
+            try {
+                awaitCondition("Transfer started", 15_000) { started.isCompleted }
+                runBlocking {
+                    graph.queue.reconnect()
+                    graph.queue.enqueue(conflict, "Conflicting")
+                    graph.queue.enqueue(unrelated, "Independent")
+                }
+                awaitCondition("Other work finishes", 15_000) { status(unrelated.id) == "SUCCEEDED" }
+                assertEquals("RUNNING", status(copy.id))
+                assertEquals("QUEUED", status(conflict.id))
+                resume.complete(Unit)
+                awaitCondition("Conflict released", 15_000) { status(conflict.id) == "SUCCEEDED" }
+                assertEquals("SUCCEEDED", status(copy.id))
+                runBlocking { runUserTransfer(context, graph, copy.id) }
+                assertEquals("SUCCEEDED", status(copy.id))
+            } finally {
+                resume.complete(Unit)
+                task.cancel()
+            }
+        } finally {
+            graph.providers.unregister(provider)
+            graph.providers.unregister(target)
+        }
+    }
+
+    @Test fun systemStoppingATransferLeavesAnInterruptedOperationWithoutRetry() {
+        awaitListing()
+        val graph = fixture.graph
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<LunaApplication>()
+        val storage = MemoryStorageProvider("user-transfer-stopped")
+        val target = MemoryStorageProvider("stopped-target")
+        val source = storage.file(storage.root, "source", "contents")
+        val started = CompletableDeferred<Unit>()
+        val provider = object : StorageProvider by storage {
+            override val features = storage.features + Feature.NETWORK
+            override suspend fun openRead(ref: NodeRef): InputStream {
+                check(started.complete(Unit)) { "Attempted to replay a stopped transfer" }
+                awaitCancellation()
+            }
+        }
+        graph.providers.register(provider)
+        graph.providers.register(target)
+        val move = OperationRequest(type = OperationType.MOVE, sources = listOf(source), destination = target.root)
+        try {
+            runBlocking { graph.database.enqueue(move, "Move") }
+            val task = CoroutineScope(Dispatchers.IO).launch { runUserTransfer(context, graph, move.id) }
+            try {
+                awaitCondition("Move started", 15_000) { started.isCompleted }
+            } finally {
+                runBlocking { task.cancelAndJoin() }
+            }
+            assertNull(graph.queue.userTransfer.value)
+            runBlocking {
+                runUserTransfer(context, graph, move.id)
+                assertEquals(source, storage.stat(source).ref)
+                assertNull(target.childRef(target.root, "source"))
+            }
+            assertEquals("INTERRUPTED", graph.database.queue.value.single { it.id == move.id }.status)
+        } finally {
+            graph.providers.unregister(provider)
+            graph.providers.unregister(target)
         }
     }
 

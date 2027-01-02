@@ -1,6 +1,6 @@
 Luna Explorer — third-party licenses and notices
 
-Inventory checked against app:releaseRuntimeClasspath on 2026-10-15.
+Inventory checked against app:releaseRuntimeClasspath on 2027-01-02.
 Dependencies retain their own licenses. This inventory includes resolved runtime
 libraries and their platform/BOM metadata; shrinking may remove unused code.
 It excludes dependencies used only for building or testing the application.
@@ -11,125 +11,134 @@ normalized. Source locations identify the artifacts or releases used.
 
 APACHE LICENSE 2.0 COMPONENTS
 
-com.google.code.gson:gson:2.10.1
-
-androidx.activity:activity-compose:1.11.0
-androidx.activity:activity-ktx:1.11.0
-androidx.activity:activity:1.11.0
+androidx.activity:activity-compose:1.13.1
+androidx.activity:activity-ktx:1.13.1
+androidx.activity:activity:1.13.1
 androidx.annotation:annotation-experimental:1.4.1
-androidx.annotation:annotation-jvm:1.9.1
-androidx.annotation:annotation:1.9.1
+androidx.annotation:annotation-jvm:1.10.0
+androidx.annotation:annotation:1.10.0
 androidx.appcompat:appcompat-resources:1.2.0
 androidx.appcompat:appcompat:1.2.0
 androidx.arch.core:core-common:2.2.0
 androidx.arch.core:core-runtime:2.2.0
 androidx.autofill:autofill:1.0.0
 androidx.biometric:biometric:1.1.0
-androidx.collection:collection-jvm:1.5.0
-androidx.collection:collection-ktx:1.5.0
-androidx.collection:collection:1.5.0
-androidx.compose.animation:animation-android:1.12.0
-androidx.compose.animation:animation-core-android:1.12.0
-androidx.compose.animation:animation-core:1.12.0
-androidx.compose.animation:animation:1.12.0
-androidx.compose.foundation:foundation-android:1.12.0
-androidx.compose.foundation:foundation-layout-android:1.12.0
-androidx.compose.foundation:foundation-layout:1.12.0
-androidx.compose.foundation:foundation:1.12.0
-androidx.compose.material3:material3-android:1.4.0
-androidx.compose.material3:material3:1.4.0
+androidx.collection:collection-jvm:1.6.0
+androidx.collection:collection-ktx:1.6.0
+androidx.collection:collection:1.6.0
+androidx.compose.animation:animation-android:1.13.1
+androidx.compose.animation:animation-core-android:1.13.1
+androidx.compose.animation:animation-core:1.13.1
+androidx.compose.animation:animation:1.13.1
+androidx.compose.foundation:foundation-android:1.13.1
+androidx.compose.foundation:foundation-layout-android:1.13.1
+androidx.compose.foundation:foundation-layout:1.13.1
+androidx.compose.foundation:foundation:1.13.1
+androidx.compose.material3:material3-android:1.5.0
+androidx.compose.material3:material3-ripple-android:1.5.0
+androidx.compose.material3:material3-ripple:1.5.0
+androidx.compose.material3:material3:1.5.0
 androidx.compose.material:material-icons-core-android:1.7.8
 androidx.compose.material:material-icons-core:1.7.8
 androidx.compose.material:material-icons-extended-android:1.7.8
 androidx.compose.material:material-icons-extended:1.7.8
-androidx.compose.material:material-ripple-android:1.12.0
-androidx.compose.material:material-ripple:1.12.0
-androidx.compose.runtime:runtime-android:1.12.0
-androidx.compose.runtime:runtime-annotation-android:1.12.0
-androidx.compose.runtime:runtime-annotation:1.12.0
-androidx.compose.runtime:runtime-retain-android:1.12.0
-androidx.compose.runtime:runtime-retain:1.12.0
-androidx.compose.runtime:runtime-saveable-android:1.12.0
-androidx.compose.runtime:runtime-saveable:1.12.0
-androidx.compose.runtime:runtime:1.12.0
-androidx.compose.ui:ui-android:1.12.0
-androidx.compose.ui:ui-geometry-android:1.12.0
-androidx.compose.ui:ui-geometry:1.12.0
-androidx.compose.ui:ui-graphics-android:1.12.0
-androidx.compose.ui:ui-graphics:1.12.0
-androidx.compose.ui:ui-text-android:1.12.0
-androidx.compose.ui:ui-text:1.12.0
-androidx.compose.ui:ui-tooling-preview-android:1.12.0
-androidx.compose.ui:ui-tooling-preview:1.12.0
-androidx.compose.ui:ui-unit-android:1.12.0
-androidx.compose.ui:ui-unit:1.12.0
-androidx.compose.ui:ui-util-android:1.12.0
-androidx.compose.ui:ui-util:1.12.0
-androidx.compose.ui:ui:1.12.0
-androidx.compose:compose-bom:2026.08.00
+androidx.compose.material:material-ripple-android:1.13.1
+androidx.compose.material:material-ripple:1.13.1
+androidx.compose.runtime:runtime-android:1.13.1
+androidx.compose.runtime:runtime-annotation-android:1.13.1
+androidx.compose.runtime:runtime-annotation:1.13.1
+androidx.compose.runtime:runtime-retain-android:1.13.1
+androidx.compose.runtime:runtime-retain:1.13.1
+androidx.compose.runtime:runtime-saveable-android:1.13.1
+androidx.compose.runtime:runtime-saveable:1.13.1
+androidx.compose.runtime:runtime:1.13.1
+androidx.compose.ui:ui-android:1.13.1
+androidx.compose.ui:ui-geometry-android:1.13.1
+androidx.compose.ui:ui-geometry:1.13.1
+androidx.compose.ui:ui-graphics-android:1.13.1
+androidx.compose.ui:ui-graphics:1.13.1
+androidx.compose.ui:ui-text-android:1.13.1
+androidx.compose.ui:ui-text:1.13.1
+androidx.compose.ui:ui-tooling-preview-android:1.13.1
+androidx.compose.ui:ui-tooling-preview:1.13.1
+androidx.compose.ui:ui-unit-android:1.13.1
+androidx.compose.ui:ui-unit:1.13.1
+androidx.compose.ui:ui-util-android:1.13.1
+androidx.compose.ui:ui-util:1.13.1
+androidx.compose.ui:ui:1.13.1
+androidx.compose:compose-bom:2026.12.00
 androidx.concurrent:concurrent-futures-ktx:1.2.0
 androidx.concurrent:concurrent-futures:1.2.0
-androidx.core:core-ktx:1.17.0
+androidx.core:core-ktx:1.20.0
 androidx.core:core-viewtree:1.0.0
-androidx.core:core:1.17.0
+androidx.core:core:1.20.0
 androidx.cursoradapter:cursoradapter:1.0.0
 androidx.customview:customview-poolingcontainer:1.0.0
 androidx.customview:customview:1.0.0
 androidx.drawerlayout:drawerlayout:1.0.0
-androidx.emoji2:emoji2:1.4.0
+androidx.emoji2:emoji2:1.7.0
 androidx.exifinterface:exifinterface:1.4.2
 androidx.fragment:fragment-ktx:1.8.9
 androidx.fragment:fragment:1.8.9
-androidx.graphics:graphics-path:1.0.1
+androidx.graphics:graphics-path:1.1.0
+androidx.graphics:graphics-shapes-android:1.0.1
+androidx.graphics:graphics-shapes:1.0.1
 androidx.interpolator:interpolator:1.0.0
-androidx.lifecycle:lifecycle-common-java8:2.9.4
-androidx.lifecycle:lifecycle-common-jvm:2.9.4
-androidx.lifecycle:lifecycle-common:2.9.4
-androidx.lifecycle:lifecycle-livedata-core-ktx:2.9.4
-androidx.lifecycle:lifecycle-livedata-core:2.9.4
-androidx.lifecycle:lifecycle-livedata:2.9.4
-androidx.lifecycle:lifecycle-process:2.9.4
-androidx.lifecycle:lifecycle-runtime-android:2.9.4
-androidx.lifecycle:lifecycle-runtime-compose-android:2.9.4
-androidx.lifecycle:lifecycle-runtime-compose:2.9.4
-androidx.lifecycle:lifecycle-runtime-ktx-android:2.9.4
-androidx.lifecycle:lifecycle-runtime-ktx:2.9.4
-androidx.lifecycle:lifecycle-runtime:2.9.4
-androidx.lifecycle:lifecycle-service:2.9.4
-androidx.lifecycle:lifecycle-viewmodel-android:2.9.4
-androidx.lifecycle:lifecycle-viewmodel-compose-android:2.9.4
-androidx.lifecycle:lifecycle-viewmodel-compose:2.9.4
-androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.4
-androidx.lifecycle:lifecycle-viewmodel-savedstate-android:2.9.4
-androidx.lifecycle:lifecycle-viewmodel-savedstate:2.9.4
-androidx.lifecycle:lifecycle-viewmodel:2.9.4
+androidx.lifecycle:lifecycle-common-java8:2.11.1
+androidx.lifecycle:lifecycle-common-jvm:2.11.1
+androidx.lifecycle:lifecycle-common:2.11.1
+androidx.lifecycle:lifecycle-livedata-core-ktx:2.11.1
+androidx.lifecycle:lifecycle-livedata-core:2.11.1
+androidx.lifecycle:lifecycle-livedata:2.11.1
+androidx.lifecycle:lifecycle-process:2.11.1
+androidx.lifecycle:lifecycle-runtime-android:2.11.1
+androidx.lifecycle:lifecycle-runtime-compose-android:2.11.1
+androidx.lifecycle:lifecycle-runtime-compose:2.11.1
+androidx.lifecycle:lifecycle-runtime-ktx-android:2.11.1
+androidx.lifecycle:lifecycle-runtime-ktx:2.11.1
+androidx.lifecycle:lifecycle-runtime:2.11.1
+androidx.lifecycle:lifecycle-service:2.11.1
+androidx.lifecycle:lifecycle-viewmodel-android:2.11.1
+androidx.lifecycle:lifecycle-viewmodel-compose-android:2.11.1
+androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1
+androidx.lifecycle:lifecycle-viewmodel-ktx:2.11.1
+androidx.lifecycle:lifecycle-viewmodel-savedstate-android:2.11.1
+androidx.lifecycle:lifecycle-viewmodel-savedstate:2.11.1
+androidx.lifecycle:lifecycle-viewmodel:2.11.1
 androidx.loader:loader:1.0.0
-androidx.media3:media3-common:1.11.0
-androidx.media3:media3-container:1.11.0
-androidx.media3:media3-database:1.11.0
-androidx.media3:media3-datasource:1.11.0
-androidx.media3:media3-decoder:1.11.0
-androidx.media3:media3-effect:1.11.0
-androidx.media3:media3-exoplayer:1.11.0
-androidx.media3:media3-extractor:1.11.0
-androidx.media3:media3-muxer:1.11.0
-androidx.media3:media3-session:1.11.0
-androidx.media3:media3-transformer:1.11.0
-androidx.media3:media3-ui:1.11.0
+androidx.media3:media3-common:1.11.2
+androidx.media3:media3-container:1.11.2
+androidx.media3:media3-database:1.11.2
+androidx.media3:media3-datasource:1.11.2
+androidx.media3:media3-decoder:1.11.2
+androidx.media3:media3-effect:1.11.2
+androidx.media3:media3-exoplayer:1.11.2
+androidx.media3:media3-extractor:1.11.2
+androidx.media3:media3-muxer:1.11.2
+androidx.media3:media3-session:1.11.2
+androidx.media3:media3-transformer:1.11.2
+androidx.media3:media3-ui:1.11.2
 androidx.media:media:1.7.0
+androidx.navigationevent:navigationevent-android:1.1.0
+androidx.navigationevent:navigationevent-compose-android:1.1.0
+androidx.navigationevent:navigationevent-compose:1.1.0
+androidx.navigationevent:navigationevent:1.1.0
 androidx.profileinstaller:profileinstaller:1.4.1
 androidx.recyclerview:recyclerview:1.3.0
-androidx.room:room-common:2.6.1
-androidx.room:room-ktx:2.6.1
-androidx.room:room-runtime:2.6.1
-androidx.savedstate:savedstate-android:1.3.2
-androidx.savedstate:savedstate-compose-android:1.3.2
-androidx.savedstate:savedstate-compose:1.3.2
-androidx.savedstate:savedstate-ktx:1.3.2
-androidx.savedstate:savedstate:1.3.2
-androidx.sqlite:sqlite-framework:2.4.0
-androidx.sqlite:sqlite:2.4.0
-androidx.startup:startup-runtime:1.1.1
+androidx.room:room-common-jvm:2.7.0
+androidx.room:room-common:2.7.0
+androidx.room:room-runtime-android:2.7.0
+androidx.room:room-runtime:2.7.0
+androidx.savedstate:savedstate-android:1.5.0
+androidx.savedstate:savedstate-compose-android:1.5.0
+androidx.savedstate:savedstate-compose:1.5.0
+androidx.savedstate:savedstate-ktx:1.5.0
+androidx.savedstate:savedstate:1.5.0
+androidx.sqlite:sqlite-android:2.5.0
+androidx.sqlite:sqlite-framework-android:2.5.0
+androidx.sqlite:sqlite-framework:2.5.0
+androidx.sqlite:sqlite:2.5.0
+androidx.startup:startup-runtime:1.2.0
 androidx.tracing:tracing-ktx:1.2.0
 androidx.tracing:tracing:1.2.0
 androidx.vectordrawable:vectordrawable-animated:1.1.0
@@ -139,66 +148,69 @@ androidx.viewpager:viewpager:1.0.0
 androidx.window:window-core-android:1.5.0
 androidx.window:window-core:1.5.0
 androidx.window:window:1.5.0
-androidx.work:work-runtime-ktx:2.10.4
-androidx.work:work-runtime:2.10.4
-com.drewnoakes:metadata-extractor:2.21.0
-com.google.code.findbugs:jsr305:3.0.2
-com.google.errorprone:error_prone_annotations:2.28.0
-com.google.guava:failureaccess:1.0.2
-com.google.guava:guava:33.3.1-android
+androidx.work:work-runtime-ktx:2.12.0
+androidx.work:work-runtime:2.12.0
+com.drewnoakes:metadata-extractor:2.22.0
+com.google.code.gson:gson:2.14.0
+com.google.errorprone:error_prone_annotations:2.52.0
+com.google.guava:failureaccess:1.0.3
+com.google.guava:guava:33.8.0-android
 com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict-with-guava
-com.google.j2objc:j2objc-annotations:3.0.0
-com.hierynomus:asn-one:0.6.0
-com.hierynomus:smbj:0.14.0
-com.hierynomus:sshj:0.40.0
-com.squareup.okhttp3:okhttp:4.12.0
-com.squareup.okio:okio:3.6.0
-com.squareup.okio:okio-jvm:3.6.0
+com.google.j2objc:j2objc-annotations:3.1
+com.hierynomus:asn-one:0.8.0
+com.hierynomus:smbj:0.15.0
+com.hierynomus:sshj:0.50.0
+com.squareup.okhttp3:okhttp-android:5.5.1
+com.squareup.okhttp3:okhttp:5.5.1
+com.squareup.okio:okio-jvm:3.18.1
+com.squareup.okio:okio:3.18.1
 commons-codec:commons-codec:1.19.0
 commons-io:commons-io:2.21.0
 commons-net:commons-net:3.13.0
 cz.adaptech.tesseract4android:tesseract4android:4.9.0
 dev.snipme:highlights-jvm:1.1.0
 dev.snipme:highlights:1.1.0
-net.lingala.zip4j:zip4j:2.11.5
+net.lingala.zip4j:zip4j:2.12.0
 org.apache.commons:commons-compress:1.28.0
 org.apache.commons:commons-lang3:3.18.0
-org.jetbrains.kotlin:kotlin-stdlib-common:2.2.10
-org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22
-org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22
-org.jetbrains.kotlin:kotlin-stdlib:2.2.10
-org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2
-org.jetbrains.kotlinx:kotlinx-coroutines-bom:1.10.2
-org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.10.2
-org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2
-org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.10.2
-org.jetbrains.kotlinx:kotlinx-serialization-bom:1.9.0
-org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.9.0
-org.jetbrains.kotlinx:kotlinx-serialization-core:1.9.0
-org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.9.0
-org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0
+org.jetbrains.kotlin:kotlin-stdlib-common:2.5.0
+org.jetbrains.kotlin:kotlin-stdlib:2.5.0
+org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0
+org.jetbrains.kotlinx:kotlinx-coroutines-bom:1.11.0
+org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0
+org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0
+org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.11.0
+org.jetbrains.kotlinx:kotlinx-serialization-bom:1.13.0
+org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.13.0
+org.jetbrains.kotlinx:kotlinx-serialization-core:1.13.0
+org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.13.0
+org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0
 org.jetbrains:annotations:23.0.0
-org.jspecify:jspecify:1.0.0
+org.jspecify:jspecify:1.0.1
 
 OTHER LICENSES
 
 com.adobe.xmp:xmpcore:6.1.11 — BSD-3-Clause (declared by release metadata)
+com.artifex.mupdf:fitz:1.28.5 — AGPL-3.0-or-later
 com.backblaze.b2:b2-sdk-core:6.5.0 — MIT
-com.github.junrar:junrar:8.1.1 — UnRAR License
+com.github.junrar:junrar:8.1.2 — UnRAR License
+com.github.termux.termux-app:terminal-emulator:v0.118.3 — GPL-3.0-only
+com.github.termux.termux-app:terminal-view:v0.118.3 — GPL-3.0-only
 com.mpatric:mp3agic:0.9.1 — MIT
-com.rapid7.client:dcerpc:0.12.1 — BSD-3-Clause (upstream notice reproduced below)
+com.rapid7.client:dcerpc:0.12.13 — BSD-3-Clause (upstream notice reproduced below)
 dev.rikka.shizuku:aidl:13.1.5 — MIT
 dev.rikka.shizuku:api:13.1.5 — MIT
 dev.rikka.shizuku:provider:13.1.5 — MIT
 dev.rikka.shizuku:shared:13.1.5 — MIT
 net.dongliu:apk-parser:2.6.10 — BSD-2-Clause
-net.engio:mbassador:1.3.0 — MIT
-org.bouncycastle:bcpkix-jdk18on:1.80 — Bouncy Castle License (MIT)
-org.bouncycastle:bcprov-jdk18on:1.80.2 — Bouncy Castle License (MIT)
-org.bouncycastle:bcutil-jdk18on:1.80.2 — Bouncy Castle License (MIT)
-org.checkerframework:checker-qual:3.43.0 — MIT
-org.slf4j:slf4j-api:2.0.17 — MIT
-org.tukaani:xz:1.10 — 0BSD
+net.engio:mbassador:1.3.2 — MIT
+org.bouncycastle:bcpkix-jdk18on:1.87 — Bouncy Castle License (MIT)
+org.bouncycastle:bcprov-jdk18on:1.87 — Bouncy Castle License (MIT)
+org.bouncycastle:bcutil-jdk18on:1.87 — Bouncy Castle License (MIT)
+org.cryptomator:cryptolib:2.4.0 — AGPL-3.0
+org.cryptomator:siv-mode:1.6.1 — MIT, with Bouncy Castle code (MIT)
+org.slf4j:slf4j-api:2.0.20 — MIT
+org.tukaani:xz:1.13 — 0BSD
 
 ARTIFACT PROVENANCE
 
@@ -207,8 +219,8 @@ AndroidX Emoji2: https://developer.android.com/jetpack/androidx/releases/emoji2
 Other Maven artifacts: https://repo.maven.apache.org/maven2/
 Tesseract4Android artifact: https://jitpack.io/cz/adaptech/tesseract4android/tesseract4android/4.9.0/
 A coordinate group:artifact:version identifies the published POM and binary.
-For example, org.slf4j:slf4j-api:2.0.17 corresponds to:
-https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/2.0.17/
+For example, org.slf4j:slf4j-api:2.0.20 corresponds to:
+https://repo.maven.apache.org/maven2/org/slf4j/slf4j-api/2.0.20/
 License declarations were checked in each published POM or its parent POM,
 and against packaged LICENSE/NOTICE resources where available.
 
@@ -475,8 +487,8 @@ This product includes software developed at
 The Apache Software Foundation (https://www.apache.org/).
 
 ==============================================================================
-com.hierynomus:sshj:0.40.0 — NOTICE
-Source: https://raw.githubusercontent.com/hierynomus/sshj/v0.40.0/NOTICE
+com.hierynomus:sshj:0.50.0 — NOTICE
+Source: https://raw.githubusercontent.com/hierynomus/sshj/v0.50.0/NOTICE
 ==============================================================================
 
 sshj - SSHv2 library for Java
@@ -547,7 +559,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
 Media3 Sonic audio processor — Apache License 2.0 attribution
-Source: media3-common-1.11.0-sources.jar!/androidx/media3/common/audio/Sonic.java
+Source: media3-common-1.11.2-sources.jar!/androidx/media3/common/audio/Sonic.java
 ==============================================================================
 
 Copyright (C) 2017 The Android Open Source Project
@@ -609,8 +621,8 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-net.engio:mbassador:1.3.0 — MIT
-Source: https://raw.githubusercontent.com/bennidi/mbassador/1.3.0/LICENSE
+net.engio:mbassador:1.3.2 — MIT
+Source: https://raw.githubusercontent.com/bennidi/mbassador/60c153fb72868fc31e535852cf0c420022d26c2b/LICENSE
 ==============================================================================
 
 MIT License
@@ -657,8 +669,8 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-org.tukaani:xz:1.10 — 0BSD
-Source: https://raw.githubusercontent.com/tukaani-project/xz-java/v1.10/COPYING
+org.tukaani:xz:1.13 — 0BSD
+Source: https://raw.githubusercontent.com/tukaani-project/xz-java/v1.13/COPYING
 ==============================================================================
 
 Copyright (C) The XZ for Java authors and contributors
@@ -676,39 +688,11 @@ NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
 CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 ==============================================================================
-org.checkerframework:checker-qual:3.43.0 — MIT
-Source: checker-qual-3.43.0.jar!/META-INF/LICENSE.txt
+org.slf4j:slf4j-api:2.0.20 — MIT
+Source: slf4j-api-2.0.20.jar!/META-INF/LICENSE.txt
 ==============================================================================
 
-Checker Framework qualifiers
-Copyright 2004-present by the Checker Framework developers
-
-MIT License:
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-==============================================================================
-org.slf4j:slf4j-api:2.0.17 — MIT
-Source: slf4j-api-2.0.17.jar!/META-INF/LICENSE.txt
-==============================================================================
-
-Copyright (c) 2004-2022 QOS.ch Sarl (Switzerland)
+Copyright (c) 2004-2023 QOS.ch
 All rights reserved.
 
 Permission is hereby granted, free  of charge, to any person obtaining
@@ -731,10 +715,31 @@ OF CONTRACT, TORT OR OTHERWISE,  ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-org.bouncycastle:bcpkix-jdk18on:1.80
-org.bouncycastle:bcprov-jdk18on:1.80.2
-org.bouncycastle:bcutil-jdk18on:1.80.2 — Bouncy Castle License
-Source: bcprov-jdk18on-1.80.2-sources.jar!/org/bouncycastle/LICENSE.java (licenseText)
+org.bouncycastle:bcpkix-jdk18on:1.87
+org.bouncycastle:bcprov-jdk18on:1.87
+org.bouncycastle:bcutil-jdk18on:1.87 — Bouncy Castle License
+Source: META-INF/LICENSE.md in each of the three JARs
+==============================================================================
+
+MIT License (https://opensource.org/licenses/MIT)
+
+Copyright (c) 2000-2026 The Legion of the Bouncy Castle Inc. (https://www.bouncycastle.org).
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sub license, and/or sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions: The above copyright notice and this
+permission notice shall be included in all copies or substantial portions of the Software.
+
+**THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT
+NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
+OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.**
+
+==============================================================================
+Bouncy Castle code bundled in org.cryptomator:siv-mode:1.6.1
+Source: bcprov-jdk18on-1.80-sources.jar!/org/bouncycastle/LICENSE.java (licenseText)
 ==============================================================================
 
 Copyright (c) 2000-2023 The Legion of the Bouncy Castle Inc. (https://www.bouncycastle.org) 
@@ -756,8 +761,8 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-com.rapid7.client:dcerpc:0.12.1 — upstream LICENSE.txt
-Source: https://raw.githubusercontent.com/rapid7/smbj-rpc/dcerpc-0.12.1/LICENSE.txt
+com.rapid7.client:dcerpc:0.12.13 — upstream LICENSE.txt
+Source: https://raw.githubusercontent.com/rapid7/smbj-rpc/dcerpc-0.12.13/LICENSE.txt
 ==============================================================================
 
 Copyright 2017-2021, Rapid7, Inc.
@@ -778,7 +783,7 @@ modification, are permitted provided that the following conditions are met:
   may be used to endorse or promote products derived from this software
   without specific prior written permission.
 
-The preceding text is the complete LICENSE.txt at the dcerpc-0.12.1 tag.
+The preceding text is the complete LICENSE.txt at the dcerpc-0.12.13 tag.
 It identifies BSD-3-Clause but does not include a warranty paragraph.
 The standard BSD-3-Clause terms are also reproduced below.
 
@@ -814,8 +819,8 @@ Redistribution and use in source and binary forms, with or without modification,
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-com.github.junrar:junrar:8.1.1 — UnRAR License
-Source: https://github.com/junrar/junrar/blob/master/LICENSE (as referenced by the published POM)
+com.github.junrar:junrar:8.1.2 — UnRAR License
+Source: https://github.com/junrar/junrar/blob/v8.1.2/LICENSE
 ==============================================================================
 
  ******    *****   ******   UnRAR - free utility for RAR archives
@@ -1226,8 +1231,11 @@ github.com/aperturerobotics/jacobsa-crypto v1.1.0
 Copyright 2012 Aaron Jacobs. All Rights Reserved.
 Licensed under the Apache License, Version 2.0 (full text above).
 
-OkHttp 4.12.0 — okhttp3/internal/publicsuffix/NOTICE
-Note that publicsuffixes.gz is compiled from The Public Suffix List:
+OkHttp 5.5.1 — okhttp-android-5.5.1.aar!/assets/PublicSuffixDatabase.list
+Source: https://github.com/lysine-dev/okhttp/blob/parent-5.5.1/okhttp/src/jvmTest/resources/okhttp3/internal/publicsuffix/public_suffix_list.dat
+Notice: https://github.com/lysine-dev/okhttp/blob/parent-5.5.1/okhttp/src/jvmTest/resources/okhttp3/internal/publicsuffix/NOTICE
+
+Note that public_suffix_list.dat is compiled from The Public Suffix List:
 https://publicsuffix.org/list/public_suffix_list.dat
 
 It is subject to the terms of the Mozilla Public License, v. 2.0:
@@ -1607,8 +1615,8 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
   This Source Code Form is "Incompatible With Secondary Licenses", as
   defined by the Mozilla Public License, v. 2.0.
 
-Cryptomator cryptolib 2.2.0 (org.cryptomator:cryptolib:2.2.0)
-Source: https://github.com/cryptomator/cryptolib/tree/2.2.0
+Cryptomator cryptolib 2.4.0 (org.cryptomator:cryptolib:2.4.0)
+Source: https://github.com/cryptomator/cryptolib/tree/2.4.0
 Copyright (c) Sebastian Stenzel and contributors.
 
                     GNU AFFERO GENERAL PUBLIC LICENSE
@@ -2272,8 +2280,8 @@ specific requirements.
 if any, to sign a "copyright disclaimer" for the program, if necessary.
 For more information on this, and how to apply and follow the GNU AGPL, see
 <http://www.gnu.org/licenses/>.
-Cryptomator SIV Mode 1.5.2 (org.cryptomator:siv-mode:1.5.2)
-Source: https://github.com/cryptomator/siv-mode/tree/1.5.2/LICENSE
+Cryptomator SIV Mode 1.6.1 (org.cryptomator:siv-mode:1.6.1)
+Source: https://github.com/cryptomator/siv-mode/blob/1.6.1/LICENSE
 
 MIT License
 
@@ -9187,9 +9195,9 @@ this source code in a product, acknowledgment is not required but would
 be appreciated.
 
 ==============================================================================
-LunaCrypt 0.6.0 — GPL-3.0-only
+LunaCrypt 0.6.1 — GPL-3.0-only
 Copyright (c) 2026 LunaCrypt contributors.
-Source: https://github.com/LunaFOSS/lunacrypt/tree/1fa2498498b312a60faa4865b3aeccf0e93ea1c4
+Source: https://github.com/LunaFOSS/lunacrypt/tree/dc87cc9b25ea76b3355afb281ecc455efdc1c2f0
 ==============================================================================
 
 The GNU General Public License version 3 appears above. This build excludes
@@ -9209,7 +9217,7 @@ On 32-bit Android shared storage Luna's compatibility adapter uses libc for lock
 LunaCrypt and LunaLockbox Android runtime crates
 
 aead 0.6.1 — MIT OR Apache-2.0
-aes 0.9.2 — MIT OR Apache-2.0
+aes 0.9.4 — MIT OR Apache-2.0
 aes-gcm-siv 0.12.1 — MIT OR Apache-2.0
 ambient-authority 0.0.2 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 argon2 0.6.0 — MIT OR Apache-2.0
@@ -9230,7 +9238,7 @@ cpubits 0.1.1 — MIT OR Apache-2.0
 cpufeatures 0.3.1 — MIT OR Apache-2.0
 crypto-common 0.2.2 — MIT OR Apache-2.0
 ctr 0.10.1 — MIT OR Apache-2.0
-ctutils 0.4.8 — Apache-2.0 OR MIT
+ctutils 0.4.9 — Apache-2.0 OR MIT
 deranged 0.5.9 — MIT OR Apache-2.0
 digest 0.11.3 — MIT OR Apache-2.0
 errno 0.3.15 — MIT OR Apache-2.0
@@ -9253,7 +9261,6 @@ linux-raw-sys 0.12.1 — Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
 maybe-owned 0.3.4 — MIT OR Apache-2.0
 memchr 2.8.4 — Unlicense OR MIT
 memmap2 0.9.12 — MIT OR Apache-2.0
-nix 0.31.4 — MIT (64-bit Android)
 nix 0.32.0 — MIT (64-bit Android)
 num-conv 0.2.2 — MIT OR Apache-2.0
 once_cell 1.21.4 — MIT OR Apache-2.0
@@ -9267,8 +9274,8 @@ secrecy 0.10.3 — Apache-2.0 OR MIT
 serde 1.0.230 — MIT OR Apache-2.0
 serde_core 1.0.230 — MIT OR Apache-2.0
 serde_json 1.0.157 — MIT OR Apache-2.0
-sha2 0.11.0 — MIT OR Apache-2.0
-thiserror 2.0.21 — MIT OR Apache-2.0
+sha2 0.11.3 — MIT OR Apache-2.0
+thiserror 2.0.31 — MIT OR Apache-2.0
 time 0.3.55 — MIT OR Apache-2.0
 time-core 0.1.9 — MIT OR Apache-2.0
 tinyvec 1.13.3 — Zlib OR Apache-2.0 OR MIT
@@ -9285,7 +9292,7 @@ proc-macro2 1.0.107 — MIT OR Apache-2.0
 quote 1.0.47 — MIT OR Apache-2.0
 serde_derive 1.0.230 — MIT OR Apache-2.0
 syn 2.0.119 and 3.0.10 — MIT OR Apache-2.0
-thiserror-impl 2.0.21 — MIT OR Apache-2.0
+thiserror-impl 2.0.31 — MIT OR Apache-2.0
 unicode-ident 1.0.27 — (MIT OR Apache-2.0) AND Unicode-3.0
 zeroize_derive 1.5.0 — Apache-2.0 OR MIT
 
@@ -9500,7 +9507,7 @@ unicode-ident-1.0.27: LICENSE-MIT
 proc-macro2-1.0.107: LICENSE-MIT
 quote-1.0.47: LICENSE-MIT
 syn-3.0.10: LICENSE-MIT
-thiserror-impl-2.0.21: LICENSE-MIT
+thiserror-impl-2.0.31: LICENSE-MIT
 ==============================================================================
 
 Permission is hereby granted, free of charge, to any
@@ -9614,7 +9621,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-aes 0.9.2: LICENSE-MIT
+aes 0.9.4: LICENSE-MIT
 ==============================================================================
 
 Copyright (c) 2018-2024 The RustCrypto Project Developers
@@ -9962,7 +9969,7 @@ serde 1.0.230: LICENSE-MIT
 serde_core 1.0.230: LICENSE-MIT
 serde_derive 1.0.230: LICENSE-MIT
 serde_json 1.0.157: LICENSE-MIT
-thiserror 2.0.21: LICENSE-MIT
+thiserror 2.0.31: LICENSE-MIT
 zmij 1.0.23: LICENSE-MIT
 ==============================================================================
 
@@ -10504,7 +10511,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-ctutils 0.4.8: LICENSE-MIT
+ctutils 0.4.9: LICENSE-MIT
 ==============================================================================
 
 Copyright (c) 2025-2026 The RustCrypto Project Developers
@@ -11122,32 +11129,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-nix 0.31.4: LICENSE
-==============================================================================
-
-The MIT License (MIT)
-
-Copyright (c) 2015 Carl Lerche + nix-rust Authors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in
-all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-THE SOFTWARE.
-
-==============================================================================
 poly1305 0.9.1: LICENSE-MIT
 ==============================================================================
 
@@ -11302,7 +11283,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-sha2 0.11.0: LICENSE-MIT
+sha2 0.11.3: LICENSE-MIT
 ==============================================================================
 
 Copyright (c) 2016-2026 The RustCrypto Project Developers

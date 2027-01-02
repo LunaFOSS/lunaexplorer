@@ -68,20 +68,15 @@ class ArchiveRewriteTest {
     }
 
     @Test fun `renaming a member does not rename one whose name it prefixes`() {
-        // zip4j renames by prefix: renameFile("doc", "paper") beside "document.txt" also produces
-        // "paperument.txt". The rewriter must refuse up front instead of calling the library.
         val archive = place("bundle.zip", zip("doc" to "short", "document.txt" to "longer"))
 
-        val failure = refusal(archive, ArchiveEdits(renamed = mapOf("doc" to "paper")))
+        val now = rewritten(archive, ArchiveEdits(renamed = mapOf("doc" to "paper")))
 
-        assertTrue("A rename that would touch another member must be refused, not attempted",
-            failure is StorageException)
-        // The message proves the prefix guard refused it, not the post-rewrite verification.
-        assertTrue("The guard must be what refuses it, naming the member it would have hit: " +
-            "${failure?.message}",
-            failure?.message?.contains("would also rename") == true &&
-                failure?.message?.contains("document.txt") == true)
-        assertEquals("Nothing may have changed", setOf("doc", "document.txt"), membersOf(archive).keys)
+        assertEquals(setOf("paper", "document.txt"), membersOf(now).keys)
+        ZipFile(localCopy(now)).use { zip ->
+            assertEquals("short", zip.getInputStream(zip.getFileHeader("paper")).bufferedReader().use { it.readText() })
+            assertEquals("longer", zip.getInputStream(zip.getFileHeader("document.txt")).bufferedReader().use { it.readText() })
+        }
     }
 
     @Test fun `renaming a member that prefixes nothing goes through`() {
@@ -216,15 +211,12 @@ class ArchiveRewriteTest {
         assertEquals(setOf("docs/a.txt"), membersOf(now).keys)
     }
 
-    @Test fun `renaming a file is refused when a folder shares its name`() {
-        // zip4j's prefix rename of the file "docs" would also re-home "docs/a.txt".
+    @Test fun `renaming a file leaves a folder sharing its name in place`() {
         val archive = place("bundle.zip", zip("docs" to "i am a file", "docs/a.txt" to "a"))
 
-        val failure = refusal(archive, ArchiveEdits(renamed = mapOf("docs" to "notes")))
+        val now = rewritten(archive, ArchiveEdits(renamed = mapOf("docs" to "notes")))
 
-        assertTrue("It must say what it would have disturbed: ${failure?.message}",
-            failure is StorageException && failure.message?.contains("docs/a.txt") == true)
-        assertEquals("And nothing may have moved", setOf("docs", "docs/a.txt"), membersOf(archive).keys)
+        assertEquals(setOf("notes", "docs/a.txt"), membersOf(now).keys)
     }
 
     @Test fun `a folder stored with backslashes renames completely`() {

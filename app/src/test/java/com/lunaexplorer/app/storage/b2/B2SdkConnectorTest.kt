@@ -79,7 +79,7 @@ class B2SdkConnectorTest {
     }
 
     @Test fun `a key held to one bucket reports it without asking for the list`() {
-        b2.restrictedTo = "photos"
+        b2.restrictedTo = listOf("photos")
 
         val session = connect()
 
@@ -87,6 +87,67 @@ class B2SdkConnectorTest {
         assertEquals(listOf(B2BucketInfo("id-photos", "photos")), session.summary.buckets)
         assertEquals(StorageError.NOT_FOUND, failureOf { session.bucket("documents") }.reason)
         assertEquals(0, b2.calls("b2_list_buckets"))
+    }
+
+    @Test fun `a multi-bucket key retains restrictions across token renewal and reads the correct bucket`() {
+        b2.restrictedTo = listOf("photos", "documents", null)
+        b2.namePrefix = "Shared/"
+        b2.capabilities = listOf("listFiles", "readFiles")
+        val id = b2.store("documents", "Shared/file", BYTES)
+        val session = connect()
+        val allowed = listOf(B2BucketInfo("id-photos", "photos"), B2BucketInfo("id-documents", "documents"))
+        assertEquals(allowed, session.buckets())
+        assertEquals(allowed, session.summary.buckets)
+        assertEquals("Shared/", session.summary.namePrefix)
+        assertFalse(session.summary.can("writeFiles"))
+        assertEquals(StorageError.NOT_FOUND, failureOf { session.bucket("other") }.reason)
+        val documents = session.bucket("documents")
+        b2.expireTokens()
+
+        val file = documents.list("Shared/", "/", null, 10).items.single()
+        assertEquals(id, file.fileId)
+        assertArrayEquals(BYTES, documents.open(file).use { it.readBytes() })
+        assertEquals(2, b2.calls("b2_authorize_account"))
+        assertEquals(0, b2.calls("b2_list_buckets"))
+    }
+
+    @Test fun `no named buckets is distinct from unrestricted access`() {
+        b2.restrictedTo = listOf(null)
+        val session = connect()
+        assertEquals(emptyList<B2BucketInfo>(), session.buckets())
+        assertEquals(StorageError.NOT_FOUND, failureOf { session.bucket("photos") }.reason)
+        assertEquals(0, b2.calls("b2_list_buckets"))
+    }
+
+    @Test fun `a malformed scope fails closed without leaking authorization data`() {
+        b2.omitBuckets = true
+        val problem = failureOf { connect() }
+        assertEquals(StorageError.IO, problem.reason)
+        val diagnostics = log.snapshot().text + generateSequence<Throwable>(problem) { it.cause }.joinToString()
+        b2.secrets.forEach { assertFalse(diagnostics.contains(it)) }
+        assertEquals(0, b2.calls("b2_list_buckets"))
+    }
+
+    @Test fun `authorization keeps daily caps distinct from key rejection and hides error details`() {
+        b2.failNext("b2_authorize_account", Fault.Refuse(403, "transaction_cap_exceeded"))
+        assertEquals(StorageError.RATE_LIMITED, failureOf { connect() }.reason)
+
+        b2.failNext("b2_authorize_account", Fault.Refuse(400, APPLICATION_KEY))
+        val problem = failureOf { connect() }
+        val diagnostics = log.snapshot().text + generateSequence<Throwable>(problem) { it.cause }.joinToString()
+        assertFalse(diagnostics.contains(APPLICATION_KEY))
+    }
+
+    @Test fun `a change to bucket access on refresh ends the old session`() {
+        b2.restrictedTo = listOf("photos", "documents")
+        val session = connect()
+        val photos = session.bucket("photos")
+        b2.restrictedTo = listOf("documents")
+        b2.expireTokens()
+
+        assertEquals(StorageError.AUTH, failureOf { photos.list("", "/", null, 10) }.reason)
+        assertFalse(session.alive())
+        assertEquals(1, b2.calls("b2_list_file_names"))
     }
 
     @Test fun `a key for the whole account lists its buckets`() {
@@ -547,13 +608,15 @@ class B2SdkConnectorTest {
 
     private class Received(val name: String, val headers: Map<String, String>, val body: ByteArray, val trailer: String, val number: Int)
 
-    /** Speaks version 2 of the native API, the one this SDK release calls. */
     private class FakeB2 {
         private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         private val pool = Executors.newCachedThreadPool()
         val url get() = "http://127.0.0.1:${server.address.port}"
         var downloadUrl: String? = null
-        var restrictedTo: String? = null
+        @Volatile var restrictedTo: List<String?>? = null
+        var namePrefix: String? = null
+        var capabilities = listOf("listBuckets", "listFiles", "readFiles", "writeFiles", "deleteFiles")
+        var omitBuckets = false
         @Volatile var ignoreRanges = false
         @Volatile var refuseEveryToken = false
         val secrets: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
@@ -737,17 +800,34 @@ class B2SdkConnectorTest {
         }
 
         private fun authorize(exchange: HttpExchange, authorization: String) {
+            if (exchange.requestMethod != "GET" || exchange.requestURI.path != "/b2api/v4/b2_authorize_account")
+                return refuse(exchange, 401, "unsupported")
             val expected = "Basic " + java.util.Base64.getEncoder().encodeToString("004keyid:$APPLICATION_KEY".toByteArray())
             if (authorization != expected) return refuse(exchange, 401, "bad_auth_token")
             val fresh = secret("account")
             synchronized(this) { token = fresh }
             reply(exchange, buildJsonObject {
-                put("accountId", "acct"); put("authorizationToken", fresh); put("apiUrl", url)
-                put("downloadUrl", downloadUrl ?: url); put("recommendedPartSize", 100_000_000); put("absoluteMinimumPartSize", 5_000_000)
-                put("s3ApiUrl", "https://s3.example.invalid")
-                putJsonObject("allowed") {
-                    putJsonArray("capabilities") { listOf("listBuckets", "listFiles", "readFiles", "writeFiles", "deleteFiles").forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } }
-                    put("bucketId", restrictedTo?.let { "id-$it" }); put("bucketName", restrictedTo); put("namePrefix", null as String?)
+                put("accountId", "acct"); put("authorizationToken", fresh)
+                putJsonObject("apiInfo") {
+                    putJsonObject("groupsApi") { put("infoType", "groupsApi") }
+                    putJsonObject("storageApi") {
+                        put("apiUrl", url); put("downloadUrl", downloadUrl ?: url)
+                        put("recommendedPartSize", 100_000_000); put("absoluteMinimumPartSize", 5_000_000)
+                        put("s3ApiUrl", "https://s3.example.invalid")
+                        putJsonObject("allowed") {
+                            putJsonArray("capabilities") { capabilities.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } }
+                            put("namePrefix", namePrefix)
+                            val buckets = restrictedTo
+                            if (!omitBuckets) {
+                                if (buckets == null) put("buckets", null as String?)
+                                else putJsonArray("buckets") {
+                                    buckets.forEach { name ->
+                                        add(buildJsonObject { put("id", "id-$name"); put("name", name) })
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             })
         }

@@ -27,7 +27,8 @@ internal class PlaybackSession(
 ) {
     var session: MediaSession? = null
         private set
-    private var started = false
+    var started = false
+        private set
     private var vaultControls: VaultPlaybackControls? = null
     private var revokeControls: (() -> Unit)? = null
 
@@ -53,7 +54,10 @@ internal class PlaybackSession(
         controls?.attach()
         vaultControls = controls
         revokeControls = { active = false }
-        BackgroundPlayback.publish(built, onRefused)
+        BackgroundPlayback.publish(built) {
+            started = false
+            onRefused()
+        }
     }
 
     fun close() {

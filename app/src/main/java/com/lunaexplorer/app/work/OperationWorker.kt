@@ -1,17 +1,18 @@
 package com.lunaexplorer.app.work
 
 import android.content.Context
-import com.lunaexplorer.app.storage.TemporaryCopyBatch
 import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import com.lunaexplorer.app.AppGraph
 import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.data.JournalRecord
 import com.lunaexplorer.app.debug.DebugLog
 import com.lunaexplorer.app.model.OperationProgress
 import com.lunaexplorer.app.storage.LunaDocumentsProvider
+import com.lunaexplorer.app.storage.TemporaryCopyBatch
 import com.lunaexplorer.core.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -57,29 +58,34 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
         graph.prepareForWork()
         // A helper still starting would send an operation on Android/data to Android itself, which refuses it.
         graph.shizuku.settled()
+        drain(graph.database.transferLimits())
+    }
+
+    private suspend fun enterForeground(): Boolean {
         try {
             setForeground(foreground("Preparing file operations"))
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) {
-            // Nothing has been mutated yet, so the requests stay queued for the retry.
-            graph.database.deferQueued("Waiting for Android to allow background execution: ${error.message ?: error.javaClass.simpleName}")
-            return@withLock Result.retry()
+        catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            graph.database.deferQueued("Waiting for Android to allow background execution")
+            return false
         }
-        drain(graph.database.transferLimits())
-        Result.success()
+        return true
     }
 
-    // One WorkManager owner handles recovery, foreground service and all live requests.
-    private suspend fun drain(limits: TransferLimits) = coroutineScope {
+    // Transfer jobs can finish while draining, but cannot start while this worker holds execution.
+    private suspend fun drain(limits: TransferLimits): Result = coroutineScope {
+        var foreground = false
         val running = mutableMapOf<String, Pair<OperationScheduling.Reservation, Job>>()
         val wake = Channel<Unit>(Channel.CONFLATED)
+        val reservations = launch { graph.queue.userTransfer.collect { wake.trySend(Unit) } }
         val observer = launch {
             graph.database.queue.map { rows -> rows.filter { it.status == "QUEUED" }.map { it.id } }
                 .distinctUntilChanged().collect { wake.trySend(Unit) }
         }
         val notices = launch {
             graph.database.queue.map { rows ->
-                rows.filter { it.status == "RUNNING" }.map { row ->
+                rows.filter { it.status == "RUNNING" && it.id != graph.queue.userTransfer.value?.id }.map { row ->
                     when {
                         row.cancelling -> OperationProgress("Cancelling")
                         else -> row.progress ?: OperationProgress("Preparing")
@@ -99,12 +105,15 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                 running.entries.removeAll { it.value.second.isCompleted }
                 val pending = graph.database.queuedRequests()
                 if (pending.isEmpty() && running.isEmpty()) break
+                val transfer = graph.queue.userTransfer.value
                 val plan = OperationScheduling(graph.providers)
+                val slots = if (transfer == null) limits.operations else limits.operations - 1
+                if (transfer != null) plan.reserve(transfer.reservation)
                 running.values.forEach { plan.reserve(it.first) }
                 val waiting = mutableMapOf<String, String>()
                 for (candidate in pending) {
                     ensureActive()
-                    if (running.size >= limits.operations) {
+                    if (running.size >= slots) {
                         waiting[candidate.id] = "Waiting for an available slot"
                         continue
                     }
@@ -112,24 +121,42 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
                     if (!plan.reserve(reservation)) {
                         waiting[candidate.id] = "Waiting for related file operations"
                     } else {
+                        if (!foreground) {
+                            if (!enterForeground()) return@coroutineScope Result.retry()
+                            foreground = true
+                        }
                         val claimed = graph.database.claimNext(candidate.id) ?: continue
                         val control = OperationControl(graph.providers, limits, graph.queue.transfers)
-                        val job = launch { execute(claimed, control) }
+                        val job = launch { OperationRunner(applicationContext, graph).execute(claimed, control) }
                         running[claimed.id] = reservation to job
                         job.invokeOnCompletion { wake.trySend(Unit) }
                     }
                 }
                 graph.database.waiting(waiting)
+                // The transfer job wakes queued work on exit. Don't spend dataSync time just waiting for it.
+                if (running.isEmpty() && transfer != null) break
                 if (running.isNotEmpty()) wake.receive()
             }
+            Result.success()
         } finally {
+            reservations.cancel()
             observer.cancel()
             notices.cancel()
         }
     }
 
+    override suspend fun getForegroundInfo(): ForegroundInfo = foreground("File operations")
+    private fun foreground(text: String): ForegroundInfo {
+        val notice = notifications.build(OperationProgress(text))
+        return if (Build.VERSION.SDK_INT >= 29)
+            ForegroundInfo(OperationNotifications.ID, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        else ForegroundInfo(OperationNotifications.ID, notice)
+    }
+}
+
+internal class OperationRunner(private val applicationContext: Context, private val graph: AppGraph) {
     @OptIn(InternalCoroutinesApi::class)
-    private suspend fun execute(queued: OperationRequest, control: OperationControl) {
+    suspend fun execute(queued: OperationRequest, control: OperationControl) {
         // Transfers already queued before the preference existed retain their original checks.
         val request = if (queued.verify != null) queued else queued.copy(verify = when (queued.type) {
             OperationType.CREATE_ARCHIVE, OperationType.EXTRACT_ARCHIVE -> queued.deleteAfterArchive || queued.involvesVault
@@ -306,13 +333,6 @@ class OperationWorker(context: Context, parameters: WorkerParameters) : Coroutin
             val title = graph.database.procedureRuns.value.firstOrNull { it.id == request.id }?.title ?: "Procedure"
             ProcedureNotifications(applicationContext).post(request, title, status, detail)
         }
-    }
-    override suspend fun getForegroundInfo(): ForegroundInfo = foreground("File operations")
-    private fun foreground(text: String): ForegroundInfo {
-        val notice = notifications.build(OperationProgress(text))
-        return if (Build.VERSION.SDK_INT >= 29)
-            ForegroundInfo(OperationNotifications.ID, notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        else ForegroundInfo(OperationNotifications.ID, notice)
     }
 }
 

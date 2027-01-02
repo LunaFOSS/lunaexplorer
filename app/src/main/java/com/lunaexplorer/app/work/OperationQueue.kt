@@ -1,15 +1,18 @@
 package com.lunaexplorer.app.work
 
 import android.content.Context
+import android.os.Build
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.Operation
 import androidx.work.WorkManager
 import androidx.work.await
+import com.lunaexplorer.app.LunaApplication
 import com.lunaexplorer.app.data.LunaDatabase
 import com.lunaexplorer.app.model.StoredProcedure
 import com.lunaexplorer.core.ConflictPolicy
 import com.lunaexplorer.core.OperationRequest
+import com.lunaexplorer.core.OperationScheduling
 import com.lunaexplorer.core.OperationType
 import com.lunaexplorer.core.requiresCurrentFolder
 import kotlinx.coroutines.CancellationException
@@ -17,9 +20,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
@@ -30,6 +35,8 @@ internal class TransferVerification(val enabled: Boolean) : AbstractCoroutineCon
 class OperationQueue(private val context: Context, private val database: LunaDatabase,
     internal val discardFinishedInputs: suspend () -> Unit = {}) {
     internal val execution = Mutex()
+    internal class Transfer(val id: String, val reservation: OperationScheduling.Reservation)
+    internal val userTransfer = MutableStateFlow<Transfer?>(null)
     internal val transfers = com.lunaexplorer.core.TransferPool()
     internal class Running(private val job: Job, val control: com.lunaexplorer.core.OperationControl, val vaults: Set<String>) {
         @Volatile var cancelledByUser = false
@@ -55,13 +62,13 @@ class OperationQueue(private val context: Context, private val database: LunaDat
         return request.copy(verify = currentCoroutineContext()[TransferVerification]?.enabled ?: verifyByDefault())
     }
     suspend fun reconnect() {
-        // A live worker holds this mutex. If none does, RUNNING rows belong to an earlier process.
+        // A transfer job releases this lock after reserving its paths.
         if (execution.tryLock()) {
             try { recoverInterrupted() } finally { execution.unlock() }
         }
         if (database.hasQueued()) schedule()
     }
-    suspend fun enqueue(request: OperationRequest, title: String, secret: String = "") {
+    suspend fun enqueue(request: OperationRequest, title: String, secret: String = "", userInitiated: Boolean = false) {
         currentCoroutineContext().ensureActive()
         val resolved = resolveVerification(request)
         withContext(NonCancellable) {
@@ -70,7 +77,13 @@ class OperationQueue(private val context: Context, private val database: LunaDat
                 forgetSecret(request.id)
                 throw failure
             }
-            schedule()
+            if (userInitiated && Build.VERSION.SDK_INT >= 34 && !execution.isLocked &&
+                userTransfer.value == null && context is LunaApplication &&
+                resolved.userTransferCandidate(context.graph.providers) && TransferJobService.schedule(context, resolved.id)) {
+                // A delayed fallback outside the work chain cannot hold up unrelated requests.
+                WorkManager.getInstance(context).enqueue(OneTimeWorkRequestBuilder<OperationWorker>()
+                    .setInitialDelay(10, TimeUnit.SECONDS).addTag("luna-file-operations").build())
+            } else schedule()
         }
     }
     suspend fun closeVault(providerId: String): Boolean {
@@ -119,7 +132,7 @@ class OperationQueue(private val context: Context, private val database: LunaDat
         return added
     }
     internal suspend fun recoverInterrupted() {
-        database.recoverInterrupted().forEach { request ->
+        database.recoverInterrupted(userTransfer.value?.id).forEach { request ->
             val run = database.procedureRuns.value.firstOrNull { it.id == request.id }
             if (run != null) ProcedureNotifications(context).post(request, run.title, run.status, run.detail)
         }

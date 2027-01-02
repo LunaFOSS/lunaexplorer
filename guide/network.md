@@ -51,6 +51,8 @@ Luna supports creating folders, uploads, downloads, renames, moves, deletion and
 
 Set up browsing under **Settings → Network → SFTP** or shell access under **Settings → Network → SSH**. Open a saved SFTP location in **Locations** or choose an SSH account in **Terminal**. Both use the same saved servers, login credentials and trusted host keys. A server can allow one service without the other.
 
+If a legacy server fails during negotiation, check that it offers current SSH algorithms and host keys. An RSA key can use RSA-SHA2 signatures.
+
 1. Enter the host, port (normally `22`) and user. For SFTP, set the starting folder as the server presents it to this account.
 2. Supply a password or choose **SSH key → Import private key** for a key file up to 64 KiB. For an encrypted key, also enter its passphrase.
 3. Test the connection. Compare the SHA-256 fingerprint with the host key supplied by the server administrator before tapping **Trust host key**. If a remembered key changes, confirm the replacement independently before using **More options → Forget host key**. Trust the verified key to enable **Save**.
@@ -78,7 +80,7 @@ If Android cannot verify the server certificate, use **Test connection** or **Re
 
 ### Backblaze B2
 
-Open **Network → Backblaze B2 → Add a B2 account**. Enter a name, **Key ID** and **Application key**. Supply **Bucket** for one bucket or leave it blank to list the buckets available to the key. A key restricted to one bucket may need its name entered directly. The key’s capabilities determine which operations succeed.
+Open **Network → Backblaze B2 → Add a B2 account**. Enter a name, **Key ID** and **Application key**. Luna supports keys for one bucket, multiple buckets or the whole account. Leave **Bucket** blank to browse the buckets available to the key, or enter one allowed bucket name to open it directly. The key’s file prefix and capabilities still apply.
 
 Luna saves B2 folder listings on this device. Use **Refresh** after uploading or deleting from another client. **Clear cached lists** in B2 settings removes the saved listings for all accounts. To clear one account, open it and use **More options → Clear cached lists**. The next visit reads from the service again. A folder in B2 is a prefix shared by object names, so it may disappear when you remove its last file.
 

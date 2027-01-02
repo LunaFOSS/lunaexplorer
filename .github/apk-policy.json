@@ -21,6 +21,7 @@
     "android.permission.RECEIVE_BOOT_COMPLETED": null,
     "android.permission.REQUEST_DELETE_PACKAGES": null,
     "android.permission.REQUEST_INSTALL_PACKAGES": null,
+    "android.permission.RUN_USER_INITIATED_JOBS": null,
     "android.permission.USE_BIOMETRIC": null,
     "android.permission.USE_FINGERPRINT": null,
     "android.permission.WAKE_LOCK": null,

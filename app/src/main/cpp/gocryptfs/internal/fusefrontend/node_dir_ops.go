@@ -17,9 +17,9 @@ import (
 // should be a handle to the parent directory, cName is the name of the new
 // directory and mode specifies the access permissions to use.
 // If DeterministicNames is set, the diriv file is NOT created.
-func (rn *RootNode) mkdirWithIv(dirfd int, cName string, mode uint32) error {
+func (rn *RootNode) mkdirWithIv(dirfd int, cName string, mode uint32) (rolledBack bool, err error) {
 	if rn.args.PlaintextNames || rn.args.DeterministicNames {
-		return unix.Mkdirat(dirfd, cName, mode)
+		return false, unix.Mkdirat(dirfd, cName, mode)
 	}
 
 	// Between the creation of the directory and the creation of gocryptfs.diriv
@@ -27,9 +27,9 @@ func (rn *RootNode) mkdirWithIv(dirfd int, cName string, mode uint32) error {
 	// from seeing it.
 	rn.dirIVLock.Lock()
 	defer rn.dirIVLock.Unlock()
-	err := unix.Mkdirat(dirfd, cName, mode)
+	err = unix.Mkdirat(dirfd, cName, mode)
 	if err != nil {
-		return err
+		return false, err
 	}
 	dirfd2, err := syscallcompat.Openat(dirfd, cName, syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscallcompat.O_PATH, 0)
 	if err == nil {
@@ -40,10 +40,11 @@ func (rn *RootNode) mkdirWithIv(dirfd int, cName string, mode uint32) error {
 	if err != nil {
 		// Delete inconsistent directory (missing gocryptfs.diriv!)
 		if syscallcompat.Unlinkat(dirfd, cName, unix.AT_REMOVEDIR) != nil {
-			return unix.EIO
+			return false, unix.EIO
 		}
+		return true, err
 	}
-	return err
+	return false, nil
 }
 
 // Mkdir - FUSE call. Create a directory at "newPath" with permissions "mode".
@@ -65,26 +66,18 @@ func (rn *RootNode) Mkdir(name string, mode uint32) error {
 		mode |= 0700
 	}
 
-	// Handle long file name
-	if !rn.args.PlaintextNames && nametransform.IsLongContent(cName) {
-		// Create ".name"
-		err := rn.nameTransform.WriteLongNameAt(dirfd, cName, name)
-		if err != nil {
+	longName := !rn.args.PlaintextNames && nametransform.IsLongContent(cName)
+	if longName {
+		if err := rn.nameTransform.WriteLongNameAt(dirfd, cName, name); err != nil {
 			return err
 		}
-		// Create directory & rollback .name file on error
-		err = rn.mkdirWithIv(dirfd, cName, mode)
-		if err != nil {
-			if definiteNamespaceFailure(err) && nametransform.DeleteLongNameAt(dirfd, cName) != nil {
-				return unix.EIO
-			}
-			return err
+	}
+	rolledBack, err := rn.mkdirWithIv(dirfd, cName, mode)
+	if err != nil {
+		if longName && (rolledBack || definiteNamespaceFailure(err)) && nametransform.DeleteLongNameAt(dirfd, cName) != nil {
+			return unix.EIO
 		}
-	} else {
-		err := rn.mkdirWithIv(dirfd, cName, mode)
-		if err != nil {
-			return err
-		}
+		return err
 	}
 
 	// Fill `st`

@@ -21,7 +21,7 @@ require(!hasReleaseSigning || !signReleaseWithDebugKey) {
 
 android {
     namespace = "com.lunaexplorer.app"
-    compileSdk = 37
+    compileSdk { version = release(37) { minorApiLevel = 1 } }
     ndkVersion = "30.0.16248370"
     externalNativeBuild {
         cmake {
@@ -33,8 +33,8 @@ android {
         applicationId = "com.lunaexplorer.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 36
-        versionName = "1.24.0"
+        versionCode = 37
+        versionName = "1.25.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         externalNativeBuild.cmake {
             arguments += "-DLUNA_ASS_SOURCE_CACHE=${layout.buildDirectory.dir("ass-sources").get().asFile.absolutePath}"
@@ -44,6 +44,8 @@ android {
     buildFeatures { compose = true; aidl = true }
     // The terminal renderer uses Luna's existing PTY.
     packaging.jniLibs.excludes += "**/libtermux.so"
+    // All three Bouncy Castle artifacts carry the same license.
+    packaging.resources.pickFirsts += "META-INF/LICENSE.md"
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -84,38 +86,37 @@ composeCompiler {
 
 dependencies {
     implementation(project(":core"))
-    implementation(platform("androidx.compose:compose-bom:2026.08.00"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended:1.7.8")
     debugImplementation("androidx.compose.ui:ui-tooling")
-    implementation("androidx.activity:activity-compose:1.11.0")
-    implementation("androidx.core:core-ktx:1.17.0")
-    implementation("androidx.emoji2:emoji2:1.4.0")
+    implementation("androidx.activity:activity-compose:1.13.1")
+    implementation("androidx.core:core-ktx:1.20.0")
+    implementation("androidx.emoji2:emoji2:1.7.0")
     implementation("androidx.exifinterface:exifinterface:1.4.2")
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("com.github.termux.termux-app:terminal-view:v0.118.3")
     implementation("com.artifex.mupdf:fitz:1.28.5")
     implementation("cz.adaptech.tesseract4android:tesseract4android:4.9.0")
-    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.3")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.9.3")
-    implementation("androidx.work:work-runtime-ktx:2.10.4")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
-    implementation("com.hierynomus:smbj:0.14.0")
+    implementation("androidx.lifecycle:lifecycle-process:2.11.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.11.1")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
+    implementation("androidx.work:work-runtime-ktx:2.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+    implementation("com.hierynomus:smbj:0.15.0")
     implementation("commons-net:commons-net:3.13.0")
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
-    implementation("com.hierynomus:sshj:0.40.0")
-    implementation("org.bouncycastle:bcprov-jdk18on:1.80.2")
-    implementation("org.bouncycastle:bcpkix-jdk18on:1.80")
-    implementation("org.cryptomator:cryptolib:2.2.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
+    implementation("com.hierynomus:sshj:0.50.0")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+    implementation("org.bouncycastle:bcpkix-jdk18on:1.87")
+    implementation("org.cryptomator:cryptolib:2.4.0")
+    implementation("com.google.guava:guava:33.8.0-android")
     // LunaSlf4jProvider suppresses raw SMBJ messages.
-    implementation("org.slf4j:slf4j-api:2.0.9")
+    implementation("org.slf4j:slf4j-api:2.0.20")
     // SMB share enumeration (srvsvc over DCE/RPC).
-    implementation("com.rapid7.client:dcerpc:0.12.1") {
-        // smbj brings the newer BouncyCastle artifact; both together produce duplicate classes.
-        exclude(group = "org.bouncycastle", module = "bcprov-jdk15on")
-    }
+    implementation("com.rapid7.client:dcerpc:0.12.13")
     // B2 client. Core only: the published transport needs Apache HttpClient, which Android dropped.
     implementation("com.backblaze.b2:b2-sdk-core:6.5.0")
     implementation("dev.rikka.shizuku:api:13.1.5")
@@ -123,26 +124,26 @@ dependencies {
     implementation("androidx.biometric:biometric:1.1.0")
     // Biometric pulls an old Fragment that predates the Activity Result API.
     implementation("androidx.fragment:fragment-ktx:1.8.9")
-    implementation("androidx.media3:media3-exoplayer:1.11.0")
-    implementation("androidx.media3:media3-ui:1.11.0")
-    implementation("androidx.media3:media3-session:1.11.0")
-    implementation("androidx.media3:media3-transformer:1.11.0")
-    implementation("androidx.media3:media3-effect:1.11.0")
+    implementation("androidx.media3:media3-exoplayer:1.11.2")
+    implementation("androidx.media3:media3-ui:1.11.2")
+    implementation("androidx.media3:media3-session:1.11.2")
+    implementation("androidx.media3:media3-transformer:1.11.2")
+    implementation("androidx.media3:media3-effect:1.11.2")
     implementation("dev.snipme:highlights:1.1.0")
     testImplementation("junit:junit:4.13.2")
     // Archive fixtures with non-UTF-8 filename encodings and Unicode extra fields.
     testImplementation("org.apache.commons:commons-compress:1.28.0")
     testImplementation(testFixtures(project(":core")))
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
-    testImplementation("org.robolectric:robolectric:4.16")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
+    testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("androidx.test:core:1.7.0")
     testImplementation("androidx.test.ext:junit:1.3.0")
-    testImplementation("androidx.work:work-testing:2.10.4")
-    testImplementation(platform("androidx.compose:compose-bom:2026.08.00"))
+    testImplementation("androidx.work:work-testing:2.12.0")
+    testImplementation(platform("androidx.compose:compose-bom:2026.12.00"))
     testImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test:runner:1.7.0")
-    androidTestImplementation(platform("androidx.compose:compose-bom:2026.08.00"))
+    androidTestImplementation(platform("androidx.compose:compose-bom:2026.12.00"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
@@ -207,6 +208,8 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
             "Lcom/lunaexplorer/app/work/OperationWorker;" to "(Landroid/content/Context;Landroidx/work/WorkerParameters;)V",
             "Lcom/lunaexplorer/app/work/ProcedureScheduleWorker;" to "(Landroid/content/Context;Landroidx/work/WorkerParameters;)V",
             "Lcom/lunaexplorer/app/work/VaultTimeoutReceiver;" to "()V",
+            "Lcom/lunaexplorer/app/work/TransferJobService;" to "()V",
+            "Lokhttp3/internal/platform/PlatformInitializer;" to "()V",
             "Landroidx/work/WorkManagerInitializer;" to "()V",
             "Lcom/lunaexplorer/app/LunaApplication;" to "()V",
             "Lcom/lunaexplorer/app/MainActivity;" to "()V",
@@ -220,8 +223,6 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
             "Lnet/engio/mbassy/dispatch/ReflectiveHandlerInvocation;" to "(Lnet/engio/mbassy/subscription/SubscriptionContext;)V",
             // Instantiated by SLF4J from the slf4j.provider property.
             "Lcom/lunaexplorer/app/debug/LunaSlf4jProvider;" to "()V",
-            // B2Json builds the body of b2_authorize_account through this constructor.
-            "Lcom/backblaze/b2/client/B2StorageClientWebifierImpl\$Empty;" to "()V",
             // Shizuku builds the helper by reflection, with a Context where its version offers one.
             "Lcom/lunaexplorer/app/storage/shizuku/FileHelperService;" to "()V",
             "Lcom/lunaexplorer/app/storage/shizuku/FileHelperService;" to "(Landroid/content/Context;)V",
@@ -231,6 +232,9 @@ val checkReleaseReflection = tasks.register("checkReleaseReflection") {
             "Lorg/bouncycastle/jcajce/provider/asymmetric/EdEC\$Mappings;" to "()V",
             "Lorg/bouncycastle/jcajce/provider/asymmetric/RSA\$Mappings;" to "()V",
             "Lorg/bouncycastle/jcajce/provider/asymmetric/DH\$Mappings;" to "()V",
+            "Lorg/bouncycastle/jcajce/provider/asymmetric/MLKEM\$Mappings;" to "()V",
+            "Lorg/bouncycastle/jcajce/provider/asymmetric/mlkem/MLKEMKeyFactorySpi\$MLKEM768;" to "()V",
+            "Lorg/bouncycastle/jcajce/provider/asymmetric/mlkem/MLKEMKeyPairGeneratorSpi\$MLKEM768;" to "()V",
             "Lorg/bouncycastle/jcajce/provider/asymmetric/edec/KeyFactorySpi\$Ed25519;" to "()V",
             "Lorg/bouncycastle/jcajce/provider/asymmetric/edec/KeyPairGeneratorSpi\$X25519;" to "()V",
             "Lorg/bouncycastle/jcajce/provider/asymmetric/edec/SignatureSpi\$Ed25519;" to "()V",

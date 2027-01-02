@@ -80,36 +80,23 @@ private fun resolve(members: Set<String>, edits: ArchiveEdits): Resolution {
     return Resolution(renamed, removed, renamePasses(renamed, members))
 }
 
-/**
- * Splits renames into ordered `ZipFile.renameFiles` calls. zip4j matches renames by prefix, and two
- * kinds of pair go wrong inside a single call:
- *
- * - Keys where one prefixes the other and they disagree about where a shared entry lands (a folder
- *   rename plus a different rename of something inside it). zip4j takes the first matching key from
- *   a `HashMap`, so the result depends on iteration order. The more specific rename goes in an
- *   earlier pass.
- * - A rename whose new name begins with another rename's old name. zip4j matches the name it has
- *   just written against the remaining keys and renames it again: a→b with b→c puts a's contents
- *   under c and leaves b's in place. The rename that frees the name goes in an earlier pass. A new
- *   name that begins with its own old name ("docs/"→"docs2/") is fine.
- *
- * A cycle, such as two members trading names, has no valid first step, so one member is first moved
- * to a temporary name and takes its real name in a later pass.
- */
+// Zip4j 2.12 matches files exactly and folders by their stored slash-terminated prefix.
+private fun String.matchesMember(path: String) = this == path || (endsWith('/') && path.startsWith(this))
+
+// Free occupied names before reusing them. In a cycle, park one entry until its target is free.
 private fun renamePasses(renamed: Map<String, String>, members: Set<String>): List<Map<String, String>> {
     if (renamed.size <= 1) return if (renamed.isEmpty()) emptyList() else listOf(renamed)
     fun agree(a: Map.Entry<String, String>, b: Map.Entry<String, String>): Boolean = when {
-        b.key.startsWith(a.key) -> b.value == a.value + b.key.removePrefix(a.key)
-        a.key.startsWith(b.key) -> a.value == b.value + a.key.removePrefix(b.key)
+        a.key.matchesMember(b.key) -> b.value == a.value + b.key.removePrefix(a.key)
+        b.key.matchesMember(a.key) -> a.value == b.value + a.key.removePrefix(b.key)
         else -> true
     }
     val passes = mutableListOf<Map<String, String>>()
     val waiting = LinkedHashMap(renamed)
     var parked = 0
     while (waiting.isNotEmpty()) {
-        // Ready: no other pending rename's old name prefixes this one's new name.
         val ready = waiting.filter { (from, to) ->
-            waiting.keys.none { other -> other != from && to.startsWith(other) }
+            waiting.keys.none { other -> other != from && other.matchesMember(to) }
         }
         val pass: Map<String, String>
         if (ready.isEmpty()) {
@@ -136,7 +123,7 @@ private fun renamePasses(renamed: Map<String, String>, members: Set<String>): Li
         // A pass also moves everything under the renamed prefix. Re-key pending renames to the new
         // location; zip4j silently ignores a key that matches nothing.
         val carried = waiting.entries.mapNotNull { waited ->
-            val moved = pass.entries.firstOrNull { waited.key.startsWith(it.key) } ?: return@mapNotNull null
+            val moved = pass.entries.firstOrNull { it.key.matchesMember(waited.key) } ?: return@mapNotNull null
             Triple(waited.key, moved.value + waited.key.removePrefix(moved.key), waited.value)
         }
         carried.forEach { (was, now, target) -> waiting.remove(was); waiting[now] = target }
@@ -309,7 +296,7 @@ class ArchiveRewriter(
         return this
     }
 
-    // zip4j renames by prefix: every member a pass can match must be one the plan moves.
+    // Every member a pass can match must be one the plan moves.
     private fun guardEdits(members: Map<String, MemberFacts>, edits: ArchiveEdits, plan: Resolution) {
         edits.touched.forEach { path ->
             if (members.keys.covering(path).isEmpty()) {
@@ -323,7 +310,7 @@ class ArchiveRewriter(
         // Simulated pass by pass, since a later pass matches against the names an earlier one
         // produced. `moving` carries the entries the plan renames through the same passes.
         fun Set<String>.through(pass: Map<String, String>): Set<String> = mapTo(LinkedHashSet()) { stored ->
-            pass.entries.firstOrNull { stored.startsWith(it.key) }
+            pass.entries.firstOrNull { it.key.matchesMember(stored) }
                 ?.let { it.value + stored.removePrefix(it.key) } ?: stored
         }
         val surviving = members.keys - plan.removed
@@ -331,7 +318,7 @@ class ArchiveRewriter(
         var moving = plan.renamed.keys.toSet()
         plan.passes.forEach { pass ->
             pass.keys.forEach { from ->
-                val stray = names.firstOrNull { it.startsWith(from) && it !in moving }
+                val stray = names.firstOrNull { from.matchesMember(it) && it !in moving }
                 if (stray != null) {
                     throw StorageException(StorageError.UNSUPPORTED,
                         "Renaming ${from.trimEnd('/')} would also rename $stray. " +
