@@ -42,7 +42,7 @@ jobs:
       - name: Test dependency fallback and cache validation
         if: steps.reuse.outputs.artifact-id == ''
         run: bash .github/scripts/test-ci.sh
-      - uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         if: steps.reuse.outputs.artifact-id == ''
         with:
           go-version: '1.27.4'
